@@ -1,0 +1,100 @@
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
+pub const WRITE_FLOOR_KEY: &str = "write_floor";
+
+pub const MIGRATION_V1_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS traces (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_ms     INTEGER NOT NULL,
+    session_id        TEXT,
+    source            TEXT NOT NULL,
+    model             TEXT,
+    endpoint          TEXT,
+    request_json      TEXT,
+    response_text     TEXT,
+    tool_calls_json   TEXT,
+    prompt_tokens     INTEGER,
+    completion_tokens INTEGER,
+    ttft_ms           INTEGER,
+    total_ms          INTEGER,
+    free_vram_mib     INTEGER,
+    truncated         INTEGER NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL,
+    error_text        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_traces_created_at_ms ON traces(created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_traces_session_id ON traces(session_id);
+
+CREATE TABLE IF NOT EXISTS trace_tags (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trace_id        INTEGER NOT NULL,
+    tag             TEXT NOT NULL,
+    edited_response TEXT,
+    note            TEXT,
+    created_at_ms   INTEGER NOT NULL,
+    FOREIGN KEY (trace_id) REFERENCES traces(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_trace_tags_trace_id ON trace_tags(trace_id);
+
+CREATE TABLE IF NOT EXISTS items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT NOT NULL,
+    done_means    TEXT,
+    status        TEXT NOT NULL CHECK (status IN ('planned', 'working', 'waiting', 'needs_you', 'done', 'canceled')),
+    version       INTEGER NOT NULL DEFAULT 1,
+    question_json TEXT,
+    wait_note     TEXT,
+    close_note    TEXT,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    closed_at_ms  INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_status ON items(status);
+
+CREATE TABLE IF NOT EXISTS item_events (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id       INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    actor         TEXT NOT NULL,
+    body          TEXT,
+    payload_json  TEXT,
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_item_events_item_id ON item_events(item_id);
+
+CREATE TABLE IF NOT EXISTS item_links (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id       INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    target_ref    TEXT NOT NULL,
+    label         TEXT,
+    active        INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)),
+    created_at_ms INTEGER NOT NULL,
+    FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_item_links_item_id ON item_links(item_id);
+
+CREATE TABLE IF NOT EXISTS proactive_runs (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_name         TEXT NOT NULL,
+    scheduled_for_ms INTEGER NOT NULL,
+    state            TEXT NOT NULL,
+    precheck_exit    INTEGER,
+    summary          TEXT,
+    quiet            INTEGER NOT NULL DEFAULT 0,
+    created_at_ms    INTEGER NOT NULL,
+    finished_at_ms   INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_proactive_runs_job_sched ON proactive_runs(job_name, scheduled_for_ms);
+"#;

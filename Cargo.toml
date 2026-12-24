@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rusty-ai-core",
+    "crates/rusty-ai-db",
+    "crates/rusty-ai-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+
+[workspace.dependencies]
+anyhow = "1.0.95"
+clap = { version = ">=4.5.20, <4.6", features = ["derive"] }
+hex = "0.4.3"
+regex = "1.11.1"
+rusqlite = { version = "0.32.1", features = ["bundled"] }
+serde = { version = "1.0.217", features = ["derive"] }
+serde_json = "1.0.138"
+serde_yaml = "0.9.34"
+sha2 = "0.10.8"
+tempfile = "3.16.0"
+thiserror = "2.0.11"
+which = "7.0.2"
+
+# Keep streaming SHA-256 fast on 6.5 GB GGUF weights even in debug builds.
+[profile.dev.package.sha2]
+opt-level = 3

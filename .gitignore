@@ -52,3 +52,12 @@ logs/*.pid
 # OS noise
 .DS_Store
 Thumbs.db
+
+# Rust build artifacts
+target/
+
+# Rusty-AI control-plane local runtime state
+data/
+data/*.db*
+data/runtime.json
+data/crash-brake.json

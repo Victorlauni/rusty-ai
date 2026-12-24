@@ -1,0 +1,375 @@
+use crate::error::DbError;
+use crate::schema::{MIGRATION_V1_SQL, SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbInspectInfo {
+    pub path: PathBuf,
+    pub user_version: i64,
+    pub write_floor: Option<i64>,
+    pub supported_version: i64,
+    pub writable: bool,
+}
+
+pub struct StateDb {
+    conn: Connection,
+    path: Option<PathBuf>,
+    user_version: i64,
+    write_floor: i64,
+    read_only_due_to_floor: bool,
+}
+
+impl StateDb {
+    /// Inspect an existing SQLite database without ever creating files or directories.
+    pub fn inspect_read_only(path: &Path) -> Result<Option<DbInspectInfo>, DbError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let user_version = read_user_version(&conn)?;
+        let write_floor = read_write_floor(&conn)?;
+        let writable = write_floor.unwrap_or(0) <= SUPPORTED_SCHEMA_VERSION;
+        Ok(Some(DbInspectInfo {
+            path: path.to_path_buf(),
+            user_version,
+            write_floor,
+            supported_version: SUPPORTED_SCHEMA_VERSION,
+            writable,
+        }))
+    }
+
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        // Probe existing non-empty database read-only first so we never mutate
+        // or rewrite a database whose write_floor exceeds our supported schema.
+        if path.is_file() && fs::metadata(path).map(|m| m.len() > 0).unwrap_or(false) {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let ro_conn = Connection::open_with_flags(path, ro_flags)?;
+            ro_conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+            ro_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            if let Some(floor) = read_write_floor(&ro_conn)? {
+                if floor > SUPPORTED_SCHEMA_VERSION {
+                    let user_version = read_user_version(&ro_conn)?;
+                    return Ok(Self {
+                        conn: ro_conn,
+                        path: Some(path.to_path_buf()),
+                        user_version,
+                        write_floor: floor,
+                        read_only_due_to_floor: true,
+                    });
+                }
+            }
+            drop(ro_conn);
+        }
+
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut conn = Connection::open_with_flags(path, flags)?;
+        configure_connection(&conn, true)?;
+
+        let (user_version, write_floor, read_only_due_to_floor) = run_migrations(&mut conn)?;
+        if read_only_due_to_floor {
+            drop(conn);
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let ro_conn = Connection::open_with_flags(path, ro_flags)?;
+            ro_conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+            ro_conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            return Ok(Self {
+                conn: ro_conn,
+                path: Some(path.to_path_buf()),
+                user_version,
+                write_floor,
+                read_only_due_to_floor: true,
+            });
+        }
+
+        harden_sqlite_permissions(path)?;
+        Ok(Self {
+            conn,
+            path: Some(path.to_path_buf()),
+            user_version,
+            write_floor,
+            read_only_due_to_floor: false,
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        let mut conn = Connection::open_in_memory()?;
+        configure_connection(&conn, false)?;
+        let (user_version, write_floor, read_only_due_to_floor) = run_migrations(&mut conn)?;
+        Ok(Self {
+            conn,
+            path: None,
+            user_version,
+            write_floor,
+            read_only_due_to_floor,
+        })
+    }
+
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub(crate) fn conn_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn user_version(&self) -> i64 {
+        self.user_version
+    }
+
+    pub fn write_floor(&self) -> i64 {
+        self.write_floor
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only_due_to_floor
+    }
+
+    pub fn ensure_writable(&self) -> Result<(), DbError> {
+        if self.read_only_due_to_floor {
+            return Err(DbError::SchemaWriteFloorTooNew {
+                db_write_floor: self.write_floor,
+                supported_version: SUPPORTED_SCHEMA_VERSION,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn harden_if_file_backed(&self) -> Result<(), DbError> {
+        if let Some(path) = &self.path {
+            harden_sqlite_permissions(path)?;
+        }
+        Ok(())
+    }
+}
+
+fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), DbError> {
+    conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+    conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+    if enable_wal {
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+    }
+    Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<i64, DbError> {
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    Ok(version)
+}
+
+fn read_write_floor(conn: &Connection) -> Result<Option<i64>, DbError> {
+    let has_meta: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta';",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_meta == 0 {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = ?1;",
+            params![WRITE_FLOOR_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        None => Ok(None),
+        Some(v) => v.trim().parse::<i64>().map(Some).map_err(|e| {
+            DbError::ValidationError(format!("invalid schema_meta.{WRITE_FLOOR_KEY} value '{v}': {e}"))
+        }),
+    }
+}
+
+fn run_migrations(conn: &mut Connection) -> Result<(i64, i64, bool), DbError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if let Some(floor) = read_write_floor(&tx)? {
+        if floor > SUPPORTED_SCHEMA_VERSION {
+            let user_version = read_user_version(&tx)?;
+            tx.rollback()?;
+            return Ok((user_version, floor, true));
+        }
+    }
+
+    let mut version = read_user_version(&tx)?;
+    if version < 1 {
+        tx.execute_batch(MIGRATION_V1_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO NOTHING;",
+            params![WRITE_FLOOR_KEY, SUPPORTED_SCHEMA_VERSION.to_string()],
+        )?;
+        tx.pragma_update(None, "user_version", SUPPORTED_SCHEMA_VERSION)?;
+        version = SUPPORTED_SCHEMA_VERSION;
+    }
+
+    let floor = read_write_floor(&tx)?.unwrap_or(SUPPORTED_SCHEMA_VERSION);
+    if floor > SUPPORTED_SCHEMA_VERSION {
+        tx.rollback()?;
+        return Ok((version, floor, true));
+    }
+
+    tx.commit()?;
+    Ok((version, floor, false))
+}
+
+#[cfg(unix)]
+pub fn harden_sqlite_permissions(db_path: &Path) -> Result<(), DbError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        if !suffix.is_empty() {
+            os.push(suffix);
+        }
+        let target = PathBuf::from(os);
+        if target.exists() {
+            let mut perms = fs::metadata(&target)?.permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&target, perms)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn harden_sqlite_permissions(_db_path: &Path) -> Result<(), DbError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn inspect_read_only_does_not_create_absent_db() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("data").join("state.db");
+        assert!(StateDb::inspect_read_only(&db_path).unwrap().is_none());
+        assert!(!db_path.exists());
+        assert!(!temp.path().join("data").exists());
+    }
+
+    #[test]
+    fn migration_v1_creates_tables_wal_and_meta() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("state.db");
+        let db = StateDb::open(&db_path).unwrap();
+
+        assert_eq!(db.user_version(), SUPPORTED_SCHEMA_VERSION);
+        assert_eq!(db.write_floor(), SUPPORTED_SCHEMA_VERSION);
+        assert!(!db.is_read_only());
+
+        let journal_mode: String = db
+            .conn()
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        let fk: i64 = db
+            .conn()
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+
+        let expected = [
+            "schema_meta",
+            "traces",
+            "trace_tags",
+            "items",
+            "item_events",
+            "item_links",
+            "proactive_runs",
+        ];
+        for table in expected {
+            let count: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {table}");
+        }
+
+        let info = StateDb::inspect_read_only(&db_path).unwrap().unwrap();
+        assert_eq!(info.user_version, 1);
+        assert_eq!(info.write_floor, Some(1));
+        assert!(info.writable);
+    }
+
+    #[test]
+    fn write_floor_newer_opens_read_only_and_blocks_writes() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("state.db");
+        {
+            let mut db = StateDb::open(&db_path).unwrap();
+            db.add_item(crate::items::AddItemRequest {
+                title: "existing item".to_owned(),
+                done_means: None,
+                status: crate::items::ItemStatus::Planned,
+                actor: "test".to_owned(),
+            })
+            .unwrap();
+            db.conn()
+                .execute(
+                    "UPDATE schema_meta SET value = '99' WHERE key = ?1;",
+                    params![WRITE_FLOOR_KEY],
+                )
+                .unwrap();
+        }
+
+        let info = StateDb::inspect_read_only(&db_path).unwrap().unwrap();
+        assert_eq!(info.write_floor, Some(99));
+        assert!(!info.writable);
+
+        let mut ro_db = StateDb::open(&db_path).unwrap();
+        assert!(ro_db.is_read_only());
+        assert_eq!(ro_db.write_floor(), 99);
+
+        // Reads still succeed.
+        let items = ro_db
+            .list_items(crate::items::ListItemsFilter {
+                include_all: true,
+                status: None,
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "existing item");
+
+        // Writes cleanly return SchemaWriteFloorTooNew.
+        let err = ro_db
+            .add_item(crate::items::AddItemRequest {
+                title: "should fail".to_owned(),
+                done_means: None,
+                status: crate::items::ItemStatus::Planned,
+                actor: "test".to_owned(),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            DbError::SchemaWriteFloorTooNew {
+                db_write_floor: 99,
+                supported_version: 1
+            }
+        ));
+    }
+}
