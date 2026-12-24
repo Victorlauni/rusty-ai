@@ -118,31 +118,41 @@ def _hash_embed(text: str, dim: int = HASH_DIM) -> List[float]:
 
 def _get_nomic_model(model_id: str):
     if model_id not in _NOMIC_MODEL_CACHE:
-        from sentence_transformers import SentenceTransformer  # type: ignore
+        try:
+            from fastembed import TextEmbedding  # type: ignore
 
-        _NOMIC_MODEL_CACHE[model_id] = SentenceTransformer(
-            model_id,
-            trust_remote_code=True,
-            device="cpu",
-        )
+            _NOMIC_MODEL_CACHE[model_id] = ("fastembed", TextEmbedding(model_name=model_id))
+        except Exception:
+            from sentence_transformers import SentenceTransformer  # type: ignore
+
+            _NOMIC_MODEL_CACHE[model_id] = (
+                "sentence_transformers",
+                SentenceTransformer(model_id, trust_remote_code=True, device="cpu"),
+            )
     return _NOMIC_MODEL_CACHE[model_id]
 
 
 def _resolve_backend(requested: str) -> str:
     if requested in ("nomic", "hash"):
         return requested
-    try:
-        import sentence_transformers  # type: ignore  # noqa: F401
-
-        return "nomic"
-    except Exception:
-        return "hash"
+    for mod_name in ("fastembed", "sentence_transformers"):
+        try:
+            __import__(mod_name)
+            return "nomic"
+        except Exception:
+            continue
+    return "hash"
 
 
 def _embed_text(text: str, backend: str, is_query: bool, model_id: str) -> List[float]:
     if backend == "nomic":
-        model = _get_nomic_model(model_id)
+        engine, model = _get_nomic_model(model_id)
         prefix = "search_query: " if is_query else "search_document: "
+        if engine == "fastembed":
+            raw = next(iter(model.embed([prefix + text])))
+            vec = [float(x) for x in raw]
+            norm = math.sqrt(sum(v * v for v in vec))
+            return [v / norm for v in vec] if norm > 0.0 else vec
         emb = model.encode(prefix + text, normalize_embeddings=True)
         return [float(x) for x in emb]
     return _hash_embed(text, HASH_DIM)

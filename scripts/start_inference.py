@@ -109,7 +109,7 @@ def main() -> int:
         "--flash-attn", flash_attn,
         "--n-gpu-layers", ngl,
         "--jinja",
-        "--no-mmap",
+        "--load-mode", "none",
     ]
 
     if adapter_enabled and adapter_rel and adapter_rel != "null":
@@ -126,7 +126,7 @@ def main() -> int:
                 )
                 return 1
             print("[OK] Adapter SHA-256 verified.")
-        cmd.extend(["--lora-scaled", str(adapter_path), adapter_scale])
+        cmd.extend(["--lora-scaled", f"{adapter_path}:{adapter_scale}"])
 
     print(f"[INFO] Starting {llama_bin.name} ({free_mib} MiB free VRAM)...")
     if args.foreground:

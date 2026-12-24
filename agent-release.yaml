@@ -2,7 +2,7 @@
 # Updated by scripts/promote_release.py only after promptfoo eval gating passes.
 schema_version: 1
 release_id: "0.1.0-phase1-scaffold"
-status: "pending_phase2_weights"
+status: "phase2_verified"
 
 inference:
   runtime: "llama-server"
@@ -11,7 +11,7 @@ inference:
   model_alias: "Qwen3.5-9B-Q5_K_M"
   base_model_repo: "unsloth/Qwen3.5-9B-GGUF"
   base_model_path: "models/base/Qwen3.5-9B-Q5_K_M.gguf"
-  base_model_sha256: "PENDING_PHASE2_DOWNLOAD"
+  base_model_sha256: "dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c"
   vram_budget_mib: 10500
   min_free_vram_mib: 9000
   ctx_size: 16384
