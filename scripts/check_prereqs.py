@@ -20,6 +20,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from _common import (  # noqa: E402
     AGENT_ROOT,
+    find_llama_server,
     get_memory_root,
     git_branch,
     git_config_get,
@@ -44,8 +45,26 @@ def main() -> int:
     def add(area: str, item: str, status: str, detail: str) -> None:
         rows.append((area, item, status, detail))
 
+    venv_bin_dir = agent_root / ".venv" / ("Scripts" if is_windows() else "bin")
+    local_llama_dir = agent_root.parent / ".tools" / "llama.cpp"
+
     def check_tool(area: str, name: str, needed_for: str) -> None:
+        if name == "llama-server":
+            found_llama = find_llama_server(None, agent_root)
+            if found_llama:
+                add(area, name, "OK", str(found_llama))
+                return
+            for cand in (local_llama_dir / "llama-server.exe", local_llama_dir / "llama-server"):
+                if cand.is_file():
+                    add(area, name, "OK", str(cand))
+                    return
         found = shutil.which(name)
+        if not found and venv_bin_dir.is_dir():
+            for ext in ((".exe", ".cmd", ".bat", "") if is_windows() else ("",)):
+                cand = venv_bin_dir / f"{name}{ext}"
+                if cand.is_file():
+                    found = str(cand)
+                    break
         if found:
             add(area, name, "OK", found)
         else:

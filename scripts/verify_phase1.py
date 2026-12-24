@@ -25,6 +25,23 @@ if str(SCRIPT_DIR) not in sys.path:
 from _common import AGENT_ROOT, get_memory_root, git_branch, git_config_get, git_head_sha  # noqa: E402
 
 HARDCODED_WIN_RE = re.compile(r"(?:[Dd]:[\\/][Dd]ev[\\/]suiai|[Cc]:[\\/]tools[\\/])")
+EXCLUDED_DIRS = {
+    ".git",
+    ".venv",
+    ".venv-train",
+    "node_modules",
+    ".generated",
+    "mlflow_data",
+    "logs",
+    "models",
+    "datasets",
+    "__pycache__",
+    ".dvc",
+}
+
+
+def _is_excluded(path: Path) -> bool:
+    return any(part in EXCLUDED_DIRS for part in path.parts)
 
 
 def main() -> int:
@@ -107,7 +124,7 @@ def main() -> int:
     ps1_files = [
         p.relative_to(agent_root).as_posix()
         for p in agent_root.rglob("*.ps1")
-        if ".git" not in p.parts
+        if not _is_excluded(p)
     ]
     if ps1_files == ["scripts/suiai.ps1"]:
         ok("Only thin scripts/suiai.ps1 shim remains (all legacy .ps1 scripts removed)")
@@ -141,8 +158,8 @@ def main() -> int:
     lf_targets = [
         agent_root / ".githooks" / "pre-commit",
         memory_root / ".githooks" / "pre-commit",
-        *[p for p in agent_root.rglob("*.py") if ".git" not in p.parts],
-        *[p for p in agent_root.rglob("*.sh") if ".git" not in p.parts],
+        *[p for p in agent_root.rglob("*.py") if not _is_excluded(p)],
+        *[p for p in agent_root.rglob("*.sh") if not _is_excluded(p)],
     ]
     crlf_hits = [str(p) for p in lf_targets if b"\r" in p.read_bytes()]
     if not crlf_hits:
@@ -152,7 +169,7 @@ def main() -> int:
 
     # 4. Dual-boot portability: zero hardcoded Windows drive paths in code or active configs
     scan_targets = [
-        *[p for p in agent_root.rglob("*.py") if ".git" not in p.parts and p.name != "verify_phase1.py"],
+        *[p for p in agent_root.rglob("*.py") if not _is_excluded(p) and p.name != "verify_phase1.py"],
         agent_root / "agent-release.yaml",
         agent_root / "harness" / "cordis.patch.yml",
         agent_root / "harness" / "mcp-servers.json",
@@ -170,7 +187,7 @@ def main() -> int:
         fail(f"Hardcoded Windows paths found: {', '.join(hardcoded_hits)}")
 
     # 5. Syntax & schema validation
-    py_files = [p for p in agent_root.rglob("*.py") if ".git" not in p.parts]
+    py_files = [p for p in agent_root.rglob("*.py") if not _is_excluded(p)]
     py_errs = []
     for p in py_files:
         try:
@@ -203,7 +220,7 @@ def main() -> int:
             fail(f"suiai.ps1 parse error: {proc.stderr.strip() or proc.stdout.strip()}")
 
     for jf in sorted(agent_root.rglob("*.json")):
-        if ".git" in jf.parts or ".generated" in jf.parts:
+        if _is_excluded(jf):
             continue
         try:
             json.loads(jf.read_text(encoding="utf-8"))
