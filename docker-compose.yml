@@ -1,0 +1,28 @@
+# Local CPU-only MLflow observability stack (strictly NO GPU allocation per VRAM Rule)
+services:
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    container_name: suiai-mlflow
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5000:5000"
+    volumes:
+      - ./mlflow_data:/mlflow
+    environment:
+      - MLFLOW_BACKEND_STORE_URI=sqlite:////mlflow/sqlite/mlflow.db
+      - MLFLOW_DEFAULT_ARTIFACT_ROOT=/mlflow/artifacts
+    entrypoint:
+      - /bin/sh
+      - -c
+    command:
+      - "mkdir -p /mlflow/sqlite /mlflow/artifacts && exec mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:////mlflow/sqlite/mlflow.db --default-artifact-root /mlflow/artifacts --serve-artifacts"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request, sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=3).status == 200 else 1)"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s

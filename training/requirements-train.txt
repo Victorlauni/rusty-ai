@@ -1,0 +1,13 @@
+# Dedicated training venv dependencies (install in Phase 2/6 AFTER user confirmation).
+# Works directly on native Linux dual-boot; on Windows, if Triton wheels conflict
+# with PyTorch/CUDA, run training/setup_linux_venv.sh inside WSL2 Ubuntu CUDA instead.
+
+unsloth
+unsloth_zoo
+trl>=0.12.0
+peft>=0.13.0
+accelerate>=1.0.0
+datasets>=3.0.0
+bitsandbytes>=0.44.0
+mlflow>=2.17.0
+pyyaml>=6.0.2

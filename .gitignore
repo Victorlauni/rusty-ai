@@ -1,0 +1,54 @@
+# Secrets & local environment (never commit)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+
+# Large binary/data assets tracked by DVC, not Git
+datasets/*
+!datasets/README.md
+!datasets/schemas/
+!datasets/schemas/**
+!datasets/*.dvc
+!datasets/.gitignore
+
+models/*
+!models/README.md
+!models/*.dvc
+!models/.gitignore
+
+# Python environments & caches
+.venv/
+.venv-*/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# Node & eval artifacts
+node_modules/
+.promptfoo/
+
+# Local runtime state & logs
+harness/.generated/
+mlflow_data/
+mlruns/
+outputs/
+logs/
+logs/*.pid
+*.db
+*.db-wal
+*.db-shm
+
+# DVC local cache & temp files
+.dvc/tmp/
+.dvc/cache/
+
+# OS noise
+.DS_Store
+Thumbs.db

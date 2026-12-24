@@ -1,0 +1,9 @@
+{
+  "default_project": "suiai-memory",
+  "projects": {
+    "suiai-memory": {
+      "path": "${MEMORY_ROOT}",
+      "mode": "local"
+    }
+  }
+}

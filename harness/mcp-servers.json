@@ -1,0 +1,40 @@
+{
+  "mcpServers": {
+    "basic-memory": {
+      "command": "uvx",
+      "args": [
+        "basic-memory",
+        "mcp",
+        "--project",
+        "suiai-memory"
+      ]
+    },
+    "hybrid-memory": {
+      "command": "${PYTHON_BIN}",
+      "args": [
+        "${AGENT_ROOT}/harness/memory_mcp_server.py"
+      ],
+      "env": {
+        "MEMORY_REPO_PATH": "${MEMORY_ROOT}",
+        "MEMORY_INDEX_DB": "${AGENT_ROOT}/logs/memory-hybrid.db",
+        "EMBED_MODEL_ID": "nomic-ai/nomic-embed-text-v1.5",
+        "EMBED_DEVICE": "cpu",
+        "CUDA_VISIBLE_DEVICES": ""
+      }
+    },
+    "browser-use": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "browser-use",
+        "browser-use",
+        "--cli-mcp"
+      ],
+      "env": {
+        "OPENAI_API_KEY": "local-no-auth",
+        "OPENAI_BASE_URL": "http://127.0.0.1:8080/v1",
+        "OPENAI_MODEL_NAME": "Qwen3.5-9B-Q5_K_M"
+      }
+    }
+  }
+}
