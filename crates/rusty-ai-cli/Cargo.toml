@@ -18,6 +18,7 @@ rusty-ai-db = { path = "../rusty-ai-db" }
 rusty-ai-memory = { path = "../rusty-ai-memory" }
 rusty-ai-proactive = { path = "../rusty-ai-proactive" }
 rusty-ai-proxy = { path = "../rusty-ai-proxy" }
+rusty-ai-sandbox = { path = "../rusty-ai-sandbox" }
 rusty-ai-supervisor = { path = "../rusty-ai-supervisor" }
 rusty-ai-web = { path = "../rusty-ai-web" }
 anyhow = { workspace = true }

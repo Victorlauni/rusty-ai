@@ -1628,6 +1628,7 @@ dependencies = [
  "rusty-ai-memory",
  "rusty-ai-proactive",
  "rusty-ai-proxy",
+ "rusty-ai-sandbox",
  "rusty-ai-supervisor",
  "rusty-ai-web",
  "serde",
@@ -1722,6 +1723,20 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "uuid",
+]
+
+[[package]]
+name = "rusty-ai-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusty-ai-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

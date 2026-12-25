@@ -7,6 +7,7 @@ members = [
     "crates/rusty-ai-proxy",
     "crates/rusty-ai-memory",
     "crates/rusty-ai-proactive",
+    "crates/rusty-ai-sandbox",
     "crates/rusty-ai-web",
     "crates/rusty-ai-cli",
 ]

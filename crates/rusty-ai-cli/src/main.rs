@@ -12,6 +12,7 @@ mod proxy_cmd;
 mod release_cmd;
 mod render_cmd;
 mod runtime_cmd;
+mod sandbox_cmd;
 mod trace_cmd;
 mod web_cmd;
 
@@ -71,6 +72,8 @@ enum Commands {
     Outbox(outbox_cmd::OutboxArgs),
     /// Generate-only OS scheduler templates (never auto-registers tasks).
     Schedule(proactive_cmd::ScheduleArgs),
+    /// Manage and run commands inside the isolated bwrap execution sandbox.
+    Sandbox(sandbox_cmd::SandboxArgs),
     /// Run the localhost web API and streaming chat backend (loopback-only by default).
     Web(web_cmd::WebArgs),
     /// Internal detached supervisor process entry point.
@@ -101,6 +104,7 @@ fn run() -> anyhow::Result<bool> {
         Commands::Heartbeat(args) => heartbeat_cmd::run(args).map(|()| true),
         Commands::Outbox(args) => outbox_cmd::run(args).map(|()| true),
         Commands::Schedule(args) => proactive_cmd::run_schedule_cmd(args).map(|()| true),
+        Commands::Sandbox(args) => sandbox_cmd::run(args),
         Commands::Web(args) => web_cmd::run(args).map(|()| true),
         Commands::Supervise(args) => runtime_cmd::run_supervise(args),
     }
