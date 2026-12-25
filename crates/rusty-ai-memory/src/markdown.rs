@@ -6,8 +6,73 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Semantic classification for indexed memory Markdown chunks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChunkKind {
+    Soul,
+    Values,
+    Belief,
+    Fact,
+    Episode,
+    #[default]
+    Note,
+}
+
+impl ChunkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Soul => "soul",
+            Self::Values => "values",
+            Self::Belief => "belief",
+            Self::Fact => "fact",
+            Self::Episode => "episode",
+            Self::Note => "note",
+        }
+    }
+}
+
+impl FromStr for ChunkKind {
+    type Err = MemoryError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "soul" => Ok(Self::Soul),
+            "values" | "value" => Ok(Self::Values),
+            "belief" | "beliefs" => Ok(Self::Belief),
+            "fact" | "facts" | "memory" => Ok(Self::Fact),
+            "episode" | "episodes" => Ok(Self::Episode),
+            "note" | "notes" => Ok(Self::Note),
+            other => Err(MemoryError::InvalidArgument(format!(
+                "invalid chunk kind '{other}' (expected soul, values, belief, fact, episode, or note)"
+            ))),
+        }
+    }
+}
+
+/// Classify a repository-relative POSIX Markdown path into its `ChunkKind`.
+pub fn classify_memory_path(rel_path: &str) -> ChunkKind {
+    let norm = rel_path.trim().replace('\\', "/");
+    let stripped = norm.trim_start_matches("./").trim_start_matches('/');
+    let lower = stripped.to_ascii_lowercase();
+    if lower == "soul.md" {
+        ChunkKind::Soul
+    } else if lower == "values.md" {
+        ChunkKind::Values
+    } else if lower == "beliefs.md" {
+        ChunkKind::Belief
+    } else if lower == "memory.md" || lower.starts_with("memory/") {
+        ChunkKind::Fact
+    } else if lower.starts_with("episodes/") {
+        ChunkKind::Episode
+    } else {
+        ChunkKind::Note
+    }
+}
 
 pub const MEMORY_INDEX_LINE_CAP: usize = 200;
 pub const DEFAULT_MAX_WALK_DEPTH: usize = 6;
@@ -592,7 +657,79 @@ pub fn current_utc_year_month() -> String {
 }
 
 pub fn year_month_from_unix_secs(secs: i64) -> String {
+    let (year, month, _) = civil_from_days(secs.div_euclid(86_400));
+    format!("{year:04}-{month:02}")
+}
+
+/// Pure-stdlib UTC `YYYY-MM-DD` formatter.
+pub fn current_utc_date() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Pure-stdlib UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
     let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Validate a calendar `YYYY-MM-DD` date string using a civil round-trip check.
+pub fn validate_utc_date(raw: &str) -> Result<String, MemoryError> {
+    let s = raw.trim();
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+        return Err(MemoryError::InvalidArgument(format!(
+            "invalid date '{raw}' (expected YYYY-MM-DD)"
+        )));
+    }
+    let year = parts[0]
+        .parse::<i32>()
+        .map_err(|_| MemoryError::InvalidArgument(format!("invalid date year in '{raw}'")))?;
+    let month = parts[1]
+        .parse::<u32>()
+        .map_err(|_| MemoryError::InvalidArgument(format!("invalid date month in '{raw}'")))?;
+    let day = parts[2]
+        .parse::<u32>()
+        .map_err(|_| MemoryError::InvalidArgument(format!("invalid date day in '{raw}'")))?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(MemoryError::InvalidArgument(format!(
+            "invalid calendar date '{raw}'"
+        )));
+    }
+    let (ry, rm, rd) = civil_from_days(days_from_civil(year, month, day));
+    if ry != year || rm != month || rd != day {
+        return Err(MemoryError::InvalidArgument(format!(
+            "invalid calendar date '{raw}'"
+        )));
+    }
+    Ok(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = y as i64 - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i32, u32, u32) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -600,9 +737,10 @@ pub fn year_month_from_unix_secs(secs: i64) -> String {
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}")
+    let year = (if m <= 2 { y + 1 } else { y }) as i32;
+    (year, m as u32, d as u32)
 }
 
 #[cfg(test)]
@@ -722,5 +860,23 @@ mod tests {
     fn year_month_formatter_is_accurate() {
         assert_eq!(year_month_from_unix_secs(0), "1970-01");
         assert_eq!(year_month_from_unix_secs(1_767_225_600), "2026-01"); // 2026-01-01T00:00:00Z
+        assert_eq!(validate_utc_date("2026-12-24").unwrap(), "2026-12-24");
+        assert_eq!(validate_utc_date("2024-02-29").unwrap(), "2024-02-29");
+        assert!(validate_utc_date("2026-02-30").is_err());
+        assert!(validate_utc_date("2025-02-29").is_err());
+        assert!(validate_utc_date("../2026-12").is_err());
+    }
+
+    #[test]
+    fn classify_memory_path_assigns_expected_chunk_kinds() {
+        assert_eq!(classify_memory_path("SOUL.md"), ChunkKind::Soul);
+        assert_eq!(classify_memory_path("./soul.md"), ChunkKind::Soul);
+        assert_eq!(classify_memory_path("VALUES.md"), ChunkKind::Values);
+        assert_eq!(classify_memory_path("BELIEFS.md"), ChunkKind::Belief);
+        assert_eq!(classify_memory_path("MEMORY.md"), ChunkKind::Fact);
+        assert_eq!(classify_memory_path("memory/benchmarks.md"), ChunkKind::Fact);
+        assert_eq!(classify_memory_path("episodes/2026-12.md"), ChunkKind::Episode);
+        assert_eq!(classify_memory_path("notes/hardware-profile.md"), ChunkKind::Note);
+        assert_eq!(classify_memory_path("archive.md"), ChunkKind::Note);
     }
 }

@@ -1,5 +1,8 @@
 use crate::catchup::{recover_and_claim, DEFAULT_GRACE_WINDOW_MS};
 use crate::error::ProactiveError;
+use rusty_ai_core::identity::{
+    assemble_system_prompt, is_protected_identity_path, IdentityBundle, PromptMode,
+};
 use rusty_ai_core::secrets::{redact_secret_like, scan_text_strict};
 use rusty_ai_core::text::fence_untrusted;
 use rusty_ai_db::{
@@ -612,7 +615,12 @@ fn format_bounded_traces(traces: &[TraceDetail]) -> String {
     }
 }
 
-fn build_reflect_messages(date: UtcDate, numbered_lines: &[NumberedLine], traces_block: &str) -> serde_json::Value {
+fn build_reflect_messages(
+    date: UtcDate,
+    system_prompt: &str,
+    numbered_lines: &[NumberedLine],
+    traces_block: &str,
+) -> serde_json::Value {
     let memory_listing = numbered_lines
         .iter()
         .map(|l| {
@@ -625,25 +633,6 @@ fn build_reflect_messages(date: UtcDate, numbered_lines: &[NumberedLine], traces
         .collect::<Vec<_>>()
         .join("\n");
 
-    let system = "\
-You are a read-only, tool-free memory reflection planner.
-Respond ONLY with a single valid JSON object matching this schema (no markdown fences, no prose):
-{
-  \"summary\": \"short summary\",
-  \"ops\": [
-    {\"op\": \"merge\", \"targets\": [\"L1#abcd\", \"L2#ef01\"], \"replacement\": \"- merged fact\", \"reason\": \"why\"},
-    {\"op\": \"retire\", \"target\": \"L3#1234\", \"reason\": \"why\"},
-    {\"op\": \"demote\", \"target\": \"L4#5678\", \"topic\": \"slug-name\", \"reason\": \"why\"}
-  ]
-}
-Rules:
-- Copy exact L<n>#<4-hex> references verbatim.
-- NEVER modify headings, fenced code blocks, Rule:/Prefers:/Decided: lines, or lines containing always/never/don't/must/from now on/only.
-- NEVER retire undated fact lines.
-- NEVER emit secrets, tokens, API keys, or credentials.
-- If no edits are needed, return {\"summary\": \"No changes proposed.\", \"ops\": []}.
-- Net line loss must stay <= 25% of non-empty lines.";
-
     let user = format!(
         "Target UTC date: {}\n\n=== MEMORY.md (post status-line migration) ===\n{}\n\n=== Captured Traces (untrusted fenced data) ===\n{}",
         date.format(),
@@ -652,7 +641,7 @@ Rules:
     );
 
     json!([
-        { "role": "system", "content": system },
+        { "role": "system", "content": system_prompt },
         { "role": "user", "content": user }
     ])
 }
@@ -760,6 +749,11 @@ fn ensure_reflection_branch(memory_dir: &Path, target_branch: &str) -> Result<St
 }
 
 fn ensure_confined_write_path(memory_dir: &Path, rel_path: &str) -> Result<PathBuf, ProactiveError> {
+    if is_protected_identity_path(rel_path) {
+        return Err(ProactiveError::ReflectValidation(format!(
+            "refusing to write protected core identity file '{rel_path}' during reflection"
+        )));
+    }
     let canon_root = memory_dir.canonicalize()?;
     let target = canon_root.join(rel_path);
     for anc in target.ancestors() {
@@ -844,7 +838,9 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
         }
     }
 
-    let messages = build_reflect_messages(cfg.date, &numbered, &traces_block);
+    let identity = IdentityBundle::load(&cfg.memory_dir);
+    let system_prompt = assemble_system_prompt(&identity, PromptMode::Reflect, &[]);
+    let messages = build_reflect_messages(cfg.date, &system_prompt, &numbered, &traces_block);
     let raw_reply = match call_tool_free_chat(
         &cfg.proxy_url,
         &cfg.model,

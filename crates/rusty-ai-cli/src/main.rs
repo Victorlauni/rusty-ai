@@ -2,6 +2,7 @@ mod doctor;
 mod hook;
 mod items_cmd;
 mod memory_cmd;
+mod mind_cmd;
 mod proactive_cmd;
 mod proxy_cmd;
 mod release_cmd;
@@ -47,6 +48,8 @@ enum Commands {
     McpMemory(memory_cmd::McpMemoryArgs),
     /// Direct CLI helpers for CPU-only hybrid memory indexing, search, read, forget, and migration.
     Memory(memory_cmd::MemoryArgs),
+    /// Inspect Rusty's sovereign identity, live mind state, and assembled system prompt.
+    Mind(mind_cmd::MindArgs),
     /// Render gitignored dsh configs pointing to rusty-ai-proxy and rusty-ai mcp-memory only.
     RenderConfigs(render_cmd::RenderConfigsArgs),
     /// Run tool-free nightly memory reflection onto a non-main branch (or --dry-run).
@@ -74,6 +77,7 @@ fn run() -> anyhow::Result<bool> {
         Commands::Trace(args) => trace_cmd::run(args).map(|()| true),
         Commands::McpMemory(args) => memory_cmd::run_mcp(args).map(|()| true),
         Commands::Memory(args) => memory_cmd::run_memory(args).map(|()| true),
+        Commands::Mind(args) => mind_cmd::run(args).map(|()| true),
         Commands::RenderConfigs(args) => render_cmd::run(args).map(|()| true),
         Commands::Reflect(args) => proactive_cmd::run_reflect_cmd(args).map(|()| true),
         Commands::Brief(args) => proactive_cmd::run_brief_cmd(args).map(|()| true),

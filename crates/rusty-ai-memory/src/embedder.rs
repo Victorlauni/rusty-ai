@@ -1,10 +1,8 @@
 use crate::error::MemoryError;
-use rusty_ai_core::config::EnvStore;
+use rusty_ai_core::config::{display_path, resolve_relative, strip_verbatim_prefix, EnvStore};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-#[cfg(feature = "onnx-embed")]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -42,6 +40,7 @@ pub enum EmbedderKind {
     #[default]
     Hash,
     Onnx,
+    Auto,
 }
 
 impl EmbedderKind {
@@ -49,6 +48,7 @@ impl EmbedderKind {
         match self {
             Self::Hash => "hash",
             Self::Onnx => "onnx",
+            Self::Auto => "auto",
         }
     }
 }
@@ -68,8 +68,9 @@ impl FromStr for EmbedderKind {
             "onnx" | "nomic" | "nomic-embed-text-v1.5" | "onnx-nomic-embed-text-v1.5" => {
                 Ok(Self::Onnx)
             }
+            "auto" => Ok(Self::Auto),
             other => Err(MemoryError::InvalidArgument(format!(
-                "invalid embedder backend '{other}' (expected 'hash' or 'onnx')"
+                "invalid embedder backend '{other}' (expected 'hash', 'onnx', or 'auto')"
             ))),
         }
     }
@@ -109,8 +110,29 @@ pub fn is_onnx_embed_compiled() -> bool {
     cfg!(feature = "onnx-embed")
 }
 
+/// Structured diagnostic describing CPU-only ONNX auto-discovery vs. `HashEmbedder` fallback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmbedderProbe {
+    pub requested_backend: EmbedderKind,
+    pub active_kind: EmbedderKind,
+    pub active_name: String,
+    pub active_dim: usize,
+    pub onnx_feature_compiled: bool,
+    pub onnx_assets_ready: bool,
+    pub fallback_to_hash: bool,
+    pub model_path: Option<String>,
+    pub tokenizer_path: Option<String>,
+    pub ort_dylib_path: Option<String>,
+    pub searched_model_dirs: Vec<String>,
+    pub searched_ort_paths: Vec<String>,
+    pub missing_components: Vec<String>,
+    pub diagnostic: String,
+}
+
 /// Resolve embedder configuration from CLI flags and `EnvStore`.
 /// `--offline` always forces the pure-Rust zero-download `HashEmbedder`.
+/// When unspecified, selects `EmbedderKind::Auto` to use local CPU ONNX if present
+/// (and compiled with `--features onnx-embed`), otherwise falls back cleanly to `HashEmbedder`.
 pub fn resolve_embedder_selection(
     cli_embedder: Option<EmbedderKind>,
     offline: bool,
@@ -125,16 +147,16 @@ pub fn resolve_embedder_selection(
     } else if let Some(raw) = env.get_prefixed("EMBEDDER") {
         EmbedderKind::from_str(&raw)?
     } else {
-        EmbedderKind::Hash
+        EmbedderKind::Auto
     };
 
     let model_dir = onnx_model_dir
+        .or_else(|| env.get_prefixed("EMBED_MODEL_DIR").map(PathBuf::from))
         .or_else(|| env.get_prefixed("ONNX_MODEL_DIR").map(PathBuf::from));
     let model_path = env.get_prefixed("ONNX_MODEL_PATH").map(PathBuf::from);
     let tokenizer_path = env.get_prefixed("ONNX_TOKENIZER_PATH").map(PathBuf::from);
     let ort_dylib_path = ort_dylib
-        .or_else(|| env.get_prefixed("ORT_DYLIB_PATH").map(PathBuf::from))
-        .or_else(|| env.get_raw("ORT_DYLIB_PATH").map(PathBuf::from));
+        .or_else(|| env.get_prefixed("ORT_DYLIB_PATH").map(PathBuf::from));
     let max_length = env
         .get_prefixed("ONNX_MAX_LENGTH")
         .and_then(|s| s.parse::<usize>().ok())
@@ -159,20 +181,369 @@ pub fn resolve_embedder_selection(
     })
 }
 
-pub fn build_embedder(selection: &EmbedderSelection) -> Result<Arc<dyn Embedder>, MemoryError> {
-    if selection.offline || selection.kind == EmbedderKind::Hash {
-        return Ok(Arc::new(HashEmbedder::default()));
+fn standard_workspace_model_dirs(workspace_root: Option<&Path>) -> Vec<PathBuf> {
+    let Some(root) = workspace_root else {
+        return Vec::new();
+    };
+    vec![
+        root.join(".tools").join("onnx"),
+        root.join("agent")
+            .join("data")
+            .join("models")
+            .join("nomic-embed-text-v1.5"),
+        root.join(".tools")
+            .join("models")
+            .join("nomic-embed-text-v1.5"),
+    ]
+}
+
+fn resolve_configured_path(raw: &Path, workspace_root: Option<&Path>) -> PathBuf {
+    if raw.is_absolute() {
+        return strip_verbatim_prefix(raw);
     }
+    let Some(raw_str) = raw.to_str() else {
+        return raw.to_path_buf();
+    };
+    if let Some(root) = workspace_root {
+        let from_agent = resolve_relative(raw_str, &root.join("agent"));
+        if from_agent.exists() {
+            return strip_verbatim_prefix(&from_agent);
+        }
+        let from_root = resolve_relative(raw_str, root);
+        if from_root.exists() {
+            return strip_verbatim_prefix(&from_root);
+        }
+        return strip_verbatim_prefix(&from_root);
+    }
+    raw.to_path_buf()
+}
+
+fn find_model_in_dir(dir: &Path) -> Option<PathBuf> {
+    [
+        dir.join("onnx").join("model.onnx"),
+        dir.join("model.onnx"),
+        dir.join("onnx").join("model_quantized.onnx"),
+        dir.join("model_quantized.onnx"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+fn find_tokenizer_near(dir: &Path) -> Option<PathBuf> {
+    [
+        dir.join("tokenizer.json"),
+        dir.join("onnx").join("tokenizer.json"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+struct DiscoveredOnnxAssets {
+    model_path: Option<PathBuf>,
+    tokenizer_path: Option<PathBuf>,
+    ort_dylib_path: Option<PathBuf>,
+    searched_model_dirs: Vec<PathBuf>,
+    searched_ort_paths: Vec<PathBuf>,
+}
+
+fn discover_onnx_assets(
+    workspace_root: Option<&Path>,
+    cfg: &OnnxEmbedderConfig,
+    search_system_path: bool,
+) -> DiscoveredOnnxAssets {
+    let mut searched_model_dirs = Vec::new();
+    if let Some(dir) = &cfg.model_dir {
+        searched_model_dirs.push(resolve_configured_path(dir, workspace_root));
+    }
+    for std_dir in standard_workspace_model_dirs(workspace_root) {
+        let clean = strip_verbatim_prefix(&std_dir);
+        if !searched_model_dirs.contains(&clean) {
+            searched_model_dirs.push(clean);
+        }
+    }
+
+    let model_path = if let Some(explicit_model) = cfg.model_path.as_deref() {
+        let resolved = resolve_configured_path(explicit_model, workspace_root);
+        resolved.is_file().then(|| strip_verbatim_prefix(&resolved))
+    } else {
+        searched_model_dirs
+            .iter()
+            .find_map(|d| find_model_in_dir(d))
+            .map(|p| strip_verbatim_prefix(&p))
+    };
+
+    let tokenizer_path = if let Some(explicit_tok) = cfg.tokenizer_path.as_deref() {
+        let resolved = resolve_configured_path(explicit_tok, workspace_root);
+        resolved.is_file().then(|| strip_verbatim_prefix(&resolved))
+    } else {
+        model_path
+            .as_deref()
+            .and_then(|mp| {
+                mp.parent()
+                    .map(|p| p.join("tokenizer.json"))
+                    .filter(|p| p.is_file())
+                    .or_else(|| {
+                        mp.parent()
+                            .and_then(Path::parent)
+                            .map(|p| p.join("tokenizer.json"))
+                            .filter(|p| p.is_file())
+                    })
+            })
+            .or_else(|| searched_model_dirs.iter().find_map(|d| find_tokenizer_near(d)))
+            .map(|p| strip_verbatim_prefix(&p))
+    };
+
+    let fname = ort_dylib_filename();
+    let mut searched_ort_paths = Vec::new();
+    let mut push_ort = |cand: PathBuf| {
+        let clean = strip_verbatim_prefix(&cand);
+        if !searched_ort_paths.contains(&clean) {
+            searched_ort_paths.push(clean);
+        }
+    };
+
+    let explicit_ort = cfg
+        .ort_dylib_path
+        .as_deref()
+        .map(|p| resolve_configured_path(p, workspace_root));
+    let ort_dylib_path = if let Some(p) = explicit_ort {
+        push_ort(p.clone());
+        p.is_file().then_some(p)
+    } else {
+        if search_system_path {
+            if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+                let trimmed = env_path.trim();
+                if !trimmed.is_empty() {
+                    push_ort(PathBuf::from(trimmed));
+                }
+            }
+        }
+        for dir in &searched_model_dirs {
+            push_ort(dir.join(fname));
+            push_ort(dir.join("lib").join(fname));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                push_ort(parent.join(fname));
+            }
+        }
+
+        let mut found = searched_ort_paths.iter().find(|p| p.is_file()).cloned();
+        if found.is_none() && search_system_path {
+            found = resolve_ort_dylib(None).map(|p| strip_verbatim_prefix(&p));
+        }
+        found
+    };
+
+    DiscoveredOnnxAssets {
+        model_path,
+        tokenizer_path,
+        ort_dylib_path,
+        searched_model_dirs,
+        searched_ort_paths,
+    }
+}
+
+/// Probe CPU-only ONNX auto-discovery state without downloading anything.
+pub fn probe_embedder(
+    workspace_root: Option<&Path>,
+    selection: &EmbedderSelection,
+) -> EmbedderProbe {
+    probe_embedder_with_opts(workspace_root, selection, true)
+}
+
+pub fn probe_embedder_with_opts(
+    workspace_root: Option<&Path>,
+    selection: &EmbedderSelection,
+    search_system_path: bool,
+) -> EmbedderProbe {
+    let onnx_feature_compiled = is_onnx_embed_compiled();
+    let DiscoveredOnnxAssets {
+        model_path,
+        tokenizer_path,
+        ort_dylib_path,
+        searched_model_dirs,
+        searched_ort_paths,
+    } = discover_onnx_assets(workspace_root, &selection.onnx, search_system_path);
+
+    let mut missing_components = Vec::new();
+    if model_path.is_none() {
+        missing_components.push("model.onnx (or onnx/model_quantized.onnx)".to_owned());
+    }
+    if tokenizer_path.is_none() {
+        missing_components.push("tokenizer.json".to_owned());
+    }
+    if ort_dylib_path.is_none() {
+        missing_components.push(ort_dylib_filename().to_owned());
+    }
+
+    let onnx_assets_ready = missing_components.is_empty();
+    let requested_effective = if selection.offline {
+        EmbedderKind::Hash
+    } else {
+        selection.kind
+    };
+    let use_onnx = requested_effective != EmbedderKind::Hash
+        && onnx_feature_compiled
+        && onnx_assets_ready;
+    let fallback_to_hash = requested_effective == EmbedderKind::Auto && !use_onnx;
+    let (active_kind, active_name, active_dim) = if use_onnx {
+        (
+            EmbedderKind::Onnx,
+            ONNX_EMBEDDER_NAME.to_owned(),
+            selection.onnx.target_dim.unwrap_or(DEFAULT_ONNX_DIM),
+        )
+    } else {
+        (
+            EmbedderKind::Hash,
+            HASH_EMBEDDER_NAME.to_owned(),
+            DEFAULT_HASH_DIM,
+        )
+    };
+
+    let searched_dirs_disp: Vec<String> = searched_model_dirs
+        .iter()
+        .map(|p| display_path(p))
+        .collect();
+    let searched_ort_disp: Vec<String> = searched_ort_paths
+        .iter()
+        .map(|p| display_path(p))
+        .collect();
+
+    let diagnostic = if selection.offline || requested_effective == EmbedderKind::Hash {
+        "HashEmbedder selected (offline pure-Rust CPU fallback; 0 downloads, 0 GB VRAM)".to_owned()
+    } else if use_onnx {
+        "ONNX CPU embedder ready (onnx-embed compiled + local model/tokenizer/ORT detected; 0 GB VRAM)".to_owned()
+    } else if !onnx_feature_compiled {
+        if onnx_assets_ready {
+            "local ONNX assets detected, but binary was built without --features onnx-embed; falling back to HashEmbedder".to_owned()
+        } else {
+            format!(
+                "onnx-embed feature not compiled and missing [{}] (checked {}); falling back to HashEmbedder",
+                missing_components.join(", "),
+                if searched_dirs_disp.is_empty() {
+                    "no workspace dirs".to_owned()
+                } else {
+                    searched_dirs_disp.join(", ")
+                }
+            )
+        }
+    } else {
+        format!(
+            "onnx-embed compiled, missing [{}] (checked {}); falling back to HashEmbedder (no auto-download)",
+            missing_components.join(", "),
+            if searched_dirs_disp.is_empty() {
+                "no workspace dirs".to_owned()
+            } else {
+                searched_dirs_disp.join(", ")
+            }
+        )
+    };
+
+    EmbedderProbe {
+        requested_backend: requested_effective,
+        active_kind,
+        active_name,
+        active_dim,
+        onnx_feature_compiled,
+        onnx_assets_ready,
+        fallback_to_hash,
+        model_path: model_path.as_deref().map(display_path),
+        tokenizer_path: tokenizer_path.as_deref().map(display_path),
+        ort_dylib_path: ort_dylib_path.as_deref().map(display_path),
+        searched_model_dirs: searched_dirs_disp,
+        searched_ort_paths: searched_ort_disp,
+        missing_components,
+        diagnostic,
+    }
+}
+
+pub fn build_embedder(selection: &EmbedderSelection) -> Result<Arc<dyn Embedder>, MemoryError> {
+    build_embedder_auto(None, selection).map(|(emb, _)| emb)
+}
+
+/// Build an embedder with workspace auto-discovery.
+/// `Hash`/`--offline` always uses `HashEmbedder`; `Onnx` fails strictly if unavailable;
+/// `Auto` selects CPU-only `OnnxEmbedder` when compiled and assets exist, otherwise
+/// falls back cleanly to `HashEmbedder` with a structured diagnostic.
+pub fn build_embedder_auto(
+    workspace_root: Option<&Path>,
+    selection: &EmbedderSelection,
+) -> Result<(Arc<dyn Embedder>, EmbedderProbe), MemoryError> {
+    let mut probe = probe_embedder(workspace_root, selection);
+    if selection.offline || selection.kind == EmbedderKind::Hash {
+        let emb: Arc<dyn Embedder> = Arc::new(HashEmbedder::default());
+        probe.active_kind = EmbedderKind::Hash;
+        probe.active_name = emb.name().to_owned();
+        probe.active_dim = emb.dim();
+        return Ok((emb, probe));
+    }
+
+    let discovered = discover_onnx_assets(workspace_root, &selection.onnx, true);
+    let resolved_cfg = OnnxEmbedderConfig {
+        model_dir: selection.onnx.model_dir.clone(),
+        model_path: discovered.model_path.or_else(|| selection.onnx.model_path.clone()),
+        tokenizer_path: discovered
+            .tokenizer_path
+            .or_else(|| selection.onnx.tokenizer_path.clone()),
+        ort_dylib_path: discovered
+            .ort_dylib_path
+            .or_else(|| selection.onnx.ort_dylib_path.clone()),
+        max_length: selection.onnx.max_length,
+        target_dim: selection.onnx.target_dim,
+    };
+
+    if selection.kind == EmbedderKind::Onnx {
+        #[cfg(feature = "onnx-embed")]
+        {
+            let emb: Arc<dyn Embedder> = Arc::new(OnnxEmbedder::load(&resolved_cfg)?);
+            probe.active_kind = EmbedderKind::Onnx;
+            probe.active_name = emb.name().to_owned();
+            probe.active_dim = emb.dim();
+            probe.fallback_to_hash = false;
+            return Ok((emb, probe));
+        }
+        #[cfg(not(feature = "onnx-embed"))]
+        {
+            let _ = resolved_cfg;
+            return Err(MemoryError::Embedder(
+                "onnx-embed Cargo feature is not enabled; rebuild with --features onnx-embed or select --embedder hash".to_owned(),
+            ));
+        }
+    }
+
+    // EmbedderKind::Auto: prefer CPU ONNX when compiled + ready, otherwise fallback to HashEmbedder.
     #[cfg(feature = "onnx-embed")]
     {
-        Ok(Arc::new(OnnxEmbedder::load(&selection.onnx)?))
+        if probe.onnx_assets_ready {
+            match OnnxEmbedder::load(&resolved_cfg) {
+                Ok(onnx) => {
+                    let emb: Arc<dyn Embedder> = Arc::new(onnx);
+                    probe.active_kind = EmbedderKind::Onnx;
+                    probe.active_name = emb.name().to_owned();
+                    probe.active_dim = emb.dim();
+                    probe.fallback_to_hash = false;
+                    return Ok((emb, probe));
+                }
+                Err(err) => {
+                    probe.diagnostic = format!(
+                        "ONNX auto-discovery found assets but failed to load ({err}); falling back to HashEmbedder"
+                    );
+                }
+            }
+        }
     }
     #[cfg(not(feature = "onnx-embed"))]
     {
-        Err(MemoryError::Embedder(
-            "onnx-embed Cargo feature is not enabled; rebuild with --features onnx-embed or select --embedder hash".to_owned(),
-        ))
+        let _ = resolved_cfg;
     }
+
+    let emb: Arc<dyn Embedder> = Arc::new(HashEmbedder::default());
+    probe.active_kind = EmbedderKind::Hash;
+    probe.active_name = emb.name().to_owned();
+    probe.active_dim = emb.dim();
+    probe.fallback_to_hash = true;
+    Ok((emb, probe))
 }
 
 /// Apply nomic-embed-text-v1.5 task prefix if not already present.
@@ -603,7 +974,6 @@ impl Embedder for OnnxEmbedder {
     }
 }
 
-#[cfg(feature = "onnx-embed")]
 fn ort_dylib_filename() -> &'static str {
     if cfg!(target_os = "windows") {
         "onnxruntime.dll"
@@ -614,7 +984,6 @@ fn ort_dylib_filename() -> &'static str {
     }
 }
 
-#[cfg(feature = "onnx-embed")]
 fn resolve_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
     let fname = ort_dylib_filename();
     if let Some(p) = explicit {
@@ -854,5 +1223,89 @@ mod tests {
         };
         let err2 = build_embedder(&sel2).err().expect("missing dylib must return Err");
         assert!(err2.to_string().contains("onnxruntime") || err2.to_string().contains("not found"));
+    }
+
+    #[test]
+    fn resolve_selection_defaults_to_auto_and_reads_embed_model_dir() {
+        let empty = EnvStore::default();
+        let sel_default = resolve_embedder_selection(None, false, None, None, &empty).unwrap();
+        assert_eq!(sel_default.kind, EmbedderKind::Auto);
+
+        let env = EnvStore::from_str_content(
+            "RUSTY_AI_EMBED_MODEL_DIR=/tmp/nomic\nORT_DYLIB_PATH=/tmp/libonnxruntime.so\n",
+        );
+        let sel = resolve_embedder_selection(None, false, None, None, &env).unwrap();
+        assert_eq!(sel.kind, EmbedderKind::Auto);
+        assert_eq!(sel.onnx.model_dir, Some(PathBuf::from("/tmp/nomic")));
+        assert_eq!(
+            sel.onnx.ort_dylib_path,
+            Some(PathBuf::from("/tmp/libonnxruntime.so"))
+        );
+    }
+
+    #[test]
+    fn auto_discovery_probes_standard_workspace_dirs_and_falls_back_cleanly() {
+        use tempfile::TempDir;
+
+        let ws = TempDir::new().unwrap();
+        let auto_sel = EmbedderSelection {
+            kind: EmbedderKind::Auto,
+            offline: false,
+            onnx: OnnxEmbedderConfig::default(),
+        };
+
+        // 1. Missing assets produce structured diagnostic and fall back to HashEmbedder.
+        let p_missing = probe_embedder_with_opts(Some(ws.path()), &auto_sel, false);
+        assert!(!p_missing.onnx_assets_ready);
+        assert!(p_missing.fallback_to_hash);
+        assert_eq!(p_missing.active_name, HASH_EMBEDDER_NAME);
+        assert_eq!(p_missing.missing_components.len(), 3);
+        assert!(p_missing.searched_model_dirs.iter().any(|d| d.contains(".tools")));
+        assert!(p_missing.searched_model_dirs.iter().all(|d| !d.contains(r"\\?\")));
+
+        // 2. Place stub assets in standard location <root>/.tools/onnx/ and detect all 3 cleanly.
+        let tools_onnx = ws.path().join(".tools").join("onnx");
+        std::fs::create_dir_all(&tools_onnx).unwrap();
+        std::fs::write(tools_onnx.join("model.onnx"), b"stub").unwrap();
+        std::fs::write(tools_onnx.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(tools_onnx.join(ort_dylib_filename()), b"stub-dll").unwrap();
+
+        let p_found = probe_embedder_with_opts(Some(ws.path()), &auto_sel, false);
+        assert!(p_found.onnx_assets_ready);
+        assert!(p_found.missing_components.is_empty());
+        assert!(p_found.model_path.as_deref().unwrap().contains("model.onnx"));
+        assert!(p_found.tokenizer_path.as_deref().unwrap().contains("tokenizer.json"));
+        assert!(p_found
+            .ort_dylib_path
+            .as_deref()
+            .unwrap()
+            .contains(ort_dylib_filename()));
+        assert!(!p_found.model_path.unwrap().contains(r"\\?\"));
+
+        // 3. Also detect agent/data/models/nomic-embed-text-v1.5/ layout.
+        let ws2 = TempDir::new().unwrap();
+        let data_model = ws2
+            .path()
+            .join("agent")
+            .join("data")
+            .join("models")
+            .join("nomic-embed-text-v1.5");
+        std::fs::create_dir_all(data_model.join("onnx")).unwrap();
+        std::fs::write(data_model.join("onnx").join("model_quantized.onnx"), b"stub").unwrap();
+        std::fs::write(data_model.join("tokenizer.json"), b"{}").unwrap();
+        let p_data = probe_embedder_with_opts(Some(ws2.path()), &auto_sel, false);
+        assert!(p_data.model_path.is_some());
+        assert!(p_data.tokenizer_path.is_some());
+        assert!(p_data.ort_dylib_path.is_none());
+
+        // 4. build_embedder_auto gracefully returns HashEmbedder when assets are missing.
+        let (emb, probe) = build_embedder_auto(Some(ws.path()), &EmbedderSelection {
+            kind: EmbedderKind::Auto,
+            offline: true,
+            onnx: OnnxEmbedderConfig::default(),
+        })
+        .unwrap();
+        assert_eq!(emb.name(), HASH_EMBEDDER_NAME);
+        assert_eq!(probe.active_kind, EmbedderKind::Hash);
     }
 }

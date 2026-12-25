@@ -1,9 +1,11 @@
 use clap::Args;
 use rusty_ai_core::config::{display_path, strip_verbatim_prefix, EnvStore, WorkspacePaths};
+use rusty_ai_core::identity::{IdentityBundle, MindState};
 use rusty_ai_core::release::{
     ReleaseManifest, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
 };
 use rusty_ai_db::StateDb;
+use rusty_ai_memory::{probe_embedder, resolve_embedder_selection};
 use rusty_ai_supervisor::{
     classify_vram_status, is_identity_alive, probe_http_health, query_gpu_vram,
     read_runtime_metadata, ProcessIdentity, VramStatus,
@@ -319,24 +321,109 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         });
     }
 
-    // Embedding backend check (CPU-only, 0 GB VRAM)
-    let configured_embedder = env
-        .get_prefixed("EMBEDDER")
-        .unwrap_or_else(|| "hash".to_owned());
-    let onnx_compiled = rusty_ai_memory::is_onnx_embed_compiled();
-    let emb_status = if configured_embedder.eq_ignore_ascii_case("onnx") && !onnx_compiled {
-        CheckStatus::Warn
-    } else {
-        CheckStatus::Ok
-    };
-    checks.push(CheckRow {
-        area: "Memory".to_owned(),
-        item: "Embedder".to_owned(),
-        status: emb_status,
-        detail: format!(
-            "configured={configured_embedder} onnx_embed_feature={onnx_compiled} device=cpu"
+    // Embedding backend & ONNX auto-discovery check (CPU-only, 0 GB VRAM)
+    match resolve_embedder_selection(None, false, None, None, &env) {
+        Ok(sel) => {
+            let probe = probe_embedder(Some(&paths.workspace_root), &sel);
+            let emb_status = if sel.kind == rusty_ai_memory::EmbedderKind::Onnx
+                && (!probe.onnx_feature_compiled || !probe.onnx_assets_ready)
+            {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Ok
+            };
+            checks.push(CheckRow {
+                area: "Memory".to_owned(),
+                item: "Embedder".to_owned(),
+                status: emb_status,
+                detail: format!(
+                    "requested={} active={} dim={} onnx_feature={} assets_ready={} fallback={} ({})",
+                    probe.requested_backend,
+                    probe.active_name,
+                    probe.active_dim,
+                    probe.onnx_feature_compiled,
+                    probe.onnx_assets_ready,
+                    probe.fallback_to_hash,
+                    probe.diagnostic
+                ),
+            });
+        }
+        Err(err) => {
+            checks.push(CheckRow {
+                area: "Memory".to_owned(),
+                item: "Embedder".to_owned(),
+                status: CheckStatus::Warn,
+                detail: format!("invalid embedder configuration: {err}"),
+            });
+        }
+    }
+
+    // Sovereign identity mind files (read-only check; validates mind-state.json strictly).
+    let bundle = IdentityBundle::load(&paths.memory_dir);
+    for (file, present, ok_detail) in [
+        (
+            "SOUL.md",
+            bundle.soul_present,
+            "present (protected core identity)".to_owned(),
         ),
-    });
+        (
+            "VALUES.md",
+            bundle.values_present,
+            "present (protected trust pact)".to_owned(),
+        ),
+        (
+            "BELIEFS.md",
+            bundle.beliefs_present,
+            format!("present ({} living belief(s))", bundle.belief_count),
+        ),
+    ] {
+        checks.push(CheckRow {
+            area: "Identity".to_owned(),
+            item: file.to_owned(),
+            status: if present {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if present {
+                format!("{ok_detail} ({})", display_path(&paths.memory_dir.join(file)))
+            } else {
+                format!("missing ({})", display_path(&paths.memory_dir.join(file)))
+            },
+        });
+    }
+    let ms_path = paths.memory_dir.join("mind-state.json");
+    if !ms_path.is_file() {
+        checks.push(CheckRow {
+            area: "Identity".to_owned(),
+            item: "mind-state.json".to_owned(),
+            status: CheckStatus::Warn,
+            detail: format!("missing ({})", display_path(&ms_path)),
+        });
+    } else {
+        match MindState::load_strict(&ms_path) {
+            Ok(ms) => checks.push(CheckRow {
+                area: "Identity".to_owned(),
+                item: "mind-state.json".to_owned(),
+                status: CheckStatus::Ok,
+                detail: format!(
+                    "schema_v{} name={} mood='{}' energy='{}' rhythm={} ({})",
+                    ms.schema_version,
+                    ms.name,
+                    ms.mood,
+                    ms.energy,
+                    ms.proactive_rhythm,
+                    display_path(&ms_path)
+                ),
+            }),
+            Err(err) => checks.push(CheckRow {
+                area: "Identity".to_owned(),
+                item: "mind-state.json".to_owned(),
+                status: CheckStatus::Fail,
+                detail: format!("invalid mind-state.json: {err} ({})", display_path(&ms_path)),
+            }),
+        }
+    }
 
     // Base GGUF (and optional adapter) existence / SHA-256 check
     if let Some(m) = &manifest {

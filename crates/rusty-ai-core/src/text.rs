@@ -110,7 +110,7 @@ fn strip_markdown_wrappers(input: &str) -> &str {
 }
 
 /// UTF-8-safe bounded floor char boundary helper (stable on rustc 1.84).
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     if max_bytes >= s.len() {
         return s.len();
     }

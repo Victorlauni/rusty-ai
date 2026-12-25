@@ -436,6 +436,18 @@ fn mcp_memory_stdio_end_to_end() {
         "# Hardware\n\nNVIDIA RTX 4070 Ti with 12282 MiB VRAM.\n",
     )
     .unwrap();
+    fs::write(
+        mem_repo.path().join("SOUL.md"),
+        "# SOUL — Rusty\nOriginal MCP soul.\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_repo.path().join("VALUES.md"),
+        "# VALUES — Rusty\nOriginal MCP values.\n",
+    )
+    .unwrap();
+    git_in(mem_repo.path(), &["add", "."]);
+    git_in(mem_repo.path(), &["commit", "-m", "seed mcp memory repo"]);
 
     let db_dir = TempDir::new().unwrap();
     let state_db = db_dir.path().join("state.db");
@@ -504,14 +516,14 @@ fn mcp_memory_stdio_end_to_end() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 4. tools/list lists all 6 tools with inputSchema
+    // 4. tools/list lists all 9 tools with inputSchema
     let tools = send_rpc(
         &mut stdin,
         &mut reader,
         serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let list = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(list.len(), 6);
+    assert_eq!(list.len(), 9);
     for t in list {
         assert!(t["inputSchema"].is_object());
     }
@@ -522,6 +534,9 @@ fn mcp_memory_stdio_end_to_end() {
         "memory_reindex",
         "memory_propose_note",
         "memory_forget",
+        "memory_record_episode",
+        "memory_update_mind_state",
+        "memory_propose_identity_edit",
         "hitl_item_create",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
@@ -541,7 +556,7 @@ fn mcp_memory_stdio_end_to_end() {
     assert_eq!(reidx["result"]["isError"], false);
     let reidx_payload: Value =
         serde_json::from_str(reidx["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(reidx_payload["files_updated"], 2);
+    assert_eq!(reidx_payload["files_updated"], 4);
 
     // 6. memory_search
     let search = send_rpc(
@@ -639,6 +654,133 @@ fn mcp_memory_stdio_end_to_end() {
     );
     assert_eq!(hitl["result"]["isError"], false);
 
+    // 11. memory_record_episode appends dated episode and incrementally reindexes
+    let ep = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_record_episode",
+                "arguments": {
+                    "title": "MCP Episode Smoke",
+                    "summary": "Recorded live via stdio MCP.",
+                    "emotional_tone": "curious",
+                    "tags": ["mcp", "smoke"],
+                    "date": "2026-12-24"
+                }
+            }
+        }),
+    );
+    assert_eq!(ep["result"]["isError"], false);
+    let ep_payload: Value =
+        serde_json::from_str(ep["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(ep_payload["rel_path"], "episodes/2026-12.md");
+    assert_eq!(ep_payload["reindexed"], true);
+
+    // 12. memory_update_mind_state creates/updates mind-state.json on non-main branch
+    let ms = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_update_mind_state",
+                "arguments": {
+                    "mood": "sharp",
+                    "add_obsession": "hybrid retrieval"
+                }
+            }
+        }),
+    );
+    assert_eq!(ms["result"]["isError"], false);
+    assert!(mem_repo.path().join("mind-state.json").is_file());
+
+    // 13. memory_propose_note and memory_forget strictly reject SOUL.md and VALUES.md
+    let prop_soul = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose_note",
+                "arguments": {
+                    "rel_path": "SOUL.md",
+                    "content": "overwrite attempt",
+                    "summary": "should fail"
+                }
+            }
+        }),
+    );
+    assert_eq!(prop_soul["result"]["isError"], true);
+    assert!(prop_soul["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("protected core identity"));
+
+    let forget_values = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_forget",
+                "arguments": {
+                    "rel_path": "VALUES.md",
+                    "fact_substring": "Original",
+                    "force": true
+                }
+            }
+        }),
+    );
+    assert_eq!(forget_values["result"]["isError"], true);
+    assert!(forget_values["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("protected core identity"));
+
+    // 14. memory_propose_identity_edit creates isolated proposal branch without touching SOUL.md
+    let id_prop = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose_identity_edit",
+                "arguments": {
+                    "target": "SOUL.md",
+                    "proposed_content": "# SOUL — Rusty\nProposed MCP soul edit.\n",
+                    "rationale": "Debate a sharper opening line."
+                }
+            }
+        }),
+    );
+    assert_eq!(id_prop["result"]["isError"], false);
+    let id_prop_payload: Value =
+        serde_json::from_str(id_prop["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let prop_branch = id_prop_payload["proposal_branch"].as_str().unwrap().to_owned();
+    assert!(prop_branch.starts_with("agent/identity-proposal-"));
+    assert_eq!(id_prop_payload["working_tree_modified"], false);
+    assert_eq!(
+        fs::read_to_string(mem_repo.path().join("SOUL.md")).unwrap(),
+        "# SOUL — Rusty\nOriginal MCP soul.\n"
+    );
+    let branch_soul = String::from_utf8_lossy(
+        &git_in(mem_repo.path(), &["show", &format!("{prop_branch}:SOUL.md")]).stdout,
+    )
+    .into_owned();
+    assert_eq!(branch_soul, "# SOUL — Rusty\nProposed MCP soul edit.\n");
+
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
@@ -647,11 +789,14 @@ fn mcp_memory_stdio_end_to_end() {
     let items = db
         .list_items(rusty_ai_db::ListItemsFilter::default())
         .unwrap();
-    assert_eq!(items.len(), 2);
+    assert_eq!(items.len(), 3);
     assert!(items
         .iter()
         .all(|i| i.status == rusty_ai_db::ItemStatus::NeedsYou));
     assert!(items.iter().any(|i| i.title == "Approve MCP config"));
+    assert!(items
+        .iter()
+        .any(|i| i.title == "Review core identity proposal: SOUL.md"));
 }
 
 #[test]
@@ -777,8 +922,14 @@ fn render_configs_wires_proxy_and_rusty_ai_memory_only() {
 
     let cordis_path = agent.join("harness/.generated/cordis.patch.yml");
     let mcp_path = agent.join("harness/.generated/mcp-servers.json");
+    let prompt_path = agent.join("harness/.generated/rusty-system-prompt.md");
     let cordis = fs::read_to_string(&cordis_path).unwrap();
     let mcp = fs::read_to_string(&mcp_path).unwrap();
+    let sys_prompt = fs::read_to_string(&prompt_path).unwrap();
+    assert!(!sys_prompt.contains('\r'), "rusty-system-prompt.md must use LF endings");
+    assert!(sys_prompt.contains("=== SOUL ==="));
+    assert!(sys_prompt.contains("=== VALUES ==="));
+    assert!(sys_prompt.contains("=== Operating Contract (Chat) ==="));
 
     // Valid YAML and JSON.
     let cordis_val: serde_yaml::Value = serde_yaml::from_str(&cordis).expect("valid YAML");
@@ -1165,4 +1316,96 @@ fn trace_tag_redacts_secrets_in_edited_response_and_note() {
     assert!(ed.contains("[REDACTED:anthropic_api_key]"));
     assert!(!note.contains(&fake_note));
     assert!(note.contains("[REDACTED:huggingface_token]"));
+}
+
+#[test]
+fn mind_status_prompt_and_doctor_identity_checks_are_readonly_and_clean() {
+    let temp = TempDir::new().unwrap();
+    let agent = temp.path().join("agent");
+    let memory = temp.path().join("memory");
+    fs::create_dir_all(memory.join("episodes")).unwrap();
+    fs::create_dir_all(&agent).unwrap();
+    let manifest_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.yaml");
+    fs::copy(manifest_src, agent.join("agent-release.yaml")).unwrap();
+
+    fs::write(memory.join("SOUL.md"), "# SOUL — Rusty\nSharp Kurisu energy.\n").unwrap();
+    fs::write(memory.join("VALUES.md"), "# VALUES — Rusty\nZero secret leaks.\n").unwrap();
+    fs::write(memory.join("BELIEFS.md"), "# BELIEFS\n## 2026-12-24 — Local first\nStance.\n").unwrap();
+    fs::write(
+        memory.join("mind-state.json"),
+        r#"{
+  "schema_version": 1,
+  "name": "Rusty",
+  "mood": "snarky and sharp",
+  "energy": "high",
+  "active_obsessions": ["git diffing beliefs"],
+  "running_jokes": ["overfitting on vibes"],
+  "recent_callbacks": [],
+  "curiosity_domains": ["science"],
+  "proactive_rhythm": "chatty_friend",
+  "last_ping_at": null,
+  "updated_at": "2026-12-24T23:17:00Z"
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        memory.join("episodes/2026-12.md"),
+        "# Episodes\n## 2026-12-24 — Genesis\nAwake.\n",
+    )
+    .unwrap();
+
+    let st_out = rusty_ai()
+        .args(["mind", "status", "--root"])
+        .arg(temp.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(st_out.status.success(), "{}", String::from_utf8_lossy(&st_out.stderr));
+    let st_str = String::from_utf8_lossy(&st_out.stdout);
+    assert!(!st_str.contains(r"\\?\"), "verbatim prefix leaked: {st_str}");
+    let st: Value = serde_json::from_str(&st_str).unwrap();
+    assert_eq!(st["soul_present"], true);
+    assert_eq!(st["values_present"], true);
+    assert_eq!(st["beliefs_present"], true);
+    assert_eq!(st["mind_state_present"], true);
+    assert_eq!(st["mood"], "snarky and sharp");
+    assert_eq!(st["belief_count"], 1);
+    assert_eq!(st["episode_count"], 1);
+    assert!(st["active_embedder"]["diagnostic"].as_str().is_some());
+
+    for (mode, needle) in [
+        ("chat", "=== Operating Contract (Chat) ==="),
+        ("brief", "NO_REPLY"),
+        ("reflect", "L<n>#<4-hex>"),
+    ] {
+        let p_out = rusty_ai()
+            .args(["mind", "prompt", "--mode", mode, "--root"])
+            .arg(temp.path())
+            .output()
+            .unwrap();
+        assert!(p_out.status.success(), "{}", String::from_utf8_lossy(&p_out.stderr));
+        let p_str = String::from_utf8_lossy(&p_out.stdout);
+        assert!(p_str.contains("Sharp Kurisu energy."));
+        assert!(p_str.contains("snarky and sharp"));
+        assert!(p_str.contains(needle), "mode {mode} missing {needle}");
+    }
+
+    let doc_out = rusty_ai()
+        .args(["doctor", "--skip-hash", "--json", "--root"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    let doc_str = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(!doc_str.contains(r"\\?\"), "doctor leaked verbatim prefix: {doc_str}");
+    let doc: Value = serde_json::from_str(&doc_str).unwrap();
+    let checks = doc["checks"].as_array().unwrap();
+    for item in ["SOUL.md", "VALUES.md", "BELIEFS.md", "mind-state.json", "Embedder"] {
+        let found = checks
+            .iter()
+            .find(|c| c["item"] == item)
+            .unwrap_or_else(|| panic!("missing doctor check {item}"));
+        assert_eq!(found["status"], "ok", "unexpected status for {item}: {found}");
+    }
+    assert!(!agent.join("data").exists(), "doctor/mind must not create data/");
 }

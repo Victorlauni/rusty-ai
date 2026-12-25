@@ -222,6 +222,7 @@ fn validate_rusty_ai(args: &[&str]) -> Result<(), PolicyError> {
     match args {
         ["--version"] | ["--help"] => Ok(()),
         ["status"] | ["status", "--json"] => Ok(()),
+        ["mind", "status"] | ["mind", "status", "--json"] => Ok(()),
         ["doctor", rest @ ..] => {
             for arg in rest {
                 if !matches!(*arg, "--json" | "--skip-hash") {
@@ -361,6 +362,12 @@ mod tests {
         assert!(validate_readonly_command("rusty-ai", &["doctor", "--json"]).is_ok());
         assert!(validate_readonly_command("rusty-ai", &["status"]).is_ok());
         assert!(validate_readonly_command("rusty-ai", &["status", "--json"]).is_ok());
+        assert!(validate_readonly_command("rusty-ai", &["mind", "status"]).is_ok());
+        assert!(validate_readonly_command("rusty-ai", &["mind", "status", "--json"]).is_ok());
+        assert!(matches!(
+            validate_readonly_command("rusty-ai", &["mind", "status", "--root", "/tmp"]),
+            Err(PolicyError::SubcommandNotAllowed { .. })
+        ));
         assert!(validate_readonly_command("rusty-ai", &["release", "check"]).is_ok());
         assert!(validate_readonly_command("rusty-ai", &["items", "list", "--all"]).is_ok());
         assert!(validate_readonly_command(

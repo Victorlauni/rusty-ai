@@ -1,6 +1,7 @@
 use anyhow::Context;
 use clap::Args;
 use rusty_ai_core::config::{strip_verbatim_prefix, EnvStore, WorkspacePaths};
+use rusty_ai_core::identity::{assemble_system_prompt, IdentityBundle, PromptMode};
 use rusty_ai_core::release::ReleaseManifest;
 use rusty_ai_memory::write_lf_atomic;
 use serde::Serialize;
@@ -30,6 +31,7 @@ struct RenderReport {
     binary: String,
     cordis_patch_path: String,
     mcp_servers_path: String,
+    system_prompt_path: String,
     model_alias: String,
 }
 
@@ -152,9 +154,17 @@ pub fn run(args: RenderConfigsArgs) -> anyhow::Result<()> {
     let out_dir = paths.agent_dir.join("harness").join(".generated");
     let cordis_dst = out_dir.join("cordis.patch.yml");
     let mcp_dst = out_dir.join("mcp-servers.json");
+    let prompt_dst = out_dir.join("rusty-system-prompt.md");
+
+    let bundle = IdentityBundle::load(&paths.memory_dir);
+    let system_prompt = format!(
+        "{}\n",
+        assemble_system_prompt(&bundle, PromptMode::Chat, &[])
+    );
 
     write_lf_atomic(&cordis_dst, &cordis_yaml)?;
     write_lf_atomic(&mcp_dst, &mcp_json)?;
+    write_lf_atomic(&prompt_dst, &system_prompt)?;
 
     let report = RenderReport {
         ok: true,
@@ -162,6 +172,7 @@ pub fn run(args: RenderConfigsArgs) -> anyhow::Result<()> {
         binary: bin_posix,
         cordis_patch_path: to_posix_path(&cordis_dst),
         mcp_servers_path: to_posix_path(&mcp_dst),
+        system_prompt_path: to_posix_path(&prompt_dst),
         model_alias,
     };
 
@@ -171,6 +182,7 @@ pub fn run(args: RenderConfigsArgs) -> anyhow::Result<()> {
         println!("Rendered dsh configs via proxy {}:", report.proxy_base_url);
         println!("  [OK] {}", report.cordis_patch_path);
         println!("  [OK] {}", report.mcp_servers_path);
+        println!("  [OK] {}", report.system_prompt_path);
     }
 
     Ok(())

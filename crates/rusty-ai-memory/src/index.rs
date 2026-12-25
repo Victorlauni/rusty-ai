@@ -1,7 +1,8 @@
 use crate::embedder::{cosine_similarity, decode_f32_le, encode_f32_le, Embedder};
 use crate::error::MemoryError;
 use crate::markdown::{
-    chunk_markdown, collect_memory_markdown_files, sha256_hex, DEFAULT_MAX_WALK_DEPTH,
+    chunk_markdown, classify_memory_path, collect_memory_markdown_files, sha256_hex, ChunkKind,
+    DEFAULT_MAX_WALK_DEPTH,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -11,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Instant, UNIX_EPOCH};
 
-pub const SUPPORTED_INDEX_SCHEMA_VERSION: i64 = 1;
+pub const SUPPORTED_INDEX_SCHEMA_VERSION: i64 = 2;
 pub const WRITE_FLOOR_KEY: &str = "write_floor";
 pub const RRF_K: f64 = 60.0;
 const SNIPPET_MAX_BYTES: usize = 400;
 
-const MIGRATION_V1_SQL: &str = r#"
+const MIGRATION_V2_FRESH_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -32,6 +33,7 @@ CREATE TABLE IF NOT EXISTS memory_files (
 CREATE TABLE IF NOT EXISTS memory_chunks (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
     rel_path       TEXT NOT NULL,
+    kind           TEXT NOT NULL DEFAULT 'note',
     heading        TEXT NOT NULL,
     start_line     INTEGER NOT NULL,
     end_line       INTEGER NOT NULL,
@@ -43,6 +45,7 @@ CREATE TABLE IF NOT EXISTS memory_chunks (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_chunks_rel_path ON memory_chunks(rel_path);
+CREATE INDEX IF NOT EXISTS idx_memory_chunks_kind ON memory_chunks(kind);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
     rel_path,
@@ -68,6 +71,19 @@ CREATE TRIGGER IF NOT EXISTS memory_chunks_au AFTER UPDATE ON memory_chunks BEGI
     INSERT INTO memory_fts(rowid, rel_path, heading, content)
     VALUES (new.id, new.rel_path, new.heading, new.content);
 END;
+"#;
+
+const MIGRATION_V1_TO_V2_SQL: &str = r#"
+ALTER TABLE memory_chunks ADD COLUMN kind TEXT NOT NULL DEFAULT 'note';
+UPDATE memory_chunks SET kind = CASE
+    WHEN lower(rel_path) = 'soul.md' THEN 'soul'
+    WHEN lower(rel_path) = 'values.md' THEN 'values'
+    WHEN lower(rel_path) = 'beliefs.md' THEN 'belief'
+    WHEN lower(rel_path) = 'memory.md' OR lower(rel_path) LIKE 'memory/%' THEN 'fact'
+    WHEN lower(rel_path) LIKE 'episodes/%' THEN 'episode'
+    ELSE 'note'
+END;
+CREATE INDEX IF NOT EXISTS idx_memory_chunks_kind ON memory_chunks(kind);
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +135,7 @@ pub struct ReindexReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {
     pub rel_path: String,
+    pub kind: ChunkKind,
     pub heading: String,
     pub start_line: usize,
     pub end_line: usize,
@@ -349,15 +366,17 @@ impl MemoryIndex {
                         "embed_documents returned mismatched vector count".to_owned(),
                     ));
                 }
+                let kind = classify_memory_path(rel_path);
                 let mut ins = tx.prepare(
                     "INSERT INTO memory_chunks
-                     (rel_path, heading, start_line, end_line, content, content_sha256, embedding_blob, embedder_name)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
+                     (rel_path, kind, heading, start_line, end_line, content, content_sha256, embedding_blob, embedder_name)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
                 )?;
                 for (chunk, emb) in chunks.iter().zip(embeddings.iter()) {
                     let blob = encode_f32_le(emb);
                     ins.execute(params![
                         chunk.rel_path,
+                        kind.as_str(),
                         chunk.heading,
                         chunk.start_line as i64,
                         chunk.end_line as i64,
@@ -424,6 +443,17 @@ impl MemoryIndex {
         mode: SearchMode,
         embedder: &dyn Embedder,
     ) -> Result<SearchResponse, MemoryError> {
+        self.search_with_kind(query, top_k, mode, None, embedder)
+    }
+
+    pub fn search_with_kind(
+        &self,
+        query: &str,
+        top_k: usize,
+        mode: SearchMode,
+        kind_filter: Option<ChunkKind>,
+        embedder: &dyn Embedder,
+    ) -> Result<SearchResponse, MemoryError> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Err(MemoryError::InvalidArgument(
@@ -432,20 +462,42 @@ impl MemoryIndex {
         }
         let k = top_k.clamp(1, 50);
         let candidate_limit = (k * 4).max(20);
+        let kind_str = kind_filter.map(ChunkKind::as_str);
 
         let mut fts_ranks: HashMap<i64, usize> = HashMap::new();
         if matches!(mode, SearchMode::Hybrid | SearchMode::Fts) {
             let fts_query = build_safe_fts_query(trimmed);
             if !fts_query.is_empty() {
-                let mut stmt = self.conn.prepare(
-                    "SELECT rowid FROM memory_fts
-                     WHERE memory_fts MATCH ?1
-                     ORDER BY bm25(memory_fts), rowid ASC
-                     LIMIT ?2;",
-                )?;
-                let ids = stmt
-                    .query_map(params![fts_query, candidate_limit as i64], |r| r.get::<_, i64>(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut ids: Vec<i64> = Vec::new();
+                if let Some(ks) = kind_str {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT memory_fts.rowid FROM memory_fts
+                         JOIN memory_chunks ON memory_chunks.id = memory_fts.rowid
+                         WHERE memory_fts MATCH ?1 AND memory_chunks.kind = ?2
+                         ORDER BY bm25(memory_fts), memory_fts.rowid ASC
+                         LIMIT ?3;",
+                    )?;
+                    let rows = stmt.query_map(
+                        params![fts_query, ks, candidate_limit as i64],
+                        |r| r.get::<_, i64>(0),
+                    )?;
+                    for row in rows {
+                        ids.push(row?);
+                    }
+                } else {
+                    let mut stmt = self.conn.prepare(
+                        "SELECT rowid FROM memory_fts
+                         WHERE memory_fts MATCH ?1
+                         ORDER BY bm25(memory_fts), rowid ASC
+                         LIMIT ?2;",
+                    )?;
+                    let rows = stmt.query_map(params![fts_query, candidate_limit as i64], |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+                    for row in rows {
+                        ids.push(row?);
+                    }
+                }
                 for (idx, id) in ids.into_iter().enumerate() {
                     fts_ranks.insert(id, idx + 1);
                 }
@@ -468,22 +520,42 @@ impl MemoryIndex {
                 }
             }
             let query_vec = embedder.embed_query(trimmed)?;
-            let mut stmt = self
-                .conn
-                .prepare("SELECT id, embedding_blob FROM memory_chunks WHERE embedder_name = ?1;")?;
             let mut scored: Vec<(i64, f32)> = Vec::new();
-            let rows = stmt.query_map(params![embedder.name()], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
-            })?;
-            for row in rows {
-                let (id, blob) = row?;
-                let emb = decode_f32_le(&blob);
-                if emb.len() != query_vec.len() {
-                    continue;
+            if let Some(ks) = kind_str {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, embedding_blob FROM memory_chunks WHERE embedder_name = ?1 AND kind = ?2;",
+                )?;
+                let rows = stmt.query_map(params![embedder.name(), ks], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, blob) = row?;
+                    let emb = decode_f32_le(&blob);
+                    if emb.len() != query_vec.len() {
+                        continue;
+                    }
+                    let sim = cosine_similarity(&query_vec, &emb);
+                    if sim > 0.0 {
+                        scored.push((id, sim));
+                    }
                 }
-                let sim = cosine_similarity(&query_vec, &emb);
-                if sim > 0.0 {
-                    scored.push((id, sim));
+            } else {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, embedding_blob FROM memory_chunks WHERE embedder_name = ?1;",
+                )?;
+                let rows = stmt.query_map(params![embedder.name()], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for row in rows {
+                    let (id, blob) = row?;
+                    let emb = decode_f32_le(&blob);
+                    if emb.len() != query_vec.len() {
+                        continue;
+                    }
+                    let sim = cosine_similarity(&query_vec, &emb);
+                    if sim > 0.0 {
+                        scored.push((id, sim));
+                    }
                 }
             }
             scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -506,18 +578,23 @@ impl MemoryIndex {
 
         let mut hits = Vec::with_capacity(ranked.len());
         let mut fetch = self.conn.prepare(
-            "SELECT rel_path, heading, start_line, end_line, content
+            "SELECT rel_path, kind, heading, start_line, end_line, content
              FROM memory_chunks WHERE id = ?1;",
         )?;
         for (id, score) in ranked {
             let hit = fetch
                 .query_row(params![id], |r| {
-                    let content: String = r.get(4)?;
+                    let rel_path: String = r.get(0)?;
+                    let kind_raw: String = r.get(1)?;
+                    let kind = ChunkKind::from_str(&kind_raw)
+                        .unwrap_or_else(|_| classify_memory_path(&rel_path));
+                    let content: String = r.get(5)?;
                     Ok(SearchHit {
-                        rel_path: r.get(0)?,
-                        heading: r.get(1)?,
-                        start_line: r.get::<_, i64>(2)? as usize,
-                        end_line: r.get::<_, i64>(3)? as usize,
+                        rel_path,
+                        kind,
+                        heading: r.get(2)?,
+                        start_line: r.get::<_, i64>(3)? as usize,
+                        end_line: r.get::<_, i64>(4)? as usize,
                         score: (score * 1_000_000.0).round() / 1_000_000.0,
                         fts_rank: fts_ranks.get(&id).copied(),
                         vec_rank: vec_ranks.get(&id).copied(),
@@ -587,10 +664,18 @@ fn run_migrations(conn: &mut Connection) -> Result<(), MemoryError> {
     }
     let version: i64 = tx.query_row("PRAGMA user_version;", [], |r| r.get(0))?;
     if version < 1 {
-        tx.execute_batch(MIGRATION_V1_SQL)?;
+        tx.execute_batch(MIGRATION_V2_FRESH_SQL)?;
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO NOTHING;",
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![WRITE_FLOOR_KEY, SUPPORTED_INDEX_SCHEMA_VERSION.to_string()],
+        )?;
+        tx.pragma_update(None, "user_version", SUPPORTED_INDEX_SCHEMA_VERSION)?;
+    } else if version < 2 {
+        tx.execute_batch(MIGRATION_V1_TO_V2_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
             params![WRITE_FLOOR_KEY, SUPPORTED_INDEX_SCHEMA_VERSION.to_string()],
         )?;
         tx.pragma_update(None, "user_version", SUPPORTED_INDEX_SCHEMA_VERSION)?;
@@ -786,7 +871,7 @@ mod tests {
             err,
             MemoryError::SchemaWriteFloorTooNew {
                 db_write_floor: 42,
-                supported_version: 1
+                supported_version: SUPPORTED_INDEX_SCHEMA_VERSION
             }
         ));
     }
@@ -873,5 +958,115 @@ mod tests {
         let search_ok = idx.search("VRAM", 5, SearchMode::Vec, &alt_emb).unwrap();
         assert_eq!(search_ok.embedder_dim, 128);
         assert_eq!(search_ok.hits.len(), 1);
+    }
+
+    #[test]
+    fn indexes_living_mind_files_with_chunk_kinds_and_filters() {
+        let mem = TempDir::new().unwrap();
+        fs::create_dir_all(mem.path().join("episodes")).unwrap();
+        fs::create_dir_all(mem.path().join("memory")).unwrap();
+        fs::create_dir_all(mem.path().join("notes")).unwrap();
+
+        fs::write(mem.path().join("SOUL.md"), "# SOUL\n\nQuantum phoenix identity anchor.\n").unwrap();
+        fs::write(mem.path().join("VALUES.md"), "# VALUES\n\nQuantum phoenix trust pact.\n").unwrap();
+        fs::write(mem.path().join("BELIEFS.md"), "# BELIEFS\n\nQuantum phoenix stance.\n").unwrap();
+        fs::write(mem.path().join("MEMORY.md"), "# MEMORY\n\nQuantum phoenix durable fact.\n").unwrap();
+        fs::write(
+            mem.path().join("episodes/2026-12.md"),
+            "# Ep\n\n## 2026-12-24 — Genesis\nQuantum phoenix episode entry.\n",
+        )
+        .unwrap();
+        fs::write(mem.path().join("memory/topic.md"), "# Topic\n\nQuantum phoenix topic fact.\n").unwrap();
+        fs::write(mem.path().join("notes/misc.md"), "# Misc\n\nQuantum phoenix note.\n").unwrap();
+
+        let emb = HashEmbedder::default();
+        let mut idx = MemoryIndex::open_in_memory().unwrap();
+        let rep = idx.reindex(mem.path(), &emb, false).unwrap();
+        assert_eq!(rep.files_updated, 7);
+
+        let all = idx.search("quantum phoenix", 10, SearchMode::Hybrid, &emb).unwrap();
+        assert_eq!(all.hits.len(), 7);
+        let kinds: HashSet<ChunkKind> = all.hits.iter().map(|h| h.kind).collect();
+        for expected in [
+            ChunkKind::Soul,
+            ChunkKind::Values,
+            ChunkKind::Belief,
+            ChunkKind::Fact,
+            ChunkKind::Episode,
+            ChunkKind::Note,
+        ] {
+            assert!(kinds.contains(&expected), "missing chunk kind {expected:?}");
+        }
+
+        let ep_only = idx
+            .search_with_kind("quantum phoenix", 10, SearchMode::Hybrid, Some(ChunkKind::Episode), &emb)
+            .unwrap();
+        assert_eq!(ep_only.hits.len(), 1);
+        assert_eq!(ep_only.hits[0].rel_path, "episodes/2026-12.md");
+        assert_eq!(ep_only.hits[0].kind, ChunkKind::Episode);
+    }
+
+    #[test]
+    fn migrates_v1_index_schema_to_v2_and_backfills_kinds() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("legacy-v1.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO schema_meta VALUES ('write_floor', '1');
+                 INSERT INTO schema_meta VALUES ('embedder_name', 'hash-ngram-v1');
+                 INSERT INTO schema_meta VALUES ('embedder_dim', '256');
+                 CREATE TABLE memory_files (rel_path TEXT PRIMARY KEY, sha256 TEXT NOT NULL, mtime_ms INTEGER NOT NULL, line_count INTEGER NOT NULL);
+                 INSERT INTO memory_files VALUES ('SOUL.md', 'abc', 1, 1);
+                 INSERT INTO memory_files VALUES ('episodes/2026-12.md', 'def', 1, 1);
+                 CREATE TABLE memory_chunks (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     rel_path TEXT NOT NULL,
+                     heading TEXT NOT NULL,
+                     start_line INTEGER NOT NULL,
+                     end_line INTEGER NOT NULL,
+                     content TEXT NOT NULL,
+                     content_sha256 TEXT NOT NULL,
+                     embedding_blob BLOB NOT NULL,
+                     embedder_name TEXT NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE memory_fts USING fts5(rel_path, heading, content, content='memory_chunks', content_rowid='id');
+                 CREATE TRIGGER memory_chunks_ai AFTER INSERT ON memory_chunks BEGIN
+                     INSERT INTO memory_fts(rowid, rel_path, heading, content) VALUES (new.id, new.rel_path, new.heading, new.content);
+                 END;
+                 INSERT INTO memory_chunks (rel_path, heading, start_line, end_line, content, content_sha256, embedding_blob, embedder_name)
+                 VALUES ('SOUL.md', 'SOUL', 1, 1, 'identity text', 's1', X'00000000', 'hash-ngram-v1');
+                 INSERT INTO memory_chunks (rel_path, heading, start_line, end_line, content, content_sha256, embedding_blob, embedder_name)
+                 VALUES ('episodes/2026-12.md', 'Genesis', 1, 1, 'episode text', 's2', X'00000000', 'hash-ngram-v1');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+
+        let idx = MemoryIndex::open(&db_path).unwrap();
+        let ver: i64 = idx
+            .conn()
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SUPPORTED_INDEX_SCHEMA_VERSION);
+        let floor: String = idx
+            .conn()
+            .query_row("SELECT value FROM schema_meta WHERE key = 'write_floor';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(floor, "2");
+        let soul_kind: String = idx
+            .conn()
+            .query_row("SELECT kind FROM memory_chunks WHERE rel_path = 'SOUL.md';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(soul_kind, "soul");
+        let ep_kind: String = idx
+            .conn()
+            .query_row("SELECT kind FROM memory_chunks WHERE rel_path = 'episodes/2026-12.md';", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ep_kind, "episode");
+        idx.conn()
+            .execute("INSERT INTO memory_fts(memory_fts) VALUES('integrity-check');", [])
+            .unwrap();
     }
 }

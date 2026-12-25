@@ -2,6 +2,7 @@ use crate::catchup::{recover_and_claim, DEFAULT_GRACE_WINDOW_MS};
 use crate::error::ProactiveError;
 use crate::precheck::{run_precheck, run_spawned_with_timeout, PrecheckOutcome, DEFAULT_PRECHECK_TIMEOUT};
 use crate::reflect::{normalize_chat_completions_url, DEFAULT_MODEL_ALIAS, DEFAULT_PROXY_CHAT_URL};
+use rusty_ai_core::identity::{assemble_system_prompt, IdentityBundle, PromptMode};
 use rusty_ai_core::secrets::redact_secret_like;
 use rusty_ai_core::text::{fence_untrusted, is_quiet_no_reply};
 use rusty_ai_db::{
@@ -178,16 +179,23 @@ MEMORY.md excerpt (untrusted fenced data):
     )
 }
 
-async fn call_proxy_brief(cfg: &BriefConfig, prompt: &str) -> Result<String, ProactiveError> {
+/// Build the dynamic system prompt for `brief` using Rusty's `IdentityBundle`.
+pub fn build_brief_system_prompt(memory_dir: &Path) -> String {
+    let bundle = IdentityBundle::load(memory_dir);
+    assemble_system_prompt(&bundle, PromptMode::Brief, &[])
+}
+
+async fn call_proxy_brief(
+    cfg: &BriefConfig,
+    system_prompt: &str,
+    prompt: &str,
+) -> Result<String, ProactiveError> {
     let endpoint = normalize_chat_completions_url(&cfg.proxy_url);
     let client = reqwest::Client::builder().timeout(cfg.llm_timeout).build()?;
     let body = json!({
         "model": cfg.model,
         "messages": [
-            {
-                "role": "system",
-                "content": "You are a read-only local proactive assistant. Never propose writing secrets or committing directly to main. Reply with NO_REPLY if nothing requires action."
-            },
+            { "role": "system", "content": system_prompt },
             { "role": "user", "content": prompt }
         ],
         "temperature": 0.2,
@@ -315,6 +323,7 @@ pub async fn run_brief(cfg: BriefConfig) -> Result<BriefReport, ProactiveError> 
         precheck_outcome = Some(outcome);
     }
 
+    let system_prompt = build_brief_system_prompt(&cfg.memory_dir);
     let prompt = build_brief_prompt(&cfg);
     if cfg.dry_run {
         return Ok(BriefReport {
@@ -324,13 +333,13 @@ pub async fn run_brief(cfg: BriefConfig) -> Result<BriefReport, ProactiveError> 
             precheck: precheck_outcome,
             quiet: true,
             response_text: None,
-            prompt_preview: Some(prompt),
+            prompt_preview: Some(format!("{system_prompt}\n\n=== Brief Request ===\n{prompt}")),
             run_id: None,
         });
     }
 
     let raw_reply = match cfg.backend {
-        BriefBackend::Proxy => call_proxy_brief(&cfg, &prompt).await,
+        BriefBackend::Proxy => call_proxy_brief(&cfg, &system_prompt, &prompt).await,
         BriefBackend::Dsh => call_dsh_brief(&cfg, &prompt),
     };
     let raw_reply = match raw_reply {

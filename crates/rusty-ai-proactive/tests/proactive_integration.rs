@@ -512,3 +512,88 @@ async fn brief_and_reflect_reuse_claimed_pending_slot_without_duplicates() {
         ProactiveRunState::Completed
     );
 }
+
+#[tokio::test]
+async fn brief_and_reflect_weave_identity_bundle_into_system_prompt() {
+    let mem_repo = init_memory_repo("bootstrap/identity-prompt", "# Memory\n- Rule: Keep LLM in VRAM.\n");
+    fs::write(
+        mem_repo.path().join("SOUL.md"),
+        "# SOUL — Rusty\nSentinelKurisuVoiceToken\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_repo.path().join("VALUES.md"),
+        "# VALUES — Rusty\nSentinelTrustPactToken\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_repo.path().join("mind-state.json"),
+        r#"{
+  "schema_version": 1,
+  "name": "Rusty",
+  "mood": "SentinelSharpMood",
+  "energy": "high",
+  "active_obsessions": ["spiking nets"],
+  "running_jokes": ["overfitting on vibes"],
+  "recent_callbacks": [],
+  "curiosity_domains": ["science"],
+  "proactive_rhythm": "chatty_friend",
+  "last_ping_at": null,
+  "updated_at": "2026-12-24T23:17:00Z"
+}
+"#,
+    )
+    .unwrap();
+    git_in(mem_repo.path(), &["add", "SOUL.md", "VALUES.md", "mind-state.json"]);
+    git_in(mem_repo.path(), &["commit", "-m", "add identity"]);
+
+    let state_dir = TempDir::new().unwrap();
+    let state_db = state_dir.path().join("state.db");
+    let (mock_url, st, handle) = start_mock_llm("NO_REPLY".to_owned()).await;
+
+    // 1. Brief sends identity in system prompt and still handles NO_REPLY.
+    let brief_rep = run_brief(BriefConfig {
+        workspace_root: mem_repo.path().to_path_buf(),
+        agent_dir: mem_repo.path().to_path_buf(),
+        memory_dir: mem_repo.path().to_path_buf(),
+        state_db: state_db.clone(),
+        backend: BriefBackend::Proxy,
+        proxy_url: mock_url.clone(),
+        ..BriefConfig::default()
+    })
+    .await
+    .unwrap();
+    assert!(brief_rep.quiet);
+    let brief_body = st.last_body.lock().unwrap().clone().unwrap();
+    let brief_sys = brief_body["messages"][0]["content"].as_str().unwrap();
+    assert!(brief_sys.contains("SentinelKurisuVoiceToken"));
+    assert!(brief_sys.contains("SentinelTrustPactToken"));
+    assert!(brief_sys.contains("SentinelSharpMood"));
+    assert!(brief_sys.contains("NO_REPLY"));
+
+    // 2. Reflect sends identity + tool-free JSON schema contract.
+    *st.reply_content.lock().unwrap() =
+        json!({ "summary": "No changes.", "ops": [] }).to_string();
+    let reflect_rep = run_reflect(ReflectConfig {
+        memory_dir: mem_repo.path().to_path_buf(),
+        state_db,
+        date: parse_utc_date("2026-12-24").unwrap(),
+        proxy_url: mock_url,
+        dry_run: true,
+        ..ReflectConfig::default()
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    assert!(reflect_rep.quiet);
+
+    let reflect_body = st.last_body.lock().unwrap().clone().unwrap();
+    assert!(reflect_body.get("tools").is_none());
+    let reflect_sys = reflect_body["messages"][0]["content"].as_str().unwrap();
+    assert!(reflect_sys.contains("SentinelKurisuVoiceToken"));
+    assert!(reflect_sys.contains("SentinelTrustPactToken"));
+    assert!(reflect_sys.contains("SentinelSharpMood"));
+    assert!(reflect_sys.contains("L<n>#<4-hex>"));
+    assert!(reflect_sys.contains("<= 25%"));
+    assert!(reflect_sys.contains("NEVER silently edit SOUL.md or VALUES.md"));
+}

@@ -1,8 +1,11 @@
-use crate::embedder::{build_embedder, Embedder, EmbedderSelection};
+use crate::embedder::{build_embedder_auto, Embedder, EmbedderSelection};
 use crate::error::MemoryError;
 use crate::index::{MemoryIndex, SearchMode};
+use crate::markdown::ChunkKind;
 use crate::ops::{
-    memory_forget, memory_propose_note, memory_read, ProposeNoteRequest,
+    memory_forget_in_file, memory_propose_identity_edit, memory_propose_note, memory_read,
+    memory_record_episode, memory_update_mind_state, ProposeIdentityEditRequest,
+    ProposeNoteRequest, RecordEpisodeRequest, UpdateMindStateRequest,
 };
 use rusty_ai_core::secrets::scan_text_strict;
 use rusty_ai_db::{AddItemRequest, ItemQuestion, ItemStatus, SetItemRequest, StateDb};
@@ -16,6 +19,7 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 #[derive(Clone)]
 pub struct McpContext {
+    pub workspace_root: Option<PathBuf>,
     pub memory_dir: PathBuf,
     pub index_db: PathBuf,
     pub state_db: Option<PathBuf>,
@@ -31,12 +35,18 @@ impl McpContext {
         embedder: EmbedderSelection,
     ) -> Self {
         Self {
+            workspace_root: None,
             memory_dir,
             index_db,
             state_db,
             embedder,
             embedder_cache: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn with_workspace_root(mut self, workspace_root: PathBuf) -> Self {
+        self.workspace_root = Some(workspace_root);
+        self
     }
 
     pub fn resolve_embedder(&self) -> Result<Arc<dyn Embedder>, MemoryError> {
@@ -47,7 +57,8 @@ impl McpContext {
         if let Some(cached) = guard.as_ref() {
             return Ok(Arc::clone(cached));
         }
-        let built = build_embedder(&self.embedder)?;
+        let (built, _probe) =
+            build_embedder_auto(self.workspace_root.as_deref(), &self.embedder)?;
         *guard = Some(Arc::clone(&built));
         Ok(built)
     }
@@ -63,7 +74,8 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "query": { "type": "string", "description": "Natural language or keyword query." },
                     "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
-                    "mode": { "type": "string", "enum": ["hybrid", "fts", "vec"], "default": "hybrid" }
+                    "mode": { "type": "string", "enum": ["hybrid", "fts", "vec"], "default": "hybrid" },
+                    "kind": { "type": "string", "enum": ["soul", "values", "belief", "fact", "episode", "note"], "description": "Optional chunk kind filter." }
                 },
                 "required": ["query"]
             }
@@ -107,14 +119,58 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "memory_forget",
-            "description": "Retire matching non-fenced line(s) from MEMORY.md into archive.md first, honoring owner-rule immunity unless force=true.",
+            "description": "Retire matching non-fenced line(s) from MEMORY.md into archive.md first, honoring owner-rule immunity unless force=true. Always rejects SOUL.md and VALUES.md.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "fact_substring": { "type": "string", "description": "Substring matching line(s) to retire from MEMORY.md." },
+                    "rel_path": { "type": "string", "default": "MEMORY.md", "description": "Target file (only MEMORY.md permitted; SOUL.md and VALUES.md are protected)." },
                     "force": { "type": "boolean", "default": false }
                 },
                 "required": ["fact_substring"]
+            }
+        },
+        {
+            "name": "memory_record_episode",
+            "description": "Append a dated episodic memory entry to episodes/YYYY-MM.md on a non-main branch (secret-scanned) and trigger incremental reindex.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "description": "Short single-line episode title." },
+                    "summary": { "type": "string", "description": "Episode narrative (must contain zero secrets)." },
+                    "emotional_tone": { "type": "string", "description": "Optional single-line emotional tone." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Optional tags." },
+                    "date": { "type": "string", "description": "Optional UTC date (YYYY-MM-DD); defaults to today UTC." }
+                },
+                "required": ["title", "summary"]
+            }
+        },
+        {
+            "name": "memory_update_mind_state",
+            "description": "Update Rusty's live mind-state.json on a non-main branch with strict schema validation and secret scanning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mood": { "type": "string" },
+                    "energy": { "type": "string" },
+                    "add_obsession": { "type": "string" },
+                    "remove_obsession": { "type": "string" },
+                    "add_joke": { "type": "string" },
+                    "add_callback": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "memory_propose_identity_edit",
+            "description": "Propose an edit to protected core identity file SOUL.md or VALUES.md on an isolated Git branch (agent/identity-proposal-YYYY-MM-DD) without modifying the working checkout or main.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": { "type": "string", "enum": ["SOUL.md", "VALUES.md"] },
+                    "proposed_content": { "type": "string", "description": "Full proposed Markdown content (zero secrets)." },
+                    "rationale": { "type": "string", "description": "Why this core identity change should be debated and merged." }
+                },
+                "required": ["target", "proposed_content", "rationale"]
             }
         },
         {
@@ -164,6 +220,13 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                 Ok(m) => m,
                 Err(e) => return err_result(e.to_string()),
             };
+            let kind_filter = match args.get("kind").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => match ChunkKind::from_str(raw) {
+                    Ok(k) => Some(k),
+                    Err(e) => return err_result(e.to_string()),
+                },
+                _ => None,
+            };
             let emb = match ctx.resolve_embedder() {
                 Ok(e) => e,
                 Err(e) => return err_result(e.to_string()),
@@ -175,7 +238,7 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
             if let Err(e) = idx.ensure_indexed_for_embedder(&ctx.memory_dir, emb.as_ref()) {
                 return err_result(e.to_string());
             }
-            match idx.search(query, top_k, mode, emb.as_ref()) {
+            match idx.search_with_kind(query, top_k, mode, kind_filter, emb.as_ref()) {
                 Ok(res) => text_result(serde_json::to_value(res).unwrap_or(Value::Null), false),
                 Err(e) => err_result(e.to_string()),
             }
@@ -249,8 +312,12 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                 .get("fact_substring")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let rel_path = args
+                .get("rel_path")
+                .and_then(Value::as_str)
+                .unwrap_or("MEMORY.md");
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            match memory_forget(&ctx.memory_dir, fact, force) {
+            match memory_forget_in_file(&ctx.memory_dir, rel_path, fact, force) {
                 Ok(res) => {
                     if ctx.index_db.is_file() {
                         if let (Ok(emb), Ok(mut idx)) =
@@ -261,6 +328,110 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                     }
                     text_result(serde_json::to_value(res).unwrap_or(Value::Null), false)
                 }
+                Err(e) => err_result(e.to_string()),
+            }
+        }
+        "memory_record_episode" => {
+            let title = args
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let summary = args
+                .get("summary")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let emotional_tone = args
+                .get("emotional_tone")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let date = args.get("date").and_then(Value::as_str).map(str::to_owned);
+
+            match memory_record_episode(
+                &ctx.memory_dir,
+                RecordEpisodeRequest {
+                    title,
+                    summary,
+                    emotional_tone,
+                    tags,
+                    date,
+                },
+            ) {
+                Ok(mut res) => {
+                    if let (Ok(emb), Ok(mut idx)) =
+                        (ctx.resolve_embedder(), MemoryIndex::open(&ctx.index_db))
+                    {
+                        if idx.reindex(&ctx.memory_dir, emb.as_ref(), false).is_ok() {
+                            res.reindexed = true;
+                        }
+                    }
+                    text_result(serde_json::to_value(res).unwrap_or(Value::Null), false)
+                }
+                Err(e) => err_result(e.to_string()),
+            }
+        }
+        "memory_update_mind_state" => {
+            let req = UpdateMindStateRequest {
+                mood: args.get("mood").and_then(Value::as_str).map(str::to_owned),
+                energy: args.get("energy").and_then(Value::as_str).map(str::to_owned),
+                add_obsession: args
+                    .get("add_obsession")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                remove_obsession: args
+                    .get("remove_obsession")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                add_joke: args.get("add_joke").and_then(Value::as_str).map(str::to_owned),
+                add_callback: args
+                    .get("add_callback")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+            match memory_update_mind_state(&ctx.memory_dir, req) {
+                Ok(res) => text_result(serde_json::to_value(res).unwrap_or(Value::Null), false),
+                Err(e) => err_result(e.to_string()),
+            }
+        }
+        "memory_propose_identity_edit" => {
+            let target = args
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let proposed_content = args
+                .get("proposed_content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let rationale = args
+                .get("rationale")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            match memory_propose_identity_edit(
+                &ctx.memory_dir,
+                ctx.state_db.as_deref(),
+                ProposeIdentityEditRequest {
+                    target,
+                    proposed_content,
+                    rationale,
+                    date_override: None,
+                    open_item: true,
+                },
+            ) {
+                Ok(res) => text_result(serde_json::to_value(res).unwrap_or(Value::Null), false),
                 Err(e) => err_result(e.to_string()),
             }
         }

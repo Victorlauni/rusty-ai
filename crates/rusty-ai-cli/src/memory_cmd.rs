@@ -2,7 +2,7 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use rusty_ai_core::config::{EnvStore, WorkspacePaths};
 use rusty_ai_memory::{
-    build_embedder, memory_forget, memory_read, migrate_transient_status_lines,
+    build_embedder_auto, memory_forget, memory_read, migrate_transient_status_lines,
     resolve_embedder_selection, run_mcp_stdio, EmbedderKind, McpContext, MemoryIndex, SearchMode,
 };
 use std::path::{Path, PathBuf};
@@ -170,7 +170,10 @@ pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
         .or_else(|| ws.as_ref().map(|p| p.memory_index_db.clone()))
         .context("could not determine --index-db")?;
 
-    let ctx = McpContext::new(memory_dir, index_db, state_db, embedder);
+    let mut ctx = McpContext::new(memory_dir, index_db, state_db, embedder);
+    if let Some(ws_paths) = ws {
+        ctx = ctx.with_workspace_root(ws_paths.workspace_root);
+    }
     run_mcp_stdio(&ctx)?;
     Ok(())
 }
@@ -203,7 +206,8 @@ pub fn run_memory(args: MemoryArgs) -> anyhow::Result<()> {
     match args.command {
         MemoryCommands::Reindex(r) => {
             let index_db = index_db_opt.context("could not determine --index-db")?;
-            let emb = build_embedder(&embedder_sel)?;
+            let ws_root = ws.as_ref().map(|p| p.workspace_root.as_path());
+            let (emb, _probe) = build_embedder_auto(ws_root, &embedder_sel)?;
             let mut idx = MemoryIndex::open(&index_db)?;
             let report = idx.reindex(&memory_dir, emb.as_ref(), r.force)?;
             if json_out {
@@ -226,7 +230,8 @@ pub fn run_memory(args: MemoryArgs) -> anyhow::Result<()> {
         MemoryCommands::Search(s) => {
             let index_db = index_db_opt.context("could not determine --index-db")?;
             let mode = SearchMode::from_str(&s.mode)?;
-            let emb = build_embedder(&embedder_sel)?;
+            let ws_root = ws.as_ref().map(|p| p.workspace_root.as_path());
+            let (emb, _probe) = build_embedder_auto(ws_root, &embedder_sel)?;
             let mut idx = MemoryIndex::open(&index_db)?;
             let _ = idx.ensure_indexed_for_embedder(&memory_dir, emb.as_ref())?;
             let res = idx.search(&s.query, s.top_k, mode, emb.as_ref())?;

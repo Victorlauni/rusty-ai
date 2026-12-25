@@ -21,6 +21,10 @@ pub enum MemoryError {
     },
     #[error("path violation: {0}")]
     PathViolation(String),
+    #[error(
+        "protected core identity file '{path}' cannot be modified directly; use memory_propose_identity_edit to open a review branch"
+    )]
+    ProtectedIdentityFile { path: String },
     #[error("secret pattern detected ({rule_id}); refusing to store secrets in memory")]
     SecretDetected { rule_id: String },
     #[error("git branch blocked: {0}")]
