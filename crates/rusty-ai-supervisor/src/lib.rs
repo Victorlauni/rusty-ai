@@ -1,0 +1,28 @@
+pub mod brake;
+pub mod error;
+pub mod identity;
+pub mod launch;
+pub mod process;
+pub mod vram;
+
+pub use brake::{
+    compute_release_fingerprint, BrakeCheck, CrashBrakeState, FailureOutcome, BASE_BACKOFF_MS,
+    CRASH_WINDOW_MS, JITTER_FRACTION, MAX_BACKOFF_MS, MAX_FAILURES_IN_WINDOW,
+};
+pub use error::SupervisorError;
+pub use identity::{
+    clear_runtime_metadata_if_owned, current_process_identity, is_identity_alive,
+    parse_linux_proc_stat_and_btime, query_process_start_time, read_runtime_metadata,
+    write_runtime_metadata, ControlRuntimeInfo, InferenceRuntimeInfo, ProcessIdentity,
+    ProxyRuntimeInfo, RuntimeMetadata,
+};
+pub use launch::{
+    build_llama_server_argv, effective_llama_api_key, probe_http_health, redact_argv_for_display,
+    resolve_model_path, send_shutdown_request, wait_for_http_health, HealthProbeResult,
+    DEFAULT_HEALTH_TIMEOUT_SECS,
+};
+pub use process::{
+    spawn_detached_supervisor, spawn_managed_child, terminate_verified_process, ManagedChild,
+    SpawnConfig, PROCESS_EXIT_GRACE_MS,
+};
+pub use vram::{evaluate_vram_gate, parse_nvidia_smi_csv, query_gpu_vram, GpuVramInfo, VramGateOutcome};

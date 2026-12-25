@@ -340,6 +340,24 @@ pub fn resolve_relative(raw: &str, base: &Path) -> PathBuf {
     joined.canonicalize().unwrap_or(joined)
 }
 
+/// Strip Windows verbatim path prefixes (`\\?\` and `\\?\UNC\`) for clean display.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Format a path for CLI/JSON display without Windows verbatim `\\?\` prefixes.
+pub fn display_path(path: &Path) -> String {
+    strip_verbatim_prefix(path).display().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +511,22 @@ mod tests {
             paths.find_llama_server(&override_env),
             Some(custom_bin.canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_handles_drive_unc_and_regular_paths() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\D:\Dev\suiai\agent")),
+            PathBuf::from(r"D:\Dev\suiai\agent")
+        );
+        assert_eq!(
+            display_path(Path::new(r"\\?\UNC\server\share\file.gguf")),
+            r"\\server\share\file.gguf"
+        );
+        assert_eq!(
+            display_path(Path::new(r"D:\Dev\suiai\agent")),
+            r"D:\Dev\suiai\agent"
+        );
+        assert_eq!(display_path(Path::new("/home/user/agent")), "/home/user/agent");
     }
 }

@@ -295,8 +295,126 @@ fn doctor_skip_hash_does_not_create_state_db() {
         .unwrap();
     // Will exit non-zero because temp workspace lacks repos/weights,
     // but must still emit valid JSON and NEVER create state.db or data/.
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains(r"\\?\"),
+        "doctor output leaked verbatim prefix: {stdout}"
+    );
+    let report: Value = serde_json::from_str(&stdout).unwrap();
     assert!(report["checks"].is_array());
     assert!(!agent.join("data").exists());
     assert!(!agent.join("data").join("state.db").exists());
+}
+
+#[test]
+fn trace_cli_list_show_tag_and_deduped_export() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let edited_file = temp.path().join("edited.txt");
+    fs::write(&edited_file, "Improved answer via file.").unwrap();
+
+    {
+        let mut db = rusty_ai_db::StateDb::open(&db_path).unwrap();
+        db.insert_trace(rusty_ai_db::InsertTraceRequest {
+            created_at_ms: Some(1000),
+            session_id: Some("sess-uuid-1".to_owned()),
+            source: "proxy".to_owned(),
+            model: Some("Qwen3.5-9B-Q5_K_M".to_owned()),
+            endpoint: Some("/v1/chat/completions".to_owned()),
+            request_json: Some(
+                r#"{"messages":[{"role":"user","content":"Hello?"}]}"#.to_owned(),
+            ),
+            response_text: Some("Original answer.".to_owned()),
+            tool_calls_json: None,
+            prompt_tokens: Some(5),
+            completion_tokens: Some(3),
+            ttft_ms: Some(25),
+            total_ms: Some(80),
+            free_vram_mib: Some(9500),
+            truncated: false,
+            status: "ok".to_owned(),
+            error_text: None,
+        })
+        .unwrap();
+    }
+
+    let list_out = rusty_ai()
+        .args(["trace", "--db", db_path.to_str().unwrap(), "--json", "list"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "{}", String::from_utf8_lossy(&list_out.stderr));
+    let listed: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    let trace_id = listed[0]["trace"]["id"].as_i64().unwrap().to_string();
+
+    // Tag by session UUID using --edited-response-file
+    let tag_out = rusty_ai()
+        .args([
+            "trace",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "tag",
+            "sess-uuid-1",
+            "edited",
+            "--edited-response-file",
+            edited_file.to_str().unwrap(),
+            "--note",
+            "cli test",
+        ])
+        .output()
+        .unwrap();
+    assert!(tag_out.status.success(), "{}", String::from_utf8_lossy(&tag_out.stderr));
+
+    // Show by numeric ID verifies tag
+    let show_out = rusty_ai()
+        .args(["trace", "--db", db_path.to_str().unwrap(), "--json", "show", &trace_id])
+        .output()
+        .unwrap();
+    assert!(show_out.status.success());
+    let detail: Value = serde_json::from_slice(&show_out.stdout).unwrap();
+    assert_eq!(detail["tags"][0]["edited_response"], "Improved answer via file.");
+
+    // Export DPO twice to verify dedup
+    let dpo_out = temp.path().join("dpo.jsonl");
+    let exp1 = rusty_ai()
+        .args([
+            "trace",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "export",
+            "--out",
+            dpo_out.to_str().unwrap(),
+            "--tag",
+            "edited",
+            "--format",
+            "dpo",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp1.status.success(), "{}", String::from_utf8_lossy(&exp1.stderr));
+    let s1: Value = serde_json::from_slice(&exp1.stdout).unwrap();
+    assert_eq!(s1["exported"], 1);
+
+    let exp2 = rusty_ai()
+        .args([
+            "trace",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "export",
+            "--out",
+            dpo_out.to_str().unwrap(),
+            "--tag",
+            "edited",
+            "--format",
+            "dpo",
+        ])
+        .output()
+        .unwrap();
+    assert!(exp2.status.success());
+    let s2: Value = serde_json::from_slice(&exp2.stdout).unwrap();
+    assert_eq!(s2["exported"], 0);
+    assert_eq!(s2["skipped_duplicate"], 1);
 }

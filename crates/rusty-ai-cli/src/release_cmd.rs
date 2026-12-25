@@ -1,5 +1,5 @@
 use clap::{Args, Subcommand};
-use rusty_ai_core::config::{EnvStore, WorkspacePaths};
+use rusty_ai_core::config::{display_path, strip_verbatim_prefix, EnvStore, WorkspacePaths};
 use rusty_ai_core::release::{ArtifactVerificationReport, ReleaseManifest};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -49,10 +49,13 @@ fn run_check(args: ReleaseCheckArgs) -> anyhow::Result<bool> {
     let manifest = ReleaseManifest::load(&paths.release_manifest)?;
     manifest.validate()?;
 
-    let verification = manifest.verify_artifacts(&paths.agent_dir, false);
+    let mut verification = manifest.verify_artifacts(&paths.agent_dir, false);
+    for check in &mut verification.checks {
+        check.path = strip_verbatim_prefix(&check.path);
+    }
     let report = ReleaseCheckReport {
         ok: verification.ok,
-        manifest_path: paths.release_manifest,
+        manifest_path: strip_verbatim_prefix(&paths.release_manifest),
         release_id: manifest.release_id,
         model_alias: manifest.inference.model_alias,
         verification,
@@ -65,7 +68,7 @@ fn run_check(args: ReleaseCheckArgs) -> anyhow::Result<bool> {
             "=== rusty-ai Release Check ({}) ===",
             report.release_id
         );
-        println!("Manifest: {}", report.manifest_path.display());
+        println!("Manifest: {}", display_path(&report.manifest_path));
         println!("Model:    {}", report.model_alias);
         for c in &report.verification.checks {
             println!(
@@ -73,7 +76,7 @@ fn run_check(args: ReleaseCheckArgs) -> anyhow::Result<bool> {
                 c.status.to_ascii_uppercase(),
                 c.name,
                 c.detail,
-                c.path.display()
+                display_path(&c.path)
             );
         }
         println!(

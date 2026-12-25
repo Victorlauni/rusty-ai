@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/rusty-ai-core",
     "crates/rusty-ai-db",
+    "crates/rusty-ai-supervisor",
+    "crates/rusty-ai-proxy",
     "crates/rusty-ai-cli",
 ]
 
@@ -13,9 +15,15 @@ rust-version = "1.84"
 
 [workspace.dependencies]
 anyhow = "1.0.95"
+axum = "0.7.9"
+bytes = "1.9.0"
 clap = { version = ">=4.5.20, <4.6", features = ["derive"] }
+futures-util = "0.3.31"
 hex = "0.4.3"
+http = "1.2.0"
+libc = "0.2.169"
 regex = "1.11.1"
+reqwest = { version = "0.12.12", default-features = false, features = ["json", "stream", "charset", "http2"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1.0.217", features = ["derive"] }
 serde_json = "1.0.138"
@@ -23,7 +31,16 @@ serde_yaml = "0.9.34"
 sha2 = "0.10.8"
 tempfile = "3.16.0"
 thiserror = "2.0.11"
+tokio = { version = "1.43.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util", "process"] }
+tokio-stream = "0.1.17"
+uuid = { version = "1.12.1", features = ["v4"] }
 which = "7.0.2"
+windows-sys = { version = "0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 
 # Keep streaming SHA-256 fast on 6.5 GB GGUF weights even in debug builds.
 [profile.dev.package.sha2]

@@ -1,5 +1,5 @@
 use clap::Args;
-use rusty_ai_core::config::{EnvStore, WorkspacePaths};
+use rusty_ai_core::config::{display_path, strip_verbatim_prefix, EnvStore, WorkspacePaths};
 use rusty_ai_core::release::{
     ReleaseManifest, VramTier, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
 };
@@ -116,7 +116,7 @@ fn check_git_repo(label: &str, repo: &Path) -> CheckRow {
             area: "Repos".to_owned(),
             item: label.to_owned(),
             status: CheckStatus::Fail,
-            detail: format!("not a git repository: {}", repo.display()),
+            detail: format!("not a git repository: {}", display_path(repo)),
         };
     }
     let objfmt = run_git_capture(repo, &["rev-parse", "--show-object-format"])
@@ -141,7 +141,7 @@ fn check_git_repo(label: &str, repo: &Path) -> CheckRow {
         status,
         detail: format!(
             "objfmt={objfmt} branch={branch} hooksPath={hooks_path} path={}",
-            repo.display()
+            display_path(repo)
         ),
     }
 }
@@ -245,7 +245,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             area: "Stack".to_owned(),
             item: "llama-server".to_owned(),
             status: CheckStatus::Ok,
-            detail: bin.display().to_string(),
+            detail: display_path(&bin),
         }),
         None => checks.push(CheckRow {
             area: "Stack".to_owned(),
@@ -253,7 +253,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             status: CheckStatus::Fail,
             detail: format!(
                 "not found in LLAMA_SERVER_BIN, {}, or PATH",
-                paths.tools_llama_dir.display()
+                display_path(&paths.tools_llama_dir)
             ),
         }),
     }
@@ -264,7 +264,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             area: "Stack".to_owned(),
             item: "dsh".to_owned(),
             status: CheckStatus::Ok,
-            detail: bin.display().to_string(),
+            detail: display_path(&bin),
         }),
         Err(_) => checks.push(CheckRow {
             area: "Stack".to_owned(),
@@ -288,7 +288,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             status: CheckStatus::Ok,
             detail: format!(
                 "{} (core.hooksPath={agent_hooks_cfg})",
-                paths.pre_commit_hook.display()
+                display_path(&paths.pre_commit_hook)
             ),
         });
     } else {
@@ -299,7 +299,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             detail: format!(
                 "exists={} core.hooksPath='{agent_hooks_cfg}' path={}",
                 paths.pre_commit_hook.is_file(),
-                paths.pre_commit_hook.display()
+                display_path(&paths.pre_commit_hook)
             ),
         });
     }
@@ -317,7 +317,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
                 area: "Weights".to_owned(),
                 item: ac.name,
                 status,
-                detail: format!("{} ({})", ac.detail, ac.path.display()),
+                detail: format!("{} ({})", ac.detail, display_path(&ac.path)),
             });
         }
     }
@@ -330,7 +330,7 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             status: CheckStatus::Info,
             detail: format!(
                 "not created yet (read-only check; path={})",
-                paths.state_db.display()
+                display_path(&paths.state_db)
             ),
         }),
         Ok(Some(info)) => {
@@ -380,8 +380,8 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
     let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     let report = DoctorReport {
         ok,
-        workspace_root: paths.workspace_root,
-        agent_dir: paths.agent_dir,
+        workspace_root: strip_verbatim_prefix(&paths.workspace_root),
+        agent_dir: strip_verbatim_prefix(&paths.agent_dir),
         checks,
     };
 

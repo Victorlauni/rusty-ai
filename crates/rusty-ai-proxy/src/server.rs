@@ -1,0 +1,729 @@
+use crate::capture::{
+    build_redacted_trace_request, parse_non_streaming_response, BoundedCapture, SseAccumulator,
+    TraceBuildParams, DEFAULT_CAPTURE_LIMIT_BYTES,
+};
+use crate::writer::{TraceWriter, TraceWriterHandle, TraceWriterStats, DEFAULT_TRACE_CHANNEL_CAPACITY};
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use bytes::Bytes;
+use futures_util::Stream;
+use rusty_ai_core::config::SecretValue;
+use rusty_ai_db::DbError;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+pub const DEFAULT_PROXY_BIND: &str = "127.0.0.1:8081";
+pub const DEFAULT_UPSTREAM_URL: &str = "http://127.0.0.1:8080";
+pub const TRACE_ID_HEADER: &str = "x-rusty-ai-trace-id";
+
+#[derive(Debug, Error)]
+pub enum ProxyError {
+    #[error("refusing to bind proxy to non-loopback address '{0}' (M1 requires loopback only)")]
+    NonLoopbackBind(SocketAddr),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+    #[error("HTTP client error: {0}")]
+    Http(#[from] reqwest::Error),
+}
+
+pub fn validate_loopback_bind(addr: SocketAddr) -> Result<(), ProxyError> {
+    if !addr.ip().is_loopback() {
+        return Err(ProxyError::NonLoopbackBind(addr));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownTarget {
+    All,
+    Inference,
+    Proxy,
+}
+
+impl ShutdownTarget {
+    fn from_opt(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("inference") => Self::Inference,
+            Some("proxy") => Self::Proxy,
+            _ => Self::All,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Inference => "inference",
+            Self::Proxy => "proxy",
+        }
+    }
+}
+
+pub type VramSampler = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
+pub type ShutdownCallback = Arc<dyn Fn(ShutdownTarget) + Send + Sync>;
+
+pub struct ProxyConfig {
+    pub bind_addr: SocketAddr,
+    pub upstream_base_url: String,
+    pub db_path: PathBuf,
+    pub capture_limit_bytes: usize,
+    pub shutdown_token: Option<String>,
+    pub upstream_api_key: Option<SecretValue>,
+    pub vram_sampler: Option<VramSampler>,
+    pub shutdown_callback: Option<ShutdownCallback>,
+}
+
+impl ProxyConfig {
+    pub fn new(bind_addr: SocketAddr, upstream_base_url: String, db_path: PathBuf) -> Self {
+        Self {
+            bind_addr,
+            upstream_base_url,
+            db_path,
+            capture_limit_bytes: DEFAULT_CAPTURE_LIMIT_BYTES,
+            shutdown_token: None,
+            upstream_api_key: None,
+            vram_sampler: None,
+            shutdown_callback: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    client: reqwest::Client,
+    upstream_base_url: String,
+    writer: TraceWriter,
+    capture_limit_bytes: usize,
+    shutdown_token: Option<String>,
+    upstream_api_key: Option<SecretValue>,
+    vram_sampler: Option<VramSampler>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_callback: Option<ShutdownCallback>,
+}
+
+#[derive(Clone)]
+struct ControlState {
+    shutdown_token: String,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_callback: Option<ShutdownCallback>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ShutdownQuery {
+    component: Option<String>,
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff: u8 = if ab.len() == bb.len() { 0 } else { 1 };
+    let len = ab.len().max(bb.len());
+    for i in 0..len {
+        let x = ab.get(i).copied().unwrap_or(0);
+        let y = bb.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_bearer_token(headers: &HeaderMap, expected: Option<&str>) -> bool {
+    let Some(exp) = expected.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(token) = auth.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(token, exp)
+}
+
+fn attach_trace_id(resp: &mut Response, trace_id: &str) {
+    if let Ok(val) = HeaderValue::from_str(trace_id) {
+        resp.headers_mut().insert(TRACE_ID_HEADER, val);
+    }
+}
+
+fn sample_free_vram(sampler: &Option<VramSampler>) -> Option<i64> {
+    sampler.as_ref().and_then(|f| f()).map(|v| v as i64)
+}
+
+fn resolve_upstream_auth(
+    headers: &HeaderMap,
+    upstream_api_key: Option<&SecretValue>,
+) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
+        if !auth.is_empty() {
+            return Some(auth.to_owned());
+        }
+    }
+    upstream_api_key
+        .map(|k| format!("Bearer {}", k.expose()))
+}
+
+async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
+    let url = format!("{}/health", state.upstream_base_url);
+    let upstream = match state
+        .client
+        .get(&url)
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+    {
+        Ok(resp) => {
+            let status_code = resp.status().as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let body = serde_json::from_str::<Value>(&text).ok();
+            json!({
+                "reachable": true,
+                "status_code": status_code,
+                "body": body,
+                "error": null,
+            })
+        }
+        Err(err) => json!({
+            "reachable": false,
+            "status_code": null,
+            "body": null,
+            "error": err.to_string(),
+        }),
+    };
+
+    let upstream_ok = upstream["status_code"]
+        .as_u64()
+        .is_some_and(|c| (200..300).contains(&c));
+    let overall = if upstream_ok { "ok" } else { "degraded" };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": overall,
+            "proxy": "ok",
+            "upstream_url": state.upstream_base_url,
+            "upstream": upstream,
+        })),
+    )
+}
+
+async fn handle_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let url = format!("{}/v1/models", state.upstream_base_url);
+    let mut req = state.client.get(&url);
+    if let Some(auth) = resolve_upstream_auth(&headers, state.upstream_api_key.as_ref()) {
+        req = req.header(header::AUTHORIZATION, auth);
+    }
+    match req.send().await {
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16())
+                .unwrap_or(StatusCode::BAD_GATEWAY);
+            let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+            match resp.bytes().await {
+                Ok(body) => {
+                    let mut out = Response::new(Body::from(body));
+                    *out.status_mut() = status;
+                    if let Some(ct) = content_type {
+                        out.headers_mut().insert(header::CONTENT_TYPE, ct);
+                    }
+                    out
+                }
+                Err(err) => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": { "message": format!("failed reading upstream /v1/models: {err}") } })),
+                )
+                    .into_response(),
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": { "message": format!("upstream /v1/models unreachable: {err}") } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    forward_completion(state, "/v1/chat/completions", headers, body).await
+}
+
+async fn handle_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    forward_completion(state, "/v1/completions", headers, body).await
+}
+
+struct SseTraceRecorder {
+    writer: TraceWriter,
+    session_id: String,
+    endpoint: String,
+    request_model: Option<String>,
+    request_json: Option<String>,
+    request_truncated: bool,
+    started_at: Instant,
+    ttft_ms: Option<i64>,
+    free_vram_mib: Option<i64>,
+    accumulator: SseAccumulator,
+    upstream_status: u16,
+    stream_error: Option<String>,
+    flushed: bool,
+}
+
+impl SseTraceRecorder {
+    fn flush(&mut self) {
+        if self.flushed {
+            return;
+        }
+        self.flushed = true;
+        self.accumulator.finish();
+        let total_ms = self.started_at.elapsed().as_millis() as i64;
+        let model = self.accumulator.model.take().or_else(|| self.request_model.take());
+        let tool_calls_json = self.accumulator.tool_calls_json();
+        let truncated = self.request_truncated
+            || self.accumulator.content.truncated
+            || self.accumulator.tool_calls_truncated;
+        let response_text = std::mem::replace(
+            &mut self.accumulator.content,
+            BoundedCapture::new(0),
+        )
+        .into_non_empty();
+        let status = if self.stream_error.is_some() || self.upstream_status >= 400 {
+            "error"
+        } else {
+            "ok"
+        };
+
+        let req = build_redacted_trace_request(TraceBuildParams {
+            session_id: std::mem::take(&mut self.session_id),
+            endpoint: &self.endpoint,
+            model,
+            request_json: self.request_json.take(),
+            response_text,
+            tool_calls_json,
+            prompt_tokens: self.accumulator.prompt_tokens,
+            completion_tokens: self.accumulator.completion_tokens,
+            ttft_ms: self.ttft_ms,
+            total_ms,
+            free_vram_mib: self.free_vram_mib,
+            truncated,
+            status,
+            error_text: self.stream_error.take(),
+        });
+        let _ = self.writer.try_send(req);
+    }
+}
+
+impl Drop for SseTraceRecorder {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+struct TeeSseStream {
+    inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
+    recorder: SseTraceRecorder,
+}
+
+impl Stream for TeeSseStream {
+    type Item = Result<Bytes, reqwest::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let first_output = self.recorder.accumulator.feed_bytes(&chunk);
+                if first_output && self.recorder.ttft_ms.is_none() {
+                    self.recorder.ttft_ms =
+                        Some(self.recorder.started_at.elapsed().as_millis() as i64);
+                }
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(err))) => {
+                self.recorder.stream_error = Some(err.to_string());
+                self.recorder.flush();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.recorder.flush();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn forward_completion(
+    state: AppState,
+    endpoint: &'static str,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let trace_uuid = Uuid::new_v4().to_string();
+    let started_at = Instant::now();
+    let free_vram_mib = sample_free_vram(&state.vram_sampler);
+
+    let req_cap = BoundedCapture::from_bytes(&body, state.capture_limit_bytes);
+    let request_truncated = req_cap.truncated;
+    let request_json = req_cap.into_non_empty();
+    let request_model = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_owned));
+
+    let url = format!("{}{endpoint}", state.upstream_base_url);
+    let mut upstream_req = state
+        .client
+        .post(&url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(auth) = resolve_upstream_auth(&headers, state.upstream_api_key.as_ref()) {
+        upstream_req = upstream_req.header(header::AUTHORIZATION, auth);
+    }
+
+    let resp = match upstream_req.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            let total_ms = started_at.elapsed().as_millis() as i64;
+            let err_msg = format!("upstream {endpoint} unreachable: {err}");
+            let _ = state.writer.try_send(build_redacted_trace_request(TraceBuildParams {
+                session_id: trace_uuid.clone(),
+                endpoint,
+                model: request_model,
+                request_json,
+                response_text: None,
+                tool_calls_json: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                ttft_ms: None,
+                total_ms,
+                free_vram_mib,
+                truncated: request_truncated,
+                status: "error",
+                error_text: Some(err_msg.clone()),
+            }));
+            let mut out = (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": { "message": err_msg } })),
+            )
+                .into_response();
+            attach_trace_id(&mut out, &trace_uuid);
+            return out;
+        }
+    };
+
+    let upstream_status = resp.status();
+    let status_code =
+        StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+    let is_sse = content_type
+        .as_ref()
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+    if is_sse {
+        let recorder = SseTraceRecorder {
+            writer: state.writer.clone(),
+            session_id: trace_uuid.clone(),
+            endpoint: endpoint.to_owned(),
+            request_model,
+            request_json,
+            request_truncated,
+            started_at,
+            ttft_ms: None,
+            free_vram_mib,
+            accumulator: SseAccumulator::new(state.capture_limit_bytes),
+            upstream_status: upstream_status.as_u16(),
+            stream_error: None,
+            flushed: false,
+        };
+        let tee = TeeSseStream {
+            inner: Box::pin(resp.bytes_stream()),
+            recorder,
+        };
+        let mut out = Response::new(Body::from_stream(tee));
+        *out.status_mut() = status_code;
+        if let Some(ct) = content_type {
+            out.headers_mut().insert(header::CONTENT_TYPE, ct);
+        }
+        out.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-cache"),
+        );
+        attach_trace_id(&mut out, &trace_uuid);
+        return out;
+    }
+
+    let resp_bytes = match resp.bytes().await {
+        Ok(b) => b,
+        Err(err) => {
+            let total_ms = started_at.elapsed().as_millis() as i64;
+            let err_msg = format!("failed reading upstream response: {err}");
+            let _ = state.writer.try_send(build_redacted_trace_request(TraceBuildParams {
+                session_id: trace_uuid.clone(),
+                endpoint,
+                model: request_model,
+                request_json,
+                response_text: None,
+                tool_calls_json: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                ttft_ms: None,
+                total_ms,
+                free_vram_mib,
+                truncated: request_truncated,
+                status: "error",
+                error_text: Some(err_msg.clone()),
+            }));
+            let mut out = (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": { "message": err_msg } })),
+            )
+                .into_response();
+            attach_trace_id(&mut out, &trace_uuid);
+            return out;
+        }
+    };
+
+    let total_ms = started_at.elapsed().as_millis() as i64;
+    let parsed = parse_non_streaming_response(&resp_bytes, state.capture_limit_bytes);
+    let is_error = upstream_status.as_u16() >= 400;
+    let truncated = request_truncated || parsed.truncated;
+    let error_text = if is_error {
+        parsed.response_text.clone()
+    } else {
+        None
+    };
+
+    let _ = state.writer.try_send(build_redacted_trace_request(TraceBuildParams {
+        session_id: trace_uuid.clone(),
+        endpoint,
+        model: parsed.model.or(request_model),
+        request_json,
+        response_text: parsed.response_text,
+        tool_calls_json: parsed.tool_calls_json,
+        prompt_tokens: parsed.prompt_tokens,
+        completion_tokens: parsed.completion_tokens,
+        ttft_ms: if is_error { None } else { Some(total_ms) },
+        total_ms,
+        free_vram_mib,
+        truncated,
+        status: if is_error { "error" } else { "ok" },
+        error_text,
+    }));
+
+    let mut out = Response::new(Body::from(resp_bytes));
+    *out.status_mut() = status_code;
+    if let Some(ct) = content_type {
+        out.headers_mut().insert(header::CONTENT_TYPE, ct);
+    }
+    attach_trace_id(&mut out, &trace_uuid);
+    out
+}
+
+async fn handle_internal_shutdown(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ShutdownQuery>,
+) -> impl IntoResponse {
+    if !verify_bearer_token(&headers, state.shutdown_token.as_deref()) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        );
+    }
+    let target = ShutdownTarget::from_opt(query.component.as_deref());
+    if let Some(cb) = &state.shutdown_callback {
+        cb(target);
+    }
+    if matches!(target, ShutdownTarget::All | ShutdownTarget::Proxy) {
+        let _ = state.shutdown_tx.send(true);
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "shutting_down",
+            "component": target.as_str(),
+        })),
+    )
+}
+
+async fn handle_control_shutdown(
+    State(state): State<ControlState>,
+    headers: HeaderMap,
+    Query(query): Query<ShutdownQuery>,
+) -> impl IntoResponse {
+    if !verify_bearer_token(&headers, Some(&state.shutdown_token)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "unauthorized" })),
+        );
+    }
+    let target = ShutdownTarget::from_opt(query.component.as_deref());
+    if let Some(cb) = &state.shutdown_callback {
+        cb(target);
+    }
+    let _ = state.shutdown_tx.send(true);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "status": "shutting_down",
+            "component": target.as_str(),
+        })),
+    )
+}
+
+pub struct ProxyServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    app: Router,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+    writer_handle: TraceWriterHandle,
+}
+
+impl ProxyServer {
+    pub async fn bind(config: ProxyConfig) -> Result<Self, ProxyError> {
+        validate_loopback_bind(config.bind_addr)?;
+        let (writer, writer_handle) =
+            TraceWriterHandle::start(&config.db_path, DEFAULT_TRACE_CHANNEL_CAPACITY)?;
+        let client = reqwest::Client::builder().build()?;
+        let listener = TcpListener::bind(config.bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let state = AppState {
+            client,
+            upstream_base_url: config.upstream_base_url.trim_end_matches('/').to_owned(),
+            writer,
+            capture_limit_bytes: config.capture_limit_bytes,
+            shutdown_token: config.shutdown_token,
+            upstream_api_key: config.upstream_api_key,
+            vram_sampler: config.vram_sampler,
+            shutdown_tx: shutdown_tx.clone(),
+            shutdown_callback: config.shutdown_callback,
+        };
+
+        let app = Router::new()
+            .route("/health", get(handle_health))
+            .route("/v1/models", get(handle_models))
+            .route("/v1/chat/completions", post(handle_chat_completions))
+            .route("/v1/completions", post(handle_completions))
+            .route("/_internal/shutdown", post(handle_internal_shutdown))
+            .with_state(state);
+
+        Ok(Self {
+            listener,
+            local_addr,
+            app,
+            shutdown_tx,
+            shutdown_rx,
+            writer_handle,
+        })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn shutdown_sender(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
+    pub async fn run_until_shutdown(self) -> Result<TraceWriterStats, ProxyError> {
+        let mut rx = self.shutdown_rx;
+        let app = self.app;
+        let listener = self.listener;
+        let writer_handle = self.writer_handle;
+
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await?;
+
+        // All request handlers and AppState clones have now dropped; drain writer queue.
+        let stats = tokio::task::spawn_blocking(move || writer_handle.shutdown_and_drain())
+            .await
+            .unwrap_or_default();
+        Ok(stats)
+    }
+}
+
+pub struct ControlServer {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    app: Router,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
+}
+
+impl ControlServer {
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn shutdown_sender(&self) -> watch::Sender<bool> {
+        self.shutdown_tx.clone()
+    }
+
+    pub async fn run_until_shutdown(self) -> Result<(), ProxyError> {
+        let mut rx = self.shutdown_rx;
+        axum::serve(self.listener, self.app)
+            .with_graceful_shutdown(async move {
+                while !*rx.borrow() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+/// Bind a minimal loopback-only `/_internal/shutdown` control server (used by `--only inference`).
+pub async fn start_minimal_control_server(
+    bind_addr: SocketAddr,
+    shutdown_token: String,
+    shutdown_callback: Option<ShutdownCallback>,
+) -> Result<ControlServer, ProxyError> {
+    validate_loopback_bind(bind_addr)?;
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_addr = listener.local_addr()?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = ControlState {
+        shutdown_token,
+        shutdown_tx: shutdown_tx.clone(),
+        shutdown_callback,
+    };
+    let app = Router::new()
+        .route("/_internal/shutdown", post(handle_control_shutdown))
+        .with_state(state);
+    Ok(ControlServer {
+        listener,
+        local_addr,
+        app,
+        shutdown_tx,
+        shutdown_rx,
+    })
+}
