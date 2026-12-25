@@ -12,8 +12,9 @@ use rusty_ai_db::{
     OutboxTriggerKind, RhythmProfile, StartExplorationRequest, StateDb,
 };
 use rusty_ai_web::{
-    validate_bind_addr, validate_host_header, validate_origin_header, WebConfig, WebServer,
-    WebState, CSP_POLICY, MAX_BODY_BYTES,
+    is_proxy_url_loopback, normalize_proxy_base_url, validate_bind_addr, validate_host_header,
+    validate_origin_for_request, validate_origin_header, WebConfig, WebServer, WebState,
+    CSP_POLICY, MAX_BODY_BYTES,
 };
 use serde_json::{json, Value};
 use std::convert::Infallible;
@@ -23,7 +24,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -183,6 +185,25 @@ impl MockProxy {
         ) -> Response {
             st.captured.lock().unwrap().push(body);
             match st.mode {
+                "redirect" => (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, "http://127.0.0.1:1/should-not-follow")],
+                    "redirect",
+                )
+                    .into_response(),
+                "oversized_sse_line" => {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, Infallible>>(8);
+                    tokio::spawn(async move {
+                        let blob = format!("data: {}", "x".repeat(140 * 1024));
+                        let _ = tx.send(Ok(Bytes::from(blob))).await;
+                    });
+                    let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+                    resp.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    resp
+                }
                 "status_500" => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({ "error": "upstream boom" })),
@@ -1093,4 +1114,341 @@ async fn explore_and_heartbeat_enforce_409_concurrency_guard() {
     assert_eq!(hb_report["dry_run"], true);
 
     let _ = tx.send(());
+}
+
+#[test]
+fn csp_blocks_inline_scripts_and_proxy_url_hardening_rejects_bad_urls() {
+    assert!(CSP_POLICY.contains("script-src 'self'"));
+    assert!(!CSP_POLICY.contains("script-src 'self' 'unsafe-inline'"));
+
+    assert_eq!(
+        normalize_proxy_base_url("http://127.0.0.1:8081/v1/").unwrap(),
+        "http://127.0.0.1:8081"
+    );
+    assert!(is_proxy_url_loopback("http://127.0.0.1:8081"));
+    assert!(is_proxy_url_loopback("http://localhost:8081"));
+    assert!(is_proxy_url_loopback("http://[::1]:8081"));
+    assert!(!is_proxy_url_loopback("http://192.168.1.10:8081"));
+    assert!(!is_proxy_url_loopback("https://proxy.example.com"));
+
+    for bad in [
+        "http://127.0.0.1:8081?foo=bar",
+        "http://127.0.0.1:8081#frag",
+        "http://user:pass@127.0.0.1:8081",
+        "http://127.0.0.1:8081\\evil",
+        "http://127.0.0.1:0",
+        "http://:8081",
+        "ftp://127.0.0.1:8081",
+    ] {
+        assert!(
+            normalize_proxy_base_url(bad).is_err(),
+            "expected proxy URL rejection for {bad:?}"
+        );
+    }
+}
+
+#[test]
+fn unspecified_remote_bind_enforces_strict_same_origin_and_valid_host() {
+    for bind_str in ["0.0.0.0:8082", "[::]:8082"] {
+        let bind: SocketAddr = bind_str.parse().unwrap();
+        // Unspecified IPs themselves must never be accepted in Host.
+        assert!(validate_host_header(Some("0.0.0.0:8082"), bind, true).is_err());
+        assert!(validate_host_header(Some("[::]:8082"), bind, true).is_err());
+        assert!(validate_host_header(Some("bad_host!:8082"), bind, true).is_err());
+        assert!(validate_host_header(Some("192.168.1.50:9999"), bind, true).is_err());
+
+        let (req_host, req_port) =
+            validate_host_header(Some("192.168.1.50:8082"), bind, true).unwrap();
+        assert_eq!(req_host, "192.168.1.50");
+        assert_eq!(req_port, Some(8082));
+
+        // Same-origin matches Host; any mismatch (even localhost or evil.example) is rejected.
+        assert!(validate_origin_for_request(
+            "http://192.168.1.50:8082",
+            &req_host,
+            req_port,
+            bind,
+            true
+        )
+        .is_ok());
+        assert!(validate_origin_for_request(
+            "http://evil.example:8082",
+            &req_host,
+            req_port,
+            bind,
+            true
+        )
+        .is_err());
+        assert!(validate_origin_for_request(
+            "http://127.0.0.1:8082",
+            &req_host,
+            req_port,
+            bind,
+            true
+        )
+        .is_err());
+        // Direct validate_origin_header without request Host must fail closed on unspecified bind.
+        assert!(validate_origin_header("http://192.168.1.50:8082", bind, true).is_err());
+    }
+}
+
+#[tokio::test]
+async fn duplicate_security_headers_rejected_and_placeholder_has_no_script() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let server = WebServer::start(make_test_config(&temp, "http://127.0.0.1:1"))
+        .await
+        .unwrap();
+    let addr = server.local_addr;
+
+    // Placeholder HTML must not contain inline scripts.
+    let idx = http_client()
+        .get(format!("http://{addr}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!idx.to_ascii_lowercase().contains("<script"));
+
+    // Raw TCP helper to send duplicate headers without reqwest collapsing them.
+    async fn send_raw(addr: SocketAddr, req: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).await.unwrap();
+        resp
+    }
+
+    let dup_host = send_raw(
+        addr,
+        &format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nHost: evil.example:{p}\r\nConnection: close\r\n\r\n",
+            p = addr.port()
+        ),
+    )
+    .await;
+    assert!(
+        dup_host.starts_with("HTTP/1.1 400") || dup_host.starts_with("HTTP/1.1 403"),
+        "expected 400/403 for duplicate Host, got: {}",
+        dup_host.lines().next().unwrap_or("")
+    );
+
+    let dup_origin = send_raw(
+        addr,
+        &format!(
+            "POST /api/outbox/clear HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://127.0.0.1:{p}\r\nOrigin: http://evil.example:{p}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            p = addr.port()
+        ),
+    )
+    .await;
+    assert!(
+        dup_origin.starts_with("HTTP/1.1 403"),
+        "expected 403 for duplicate Origin, got: {}",
+        dup_origin.lines().next().unwrap_or("")
+    );
+
+    let dup_sfs = send_raw(
+        addr,
+        &format!(
+            "POST /api/outbox/clear HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Site: cross-site\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            p = addr.port()
+        ),
+    )
+    .await;
+    assert!(
+        dup_sfs.starts_with("HTTP/1.1 403"),
+        "expected 403 for duplicate Sec-Fetch-Site, got: {}",
+        dup_sfs.lines().next().unwrap_or("")
+    );
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_rejects_assistant_and_session_secrets_redirects_and_oversized_sse() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let secret = fake_openai_key();
+    let client = http_client();
+
+    // 1. Secret in assistant message & session_id, plus control chars / length in session_id.
+    let ok_proxy = MockProxy::start("ok").await;
+    let server = WebServer::start(make_test_config(&temp, &ok_proxy.url()))
+        .await
+        .unwrap();
+    let base = format!("http://{}", server.local_addr);
+
+    for bad_body in [
+        json!({
+            "messages": [
+                { "role": "assistant", "content": format!("previous reply leaked {secret}") },
+                { "role": "user", "content": "hi" }
+            ]
+        }),
+        json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "session_id": format!("sess-{secret}")
+        }),
+        json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "session_id": "bad\nline"
+        }),
+        json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "session_id": "s".repeat(300)
+        }),
+    ] {
+        let r = client
+            .post(format!("{base}/api/chat"))
+            .json(&bad_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_body}");
+        let body = r.text().await.unwrap();
+        assert!(!body.contains(&secret), "secret value leaked in error: {body}");
+    }
+    server.shutdown().await.unwrap();
+    ok_proxy.shutdown();
+
+    // 2. Proxy redirect is NOT followed (Policy::none -> 502 upstream_error).
+    let redir_proxy = MockProxy::start("redirect").await;
+    let redir_server = WebServer::start(make_test_config(&temp, &redir_proxy.url()))
+        .await
+        .unwrap();
+    let redir_resp = client
+        .post(format!("http://{}/api/chat", redir_server.local_addr))
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(redir_resp.status(), StatusCode::BAD_GATEWAY);
+    redir_server.shutdown().await.unwrap();
+    redir_proxy.shutdown();
+
+    // 3. Oversized newline-free SSE line emits event: error and terminates cleanly.
+    let big_proxy = MockProxy::start("oversized_sse_line").await;
+    let big_server = WebServer::start(make_test_config(&temp, &big_proxy.url()))
+        .await
+        .unwrap();
+    let big_resp = client
+        .post(format!("http://{}/api/chat", big_server.local_addr))
+        .json(&json!({ "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_resp.status(), StatusCode::OK);
+    let events = parse_sse_events(&big_resp.text().await.unwrap());
+    assert!(
+        events
+            .iter()
+            .any(|(ev, d)| ev == "error" && d["error"].as_str().unwrap_or("").contains("128 KiB")),
+        "expected oversized SSE error event, got: {events:?}"
+    );
+    big_server.shutdown().await.unwrap();
+    big_proxy.shutdown();
+}
+
+#[tokio::test]
+async fn journal_read_is_bounded_and_error_text_is_redacted() {
+    let temp = TempDir::new().unwrap();
+    let mem_dir = temp.path().join("memory");
+    init_memory_git_repo(&mem_dir);
+    let secret = fake_openai_key();
+
+    // Write a >256 KiB exploration journal containing a fake secret near the top.
+    let big_journal = format!("# Big\nkey={secret}\n{}", "a".repeat(300 * 1024));
+    fs::write(
+        mem_dir.join("explorations").join("2026-12-25-huge.md"),
+        big_journal,
+    )
+    .unwrap();
+
+    let db_path = temp.path().join("agent").join("data").join("state.db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let mut db = StateDb::open(&db_path).unwrap();
+    let r = db
+        .exploration_start(StartExplorationRequest {
+            curiosity_id: None,
+            started_at_ms: Some(1_000),
+        })
+        .unwrap();
+    db.exploration_finish(FinishExplorationRequest {
+        id: r.id,
+        status: ExplorationRunStatus::Failed,
+        finished_at_ms: Some(2_000),
+        sources: vec![],
+        journal_rel_path: Some("explorations/2026-12-25-huge.md".to_owned()),
+        belief_updated: false,
+        followups_spawned: 0,
+        novelty_score: None,
+        teaser: Some(format!("teaser {secret}")),
+        thought_summary: Some(format!("summary {secret}")),
+        error_text: Some(format!("boom {secret}")),
+    })
+    .unwrap();
+    db.insert_trace(InsertTraceRequest {
+        created_at_ms: Some(3_000),
+        session_id: Some("err-sess".to_owned()),
+        source: "proxy".to_owned(),
+        model: Some("rusty-local".to_owned()),
+        endpoint: Some("/v1/chat/completions".to_owned()),
+        request_json: None,
+        response_text: None,
+        tool_calls_json: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        ttft_ms: None,
+        total_ms: Some(10),
+        free_vram_mib: None,
+        truncated: false,
+        status: "error".to_owned(),
+        error_text: Some(format!("upstream failed with {secret}")),
+    })
+    .unwrap();
+    drop(db);
+
+    let server = WebServer::start(make_test_config(&temp, "http://127.0.0.1:1"))
+        .await
+        .unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let client = http_client();
+
+    let journal_text = client
+        .get(format!("{base}/api/explorations/{}/journal", r.id))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!journal_text.contains(&secret));
+    let journal: Value = serde_json::from_str(&journal_text).unwrap();
+    assert_eq!(journal["truncated"], true);
+    assert!(journal["content"].as_str().unwrap().len() <= 256 * 1024 + 64);
+
+    let exps_text = client
+        .get(format!("{base}/api/explorations?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!exps_text.contains(&secret));
+
+    let traces_text = client
+        .get(format!("{base}/api/traces?limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(!traces_text.contains(&secret));
+
+    server.shutdown().await.unwrap();
 }

@@ -8,11 +8,12 @@ pub use error::{ApiError, WebError};
 pub use git_info::{list_identity_proposal_branches, read_memory_diffs, GitCommitDiff, GitDiffsReport};
 pub use routes::build_router;
 pub use security::{
-    validate_bind_addr, validate_host_header, validate_origin_header, SecurityPolicy, CSP_POLICY,
+    validate_bind_addr, validate_host_header, validate_origin_for_request, validate_origin_header,
+    SecurityPolicy, CSP_POLICY,
 };
 pub use state::{
-    normalize_proxy_base_url, WebConfig, WebState, DEFAULT_PROXY_URL, DEFAULT_WEB_BIND,
-    MAX_BODY_BYTES,
+    is_proxy_url_loopback, normalize_proxy_base_url, WebConfig, WebState, DEFAULT_PROXY_URL,
+    DEFAULT_WEB_BIND, MAX_BODY_BYTES,
 };
 
 use std::net::SocketAddr;

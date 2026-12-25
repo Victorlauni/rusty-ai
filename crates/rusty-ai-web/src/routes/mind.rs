@@ -1,3 +1,4 @@
+use crate::error::ApiError;
 use crate::git_info::{list_identity_proposal_branches, read_memory_diffs};
 use crate::state::WebState;
 use axum::extract::{Query, State};
@@ -14,7 +15,7 @@ pub struct DiffsQuery {
     pub limit: Option<usize>,
 }
 
-pub async fn handle_mind(State(state): State<WebState>) -> impl IntoResponse {
+pub async fn handle_mind(State(state): State<WebState>) -> Result<impl IntoResponse, ApiError> {
     let cfg = state.config.clone();
     let payload = tokio::task::spawn_blocking(move || {
         let memory_dir_present = cfg.memory_dir.is_dir();
@@ -74,19 +75,19 @@ pub async fn handle_mind(State(state): State<WebState>) -> impl IntoResponse {
         })
     })
     .await
-    .unwrap_or_else(|err| json!({ "error": format!("mind task failed: {err}"), "code": "internal_error" }));
+    .map_err(|_| ApiError::internal("internal_error", "mind inspection task failed"))?;
 
-    Json(payload)
+    Ok(Json(payload))
 }
 
 pub async fn handle_diffs(
     State(state): State<WebState>,
     Query(query): Query<DiffsQuery>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, ApiError> {
     let memory_dir = state.config.memory_dir.clone();
     let limit = query.limit.unwrap_or(10).clamp(1, 50);
     let report = tokio::task::spawn_blocking(move || read_memory_diffs(&memory_dir, limit))
         .await
-        .expect("read_memory_diffs task panicked");
-    Json(report)
+        .map_err(|_| ApiError::internal("internal_error", "git diffs task failed"))?;
+    Ok(Json(report))
 }

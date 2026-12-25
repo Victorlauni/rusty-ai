@@ -18,6 +18,8 @@ use tokio_stream::wrappers::ReceiverStream;
 
 pub const MAX_CHAT_MESSAGES: usize = 64;
 pub const MAX_CHAT_MESSAGE_BYTES: usize = 32 * 1024;
+pub const MAX_SESSION_ID_BYTES: usize = 256;
+pub const MAX_SSE_LINE_BYTES: usize = 128 * 1024;
 pub const DEFAULT_RECALL_TOP_K: usize = 4;
 pub const MAX_RECALL_TOP_K: usize = 10;
 const TRACE_ID_HEADER: &str = "x-rusty-ai-trace-id";
@@ -61,10 +63,27 @@ fn validate_chat_request(req: &ChatRequest) -> Result<(Vec<Value>, String, usize
     }
 
     if let Some(sid) = req.session_id.as_deref() {
-        if sid.contains('\0') {
+        if sid.len() > MAX_SESSION_ID_BYTES {
             return Err(ApiError::bad_request(
                 "invalid_session_id",
-                "session_id must not contain NUL bytes",
+                format!("session_id exceeds {MAX_SESSION_ID_BYTES} byte limit"),
+            ));
+        }
+        if sid.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(ApiError::bad_request(
+                "invalid_session_id",
+                "session_id must not contain NUL or control characters",
+            ));
+        }
+        let findings = scan_text_strict(sid);
+        if !findings.is_empty() {
+            let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+            return Err(ApiError::bad_request(
+                "secret_detected",
+                format!(
+                    "session_id rejected because secret-like content was detected ({})",
+                    rules.join(", ")
+                ),
             ));
         }
     }
@@ -98,18 +117,18 @@ fn validate_chat_request(req: &ChatRequest) -> Result<(Vec<Value>, String, usize
                 format!("message[{idx}] exceeds {MAX_CHAT_MESSAGE_BYTES} byte limit"),
             ));
         }
+        let findings = scan_text_strict(&msg.content);
+        if !findings.is_empty() {
+            let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
+            return Err(ApiError::bad_request(
+                "secret_detected",
+                format!(
+                    "{role} message[{idx}] rejected because secret-like content was detected ({})",
+                    rules.join(", ")
+                ),
+            ));
+        }
         if role == "user" {
-            let findings = scan_text_strict(&msg.content);
-            if !findings.is_empty() {
-                let rules: Vec<&str> = findings.iter().map(|f| f.rule_id.as_str()).collect();
-                return Err(ApiError::bad_request(
-                    "secret_detected",
-                    format!(
-                        "user message[{idx}] rejected because secret-like content was detected ({})",
-                        rules.join(", ")
-                    ),
-                ));
-            }
             latest_user = Some(msg.content.clone());
         }
         sanitized.push(json!({
@@ -328,20 +347,46 @@ pub async fn handle_chat(
         while let Some(chunk_res) = byte_stream.next().await {
             match chunk_res {
                 Ok(chunk) => {
-                    line_buf.extend_from_slice(&chunk);
-                    let mut events = Vec::new();
-                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-                        let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
-                        let line = String::from_utf8_lossy(&raw_line[..raw_line.len() - 1]);
-                        process_line(&line, &mut finish_reason, &mut events, &mut errored);
-                    }
-                    for ev in events {
-                        if tx.send(Ok(ev)).await.is_err() {
-                            return;
+                    // Reject unbounded newline-free chunks before letting line_buf grow freely.
+                    let mut remaining = &chunk[..];
+                    while !remaining.is_empty() {
+                        if let Some(pos) = remaining.iter().position(|&b| b == b'\n') {
+                            if line_buf.len().saturating_add(pos) > MAX_SSE_LINE_BYTES {
+                                let _ = tx
+                                    .send(Ok(format_sse_event(
+                                        "error",
+                                        &json!({ "error": "upstream SSE line exceeded 128 KiB limit" }),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            line_buf.extend_from_slice(&remaining[..pos]);
+                            remaining = &remaining[pos + 1..];
+                            let line = String::from_utf8_lossy(&line_buf);
+                            let mut events = Vec::new();
+                            process_line(&line, &mut finish_reason, &mut events, &mut errored);
+                            line_buf.clear();
+                            for ev in events {
+                                if tx.send(Ok(ev)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if errored {
+                                return;
+                            }
+                        } else {
+                            if line_buf.len().saturating_add(remaining.len()) > MAX_SSE_LINE_BYTES {
+                                let _ = tx
+                                    .send(Ok(format_sse_event(
+                                        "error",
+                                        &json!({ "error": "upstream SSE line exceeded 128 KiB limit" }),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            line_buf.extend_from_slice(remaining);
+                            remaining = &[];
                         }
-                    }
-                    if errored {
-                        return;
                     }
                 }
                 Err(err) => {
@@ -358,6 +403,15 @@ pub async fn handle_chat(
         }
 
         if !line_buf.is_empty() {
+            if line_buf.len() > MAX_SSE_LINE_BYTES {
+                let _ = tx
+                    .send(Ok(format_sse_event(
+                        "error",
+                        &json!({ "error": "upstream SSE line exceeded 128 KiB limit" }),
+                    )))
+                    .await;
+                return;
+            }
             let line = String::from_utf8_lossy(&line_buf);
             let mut events = Vec::new();
             process_line(&line, &mut finish_reason, &mut events, &mut errored);

@@ -44,7 +44,8 @@ fn run_git_readonly(memory_dir: &Path, args: &[&str]) -> Result<String, String> 
         .map_err(|err| format!("failed to invoke git: {err}"))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(stderr.trim().to_owned());
+        let redacted = redact_secret_like(stderr.trim()).redacted_text;
+        return Err(redacted);
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
@@ -182,7 +183,18 @@ pub fn read_memory_diffs(memory_dir: &Path, limit: usize) -> GitDiffsReport {
             report.truncated = true;
             (String::new(), true)
         } else {
-            match run_git_readonly(memory_dir, &["show", "--no-color", "--stat", "--patch", sha]) {
+            match run_git_readonly(
+                memory_dir,
+                &[
+                    "show",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--stat",
+                    "--patch",
+                    sha,
+                ],
+            ) {
                 Ok(raw_show) => {
                     let redacted = redact_secret_like(&raw_show).redacted_text;
                     if redacted.len() > remaining_bytes {

@@ -17,6 +17,7 @@ use rusty_ai_proactive::{
 use serde::Deserialize;
 use serde_json::json;
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -324,7 +325,21 @@ pub async fn handle_explorations_list(
     let db_path = state.config.state_db.clone();
     let (db_present, runs) = tokio::task::spawn_blocking(move || {
         match open_existing_readonly_db(&db_path)? {
-            Some(db) => Ok::<_, ApiError>((true, db.exploration_list(limit)?)),
+            Some(db) => {
+                let mut list = db.exploration_list(limit)?;
+                for run in &mut list {
+                    if let Some(err) = run.error_text.as_deref() {
+                        run.error_text = Some(redact_secret_like(err).redacted_text);
+                    }
+                    if let Some(summary) = run.thought_summary.as_deref() {
+                        run.thought_summary = Some(redact_secret_like(summary).redacted_text);
+                    }
+                    if let Some(teaser) = run.teaser.as_deref() {
+                        run.teaser = Some(redact_secret_like(teaser).redacted_text);
+                    }
+                }
+                Ok::<_, ApiError>((true, list))
+            }
             None => Ok((false, Vec::new())),
         }
     })
@@ -459,16 +474,26 @@ fn read_confined_exploration_journal(
         ));
     }
 
-    let raw = fs::read_to_string(&canon_file).map_err(|err| {
-        ApiError::internal("io_error", format!("failed reading journal: {err}"))
-    })?;
-    let redacted = redact_secret_like(&raw.replace("\r\n", "\n")).redacted_text;
-    if redacted.len() > MAX_JOURNAL_BYTES {
-        let cut = floor_char_boundary(&redacted, MAX_JOURNAL_BYTES);
-        Ok((posix, redacted[..cut].to_owned(), true))
-    } else {
-        Ok((posix, redacted, false))
+    // Bounded read strictly capped at MAX_JOURNAL_BYTES + 1 bytes on disk.
+    let file = fs::File::open(&canon_file)
+        .map_err(|err| ApiError::internal("io_error", format!("failed opening journal: {err}")))?;
+    let mut buf = Vec::with_capacity(MAX_JOURNAL_BYTES.min(8192));
+    file.take((MAX_JOURNAL_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| ApiError::internal("io_error", format!("failed reading journal: {err}")))?;
+    let was_truncated = buf.len() > MAX_JOURNAL_BYTES;
+    if was_truncated {
+        buf.truncate(MAX_JOURNAL_BYTES);
+        // Trim any trailing incomplete multi-byte UTF-8 sequence cleanly.
+        if let Err(err) = std::str::from_utf8(&buf) {
+            if err.error_len().is_none() {
+                buf.truncate(err.valid_up_to());
+            }
+        }
     }
+    let raw_lossy = String::from_utf8_lossy(&buf);
+    let redacted = redact_secret_like(&raw_lossy.replace("\r\n", "\n")).redacted_text;
+    Ok((posix, redacted, was_truncated))
 }
 
 pub async fn handle_exploration_journal(
@@ -559,6 +584,11 @@ pub async fn handle_traces_list(
                         }
                         None => (None, false),
                     };
+                let safe_error_text = d
+                    .trace
+                    .error_text
+                    .as_deref()
+                    .map(|t| redact_secret_like(t).redacted_text);
                 json!({
                     "id": d.trace.id,
                     "created_at_ms": d.trace.created_at_ms,
@@ -573,7 +603,7 @@ pub async fn handle_traces_list(
                     "free_vram_mib": d.trace.free_vram_mib,
                     "truncated": d.trace.truncated,
                     "status": d.trace.status,
-                    "error_text": d.trace.error_text,
+                    "error_text": safe_error_text,
                     "response_preview": response_preview,
                     "preview_truncated": preview_truncated,
                     "latest_tag": latest_tag,
@@ -681,10 +711,20 @@ pub async fn handle_explore_trigger(
         date_override: None,
     };
 
-    let report = run_explore(opts).await.map_err(|err| {
-        let msg = redact_secret_like(&err.to_string()).redacted_text;
-        ApiError::bad_gateway("explore_failed", format!("explore failed: {msg}"))
-    })?;
+    // Offload explore (which performs blocking SQLite/git/embedder/file I/O) off async workers
+    // while keeping `_guard` held for the full duration of the task.
+    let report = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| ApiError::internal("internal_error", "failed creating explore runtime"))?;
+        rt.block_on(run_explore(opts)).map_err(|err| {
+            let msg = redact_secret_like(&err.to_string()).redacted_text;
+            ApiError::bad_gateway("explore_failed", format!("explore failed: {msg}"))
+        })
+    })
+    .await
+    .map_err(|_| ApiError::internal("internal_error", "explore task failed"))??;
 
     Ok(Json(report))
 }
@@ -749,10 +789,22 @@ pub async fn handle_heartbeat_trigger(
         now_local_hm: None,
     };
 
-    let report = run_heartbeat(opts).await.map_err(|err| {
-        let msg = redact_secret_like(&err.to_string()).redacted_text;
-        ApiError::bad_gateway("heartbeat_failed", format!("heartbeat failed: {msg}"))
-    })?;
+    // Offload heartbeat (which performs blocking SQLite/git/embedder/precheck I/O) off async workers
+    // while keeping `_guard` held for the full duration of the task.
+    let report = tokio::task::spawn_blocking(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| {
+                ApiError::internal("internal_error", "failed creating heartbeat runtime")
+            })?;
+        rt.block_on(run_heartbeat(opts)).map_err(|err| {
+            let msg = redact_secret_like(&err.to_string()).redacted_text;
+            ApiError::bad_gateway("heartbeat_failed", format!("heartbeat failed: {msg}"))
+        })
+    })
+    .await
+    .map_err(|_| ApiError::internal("internal_error", "heartbeat task failed"))??;
 
     Ok(Json(report))
 }

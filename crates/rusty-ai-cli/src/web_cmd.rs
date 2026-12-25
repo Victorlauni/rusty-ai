@@ -2,7 +2,8 @@ use anyhow::Context;
 use clap::Args;
 use rusty_ai_core::config::{EnvStore, WorkspacePaths};
 use rusty_ai_web::{
-    serve_until_ctrl_c, validate_bind_addr, WebConfig, DEFAULT_PROXY_URL, DEFAULT_WEB_BIND,
+    is_proxy_url_loopback, serve_until_ctrl_c, validate_bind_addr, WebConfig, DEFAULT_PROXY_URL,
+    DEFAULT_WEB_BIND,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -42,6 +43,12 @@ pub fn run(args: WebArgs) -> anyhow::Result<()> {
         &paths,
         &env,
     )?;
+    if !is_proxy_url_loopback(&config.proxy_base_url) {
+        eprintln!(
+            "WARNING: --proxy-url '{}' points to a non-loopback host; prompts and recalled memories will leave localhost.",
+            config.proxy_base_url
+        );
+    }
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(serve_until_ctrl_c(config))?;

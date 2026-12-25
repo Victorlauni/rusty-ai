@@ -2,6 +2,7 @@ pub mod chat;
 pub mod mind;
 pub mod ops;
 
+use crate::error::ApiError;
 use crate::security::{host_and_csrf_middleware, security_headers_middleware, SecurityPolicy};
 use crate::state::{WebState, MAX_BODY_BYTES};
 use axum::extract::{DefaultBodyLimit, State};
@@ -96,7 +97,7 @@ async fn handle_index() -> impl IntoResponse {
     )
 }
 
-async fn handle_health(State(state): State<WebState>) -> impl IntoResponse {
+async fn handle_health(State(state): State<WebState>) -> Result<impl IntoResponse, ApiError> {
     let proxy_url = state.config.proxy_base_url.clone();
     let health_url = state.proxy_health_url();
     let proxy_reachable = match state.health_client.get(&health_url).send().await {
@@ -104,26 +105,31 @@ async fn handle_health(State(state): State<WebState>) -> impl IntoResponse {
         Err(_) => false,
     };
 
-    let probe = probe_embedder(
-        Some(&state.config.workspace_root),
-        &state.config.embedder_selection,
-    );
-    let db_present = state.config.state_db.is_file();
-    let memory_dir_present = state.config.memory_dir.is_dir();
+    let cfg = state.config.clone();
+    let (embedder_active, embedder_dim, db_present, memory_dir_present) =
+        tokio::task::spawn_blocking(move || {
+            let probe = probe_embedder(Some(&cfg.workspace_root), &cfg.embedder_selection);
+            let db_present = cfg.state_db.is_file();
+            let memory_dir_present = cfg.memory_dir.is_dir();
+            (probe.active_name, probe.active_dim, db_present, memory_dir_present)
+        })
+        .await
+        .map_err(|_| ApiError::internal("internal_error", "health check task failed"))?;
+
     let status = if proxy_reachable && memory_dir_present {
         "ok"
     } else {
         "degraded"
     };
 
-    Json(json!({
+    Ok(Json(json!({
         "status": status,
         "bind_addr": state.config.bind_addr.to_string(),
         "proxy_url": proxy_url,
         "proxy_reachable": proxy_reachable,
-        "embedder_active": probe.active_name,
-        "embedder_dim": probe.active_dim,
+        "embedder_active": embedder_active,
+        "embedder_dim": embedder_dim,
         "db_present": db_present,
         "memory_dir_present": memory_dir_present,
-    }))
+    })))
 }
