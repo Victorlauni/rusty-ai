@@ -11,6 +11,22 @@ pub struct GpuVramInfo {
     pub driver_version: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VramStatus {
+    Loaded,
+    Ok,
+    Warn,
+    BelowMin,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramStatusSummary {
+    pub status: VramStatus,
+    pub label: String,
+    pub cold_start_tier: Option<VramTier>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VramGateOutcome {
     pub free_mib: u64,
@@ -58,6 +74,31 @@ pub fn query_gpu_vram() -> Option<GpuVramInfo> {
         return None;
     }
     parse_nvidia_smi_csv(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub fn classify_vram_status(
+    gpu: &GpuVramInfo,
+    inference: &InferenceConfig,
+    inference_running_and_healthy: bool,
+) -> VramStatusSummary {
+    if inference_running_and_healthy {
+        return VramStatusSummary {
+            status: VramStatus::Loaded,
+            label: "loaded (model active)".to_owned(),
+            cold_start_tier: None,
+        };
+    }
+    let tier = inference.evaluate_vram(gpu.free_mib);
+    let (status, label) = match tier {
+        VramTier::Ok => (VramStatus::Ok, "ok (cold-start ready)"),
+        VramTier::Warn => (VramStatus::Warn, "warn (cold-start tight)"),
+        VramTier::BelowMin => (VramStatus::BelowMin, "below_min (cold-start blocked)"),
+    };
+    VramStatusSummary {
+        status,
+        label: label.to_owned(),
+        cold_start_tier: Some(tier),
+    }
 }
 
 pub fn evaluate_vram_gate(
@@ -182,5 +223,44 @@ mod tests {
         assert_eq!(overridden.tier, VramTier::BelowMin);
         assert!(overridden.allowed);
         assert!(overridden.tight_override_used);
+    }
+
+    #[test]
+    fn classifies_vram_status_running_vs_stopped() {
+        let inf = test_inference(9000, 8200);
+        let low_free_gpu = GpuVramInfo {
+            name: "RTX 4070 Ti".to_owned(),
+            total_mib: 12282,
+            used_mib: 10282,
+            free_mib: 2000,
+            driver_version: "621.47".to_owned(),
+        };
+
+        let active = classify_vram_status(&low_free_gpu, &inf, true);
+        assert_eq!(active.status, VramStatus::Loaded);
+        assert_eq!(active.label, "loaded (model active)");
+        assert_eq!(active.cold_start_tier, None);
+
+        let stopped_low = classify_vram_status(&low_free_gpu, &inf, false);
+        assert_eq!(stopped_low.status, VramStatus::BelowMin);
+        assert_eq!(stopped_low.cold_start_tier, Some(VramTier::BelowMin));
+
+        let warn_gpu = GpuVramInfo {
+            free_mib: 8600,
+            used_mib: 3682,
+            ..low_free_gpu.clone()
+        };
+        let stopped_warn = classify_vram_status(&warn_gpu, &inf, false);
+        assert_eq!(stopped_warn.status, VramStatus::Warn);
+        assert_eq!(stopped_warn.cold_start_tier, Some(VramTier::Warn));
+
+        let ok_gpu = GpuVramInfo {
+            free_mib: 9500,
+            used_mib: 2782,
+            ..low_free_gpu
+        };
+        let stopped_ok = classify_vram_status(&ok_gpu, &inf, false);
+        assert_eq!(stopped_ok.status, VramStatus::Ok);
+        assert_eq!(stopped_ok.cold_start_tier, Some(VramTier::Ok));
     }
 }

@@ -43,18 +43,33 @@ async fn mock_chat(State(state): State<MockState>, Json(payload): Json<Value>) -
         .unwrap_or("");
 
     if stream {
-        let chunks = vec![
-            Ok::<Bytes, std::io::Error>(Bytes::from(
-                "data: {\"id\":\"cmpl-1\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
-            )),
-            Ok(Bytes::from(
-                "data: {\"id\":\"cmpl-1\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream!\"}}]}\n\n",
-            )),
-            Ok(Bytes::from(
-                "data: {\"id\":\"cmpl-1\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"hi\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":9}}\n\n",
-            )),
-            Ok(Bytes::from("data: [DONE]\n\n")),
-        ];
+        let chunks = if user_msg.contains("THINK_STREAM") {
+            vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from(
+                    "data: {\"id\":\"cmpl-t\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 1. \"}}]}\n\n",
+                )),
+                Ok(Bytes::from(
+                    "data: {\"id\":\"cmpl-t\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 2.\"}}]}\n\n",
+                )),
+                Ok(Bytes::from(
+                    "data: {\"id\":\"cmpl-t\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final answer.\"}}]}\n\n",
+                )),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ]
+        } else {
+            vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from(
+                    "data: {\"id\":\"cmpl-1\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+                )),
+                Ok(Bytes::from(
+                    "data: {\"id\":\"cmpl-1\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream!\"}}]}\n\n",
+                )),
+                Ok(Bytes::from(
+                    "data: {\"id\":\"cmpl-1\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":\\\"hi\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":14,\"completion_tokens\":9}}\n\n",
+                )),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ]
+        };
         let body = Body::from_stream(tokio_stream::iter(chunks));
         let mut resp = Response::new(body);
         *resp.status_mut() = StatusCode::OK;
@@ -63,6 +78,28 @@ async fn mock_chat(State(state): State<MockState>, Json(payload): Json<Value>) -
             HeaderValue::from_static("text/event-stream"),
         );
         return resp;
+    }
+
+    if user_msg.contains("THINK_ONLY") {
+        let reasoning = format!("Analyzing with secret {}", state.secret_echo);
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "id": "chatcmpl-think",
+                "model": "mock-qwen",
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": reasoning
+                    },
+                    "finish_reason": "length"
+                }],
+                "usage": { "prompt_tokens": 9, "completion_tokens": 16 }
+            })),
+        )
+            .into_response();
     }
 
     let content = if user_msg.contains("MAKE_HUGE") {
@@ -327,4 +364,106 @@ async fn forwards_non_streaming_streaming_redacts_truncates_and_drains() {
     let t4 = &find(&tid4).trace;
     assert!(t4.truncated);
     assert!(t4.response_text.as_deref().unwrap().len() <= 512);
+}
+
+#[tokio::test]
+async fn captures_reasoning_content_non_streaming_and_sse_with_redaction() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let fake_resp_secret = ["hf", "_", "thinksecretabcdefghijklmnop1234"].concat();
+    let shutdown_token = "tok-think-shutdown-456".to_owned();
+
+    let (upstream_url, mock_handle) = spawn_mock_upstream(fake_resp_secret.clone()).await;
+    let mut cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        upstream_url,
+        db_path.clone(),
+    );
+    cfg.shutdown_token = Some(shutdown_token.clone());
+
+    let server = ProxyServer::bind(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr());
+    let proxy_task = tokio::spawn(async move { server.run_until_shutdown().await });
+    let client = reqwest::Client::new();
+
+    let r1 = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "mock-qwen",
+            "messages": [{ "role": "user", "content": "THINK_ONLY" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let tid1 = r1
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r1.text().await.unwrap();
+
+    let r2 = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "mock-qwen",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "THINK_STREAM" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let tid2 = r2
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r2.text().await.unwrap();
+
+    let stop = client
+        .post(format!("{base}/_internal/shutdown"))
+        .header("Authorization", format!("Bearer {shutdown_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status(), StatusCode::OK);
+
+    let stats = proxy_task.await.unwrap().unwrap();
+    assert_eq!(stats.written, 2);
+    assert_eq!(stats.failed, 0);
+    mock_handle.abort();
+
+    let db = StateDb::open(&db_path).unwrap();
+    let traces = db
+        .list_traces(ListTracesFilter {
+            limit: 10,
+            tag: None,
+        })
+        .unwrap();
+    let find = |sid: &str| {
+        traces
+            .iter()
+            .find(|t| t.trace.session_id.as_deref() == Some(sid))
+            .unwrap()
+    };
+
+    let t1 = &find(&tid1).trace;
+    let r1_text = t1.response_text.as_deref().unwrap();
+    assert!(!r1_text.contains(&fake_resp_secret));
+    assert_eq!(
+        r1_text,
+        "<think>Analyzing with secret [REDACTED:huggingface_token]</think>"
+    );
+
+    let t2 = &find(&tid2).trace;
+    assert!(t2.ttft_ms.is_some());
+    assert_eq!(
+        t2.response_text.as_deref(),
+        Some("<think>Step 1. Step 2.</think>\nFinal answer.")
+    );
 }

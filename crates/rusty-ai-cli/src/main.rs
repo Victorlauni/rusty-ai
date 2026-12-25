@@ -1,8 +1,10 @@
 mod doctor;
 mod hook;
 mod items_cmd;
+mod memory_cmd;
 mod proxy_cmd;
 mod release_cmd;
+mod render_cmd;
 mod runtime_cmd;
 mod trace_cmd;
 
@@ -40,6 +42,12 @@ enum Commands {
     Proxy(proxy_cmd::ProxyArgs),
     /// List, inspect, tag, and export captured LLM traces.
     Trace(trace_cmd::TraceArgs),
+    /// Run the stdio JSON-RPC 2.0 MCP server for Git-safe hybrid memory and HITL items.
+    McpMemory(memory_cmd::McpMemoryArgs),
+    /// Direct CLI helpers for CPU-only hybrid memory indexing, search, read, forget, and migration.
+    Memory(memory_cmd::MemoryArgs),
+    /// Render gitignored dsh configs pointing to rusty-ai-proxy and rusty-ai mcp-memory only.
+    RenderConfigs(render_cmd::RenderConfigsArgs),
     /// Internal detached supervisor process entry point.
     #[command(hide = true)]
     Supervise(runtime_cmd::SuperviseArgs),
@@ -57,6 +65,9 @@ fn run() -> anyhow::Result<bool> {
         Commands::Status(args) => runtime_cmd::run_status(args),
         Commands::Proxy(args) => proxy_cmd::run(args).map(|()| true),
         Commands::Trace(args) => trace_cmd::run(args).map(|()| true),
+        Commands::McpMemory(args) => memory_cmd::run_mcp(args).map(|()| true),
+        Commands::Memory(args) => memory_cmd::run_memory(args).map(|()| true),
+        Commands::RenderConfigs(args) => render_cmd::run(args).map(|()| true),
         Commands::Supervise(args) => runtime_cmd::run_supervise(args),
     }
 }

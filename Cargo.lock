@@ -1062,10 +1062,12 @@ dependencies = [
  "reqwest",
  "rusty-ai-core",
  "rusty-ai-db",
+ "rusty-ai-memory",
  "rusty-ai-proxy",
  "rusty-ai-supervisor",
  "serde",
  "serde_json",
+ "serde_yaml",
  "tempfile",
  "tokio",
  "uuid",
@@ -1094,6 +1096,22 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "rusty-ai-memory"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "regex",
+ "rusqlite",
+ "rusty-ai-core",
+ "rusty-ai-db",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

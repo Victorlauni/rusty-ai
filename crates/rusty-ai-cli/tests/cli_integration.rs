@@ -418,3 +418,387 @@ fn trace_cli_list_show_tag_and_deduped_export() {
     assert_eq!(s2["exported"], 0);
     assert_eq!(s2["skipped_duplicate"], 1);
 }
+
+#[test]
+fn mcp_memory_stdio_end_to_end() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let mem_repo = init_temp_repo("memory/mcp-test");
+    fs::create_dir_all(mem_repo.path().join("notes")).unwrap();
+    fs::write(
+        mem_repo.path().join("MEMORY.md"),
+        "# Memory\n\n- Rule: Keep LLM 100% in VRAM.\n- 2026-12-01 Old driver test note.\n",
+    )
+    .unwrap();
+    fs::write(
+        mem_repo.path().join("notes/hardware.md"),
+        "# Hardware\n\nNVIDIA RTX 4070 Ti with 12282 MiB VRAM.\n",
+    )
+    .unwrap();
+
+    let db_dir = TempDir::new().unwrap();
+    let state_db = db_dir.path().join("state.db");
+    let index_db = db_dir.path().join("memory-index.db");
+
+    let mut child = rusty_ai()
+        .args([
+            "mcp-memory",
+            "--memory-dir",
+            mem_repo.path().to_str().unwrap(),
+            "--db",
+            state_db.to_str().unwrap(),
+            "--index-db",
+            index_db.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn rusty-ai mcp-memory");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    fn send_rpc(
+        stdin: &mut std::process::ChildStdin,
+        reader: &mut BufReader<std::process::ChildStdout>,
+        msg: Value,
+    ) -> Value {
+        writeln!(stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "MCP server closed stdout unexpectedly");
+        serde_json::from_str(line.trim()).expect("stdout line must be valid JSON-RPC")
+    }
+
+    // 1. initialize
+    let init = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "rusty-ai-memory");
+
+    // 2. notification emits no response
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // 3. ping confirms notification stayed silent
+    let ping = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+    );
+    assert_eq!(ping["id"], 2);
+    assert!(ping["result"].is_object());
+
+    // 4. tools/list lists all 6 tools with inputSchema
+    let tools = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+    );
+    let list = tools["result"]["tools"].as_array().unwrap();
+    assert_eq!(list.len(), 6);
+    for t in list {
+        assert!(t["inputSchema"].is_object());
+    }
+    let names: Vec<&str> = list.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for expected in [
+        "memory_search",
+        "memory_read",
+        "memory_reindex",
+        "memory_propose_note",
+        "memory_forget",
+        "hitl_item_create",
+    ] {
+        assert!(names.contains(&expected), "missing tool {expected}");
+    }
+
+    // 5. memory_reindex
+    let reidx = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "memory_reindex", "arguments": {} }
+        }),
+    );
+    assert_eq!(reidx["result"]["isError"], false);
+    let reidx_payload: Value =
+        serde_json::from_str(reidx["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(reidx_payload["files_updated"], 2);
+
+    // 6. memory_search
+    let search = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "memory_search", "arguments": { "query": "RTX 4070 VRAM", "top_k": 3 } }
+        }),
+    );
+    assert_eq!(search["result"]["isError"], false);
+    let search_payload: Value =
+        serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(search_payload["hits"][0]["rel_path"], "notes/hardware.md");
+
+    // 7. memory_read
+    let read = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "memory_read", "arguments": { "rel_path": "notes/hardware.md", "start_line": 1, "end_line": 3 } }
+        }),
+    );
+    assert_eq!(read["result"]["isError"], false);
+    let read_payload: Value =
+        serde_json::from_str(read["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(read_payload["content"]
+        .as_str()
+        .unwrap()
+        .contains("4070 Ti"));
+
+    // 8. memory_propose_note stages file and creates needs_you item in state.db
+    let prop = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_propose_note",
+                "arguments": {
+                    "rel_path": "notes/proposed.md",
+                    "content": "# Proposed\n\nNew safe note.\n",
+                    "summary": "Propose note via MCP",
+                    "open_item": true
+                }
+            }
+        }),
+    );
+    assert_eq!(prop["result"]["isError"], false);
+    assert!(mem_repo.path().join("notes/proposed.md").is_file());
+
+    // 9. memory_forget archives non-protected line
+    let forget = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_forget",
+                "arguments": { "fact_substring": "Old driver test note" }
+            }
+        }),
+    );
+    assert_eq!(forget["result"]["isError"], false);
+    assert!(mem_repo.path().join("archive.md").is_file());
+
+    // 10. hitl_item_create writes needs_you item into state.db
+    let hitl = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "hitl_item_create",
+                "arguments": {
+                    "title": "Approve MCP config",
+                    "comment": "Verify proxy route",
+                    "ask": "Switch dsh config?",
+                    "options": ["Yes", "No"],
+                    "recommended": 0
+                }
+            }
+        }),
+    );
+    assert_eq!(hitl["result"]["isError"], false);
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+
+    let db = rusty_ai_db::StateDb::open(&state_db).unwrap();
+    let items = db
+        .list_items(rusty_ai_db::ListItemsFilter::default())
+        .unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items
+        .iter()
+        .all(|i| i.status == rusty_ai_db::ItemStatus::NeedsYou));
+    assert!(items.iter().any(|i| i.title == "Approve MCP config"));
+}
+
+#[test]
+fn memory_cli_subcommands_end_to_end() {
+    let mem = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let index_db = db_dir.path().join("memory-index.db");
+    fs::create_dir_all(mem.path().join("notes")).unwrap();
+    fs::write(
+        mem.path().join("MEMORY.md"),
+        "# Memory\n\n- 2026-12-01 Temporary alpha note.\n- 2026-12-01 PR #51 commit 2b3c4d5 CI green waiting\n",
+    )
+    .unwrap();
+    fs::write(
+        mem.path().join("notes/gpu.md"),
+        "# GPU\n\nKeep VRAM reserved for Qwen3.5-9B.\n",
+    )
+    .unwrap();
+
+    let reidx = rusty_ai()
+        .args([
+            "memory",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--index-db",
+            index_db.to_str().unwrap(),
+            "--json",
+            "reindex",
+        ])
+        .output()
+        .unwrap();
+    assert!(reidx.status.success(), "{}", String::from_utf8_lossy(&reidx.stderr));
+    let r_json: Value = serde_json::from_slice(&reidx.stdout).unwrap();
+    assert_eq!(r_json["files_updated"], 2);
+
+    let search = rusty_ai()
+        .args([
+            "memory",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--index-db",
+            index_db.to_str().unwrap(),
+            "--json",
+            "search",
+            "VRAM",
+            "--mode",
+            "hybrid",
+        ])
+        .output()
+        .unwrap();
+    assert!(search.status.success(), "{}", String::from_utf8_lossy(&search.stderr));
+    let s_json: Value = serde_json::from_slice(&search.stdout).unwrap();
+    assert_eq!(s_json["hits"][0]["rel_path"], "notes/gpu.md");
+
+    let read = rusty_ai()
+        .args([
+            "memory",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--json",
+            "read",
+            "notes/gpu.md",
+        ])
+        .output()
+        .unwrap();
+    assert!(read.status.success());
+    let rd_json: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert!(rd_json["content"].as_str().unwrap().contains("Qwen3.5-9B"));
+
+    let mig_dry = rusty_ai()
+        .args([
+            "memory",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--json",
+            "migrate-status",
+            "--dry-run",
+        ])
+        .output()
+        .unwrap();
+    assert!(mig_dry.status.success());
+    let md_json: Value = serde_json::from_slice(&mig_dry.stdout).unwrap();
+    assert_eq!(md_json["migrated_lines"].as_array().unwrap().len(), 1);
+    assert_eq!(md_json["applied"], false);
+
+    let forget = rusty_ai()
+        .args([
+            "memory",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--json",
+            "forget",
+            "Temporary alpha note",
+        ])
+        .output()
+        .unwrap();
+    assert!(forget.status.success(), "{}", String::from_utf8_lossy(&forget.stderr));
+    assert!(mem.path().join("archive.md").is_file());
+}
+
+#[test]
+fn render_configs_wires_proxy_and_rusty_ai_memory_only() {
+    let temp = TempDir::new().unwrap();
+    let agent = temp.path().join("agent");
+    let memory = temp.path().join("memory");
+    fs::create_dir_all(&agent).unwrap();
+    fs::create_dir_all(&memory).unwrap();
+    let manifest_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.yaml");
+    fs::copy(manifest_src, agent.join("agent-release.yaml")).unwrap();
+
+    let out = rusty_ai()
+        .args([
+            "render-configs",
+            "--root",
+            temp.path().to_str().unwrap(),
+            "--proxy-port",
+            "8081",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let cordis_path = agent.join("harness/.generated/cordis.patch.yml");
+    let mcp_path = agent.join("harness/.generated/mcp-servers.json");
+    let cordis = fs::read_to_string(&cordis_path).unwrap();
+    let mcp = fs::read_to_string(&mcp_path).unwrap();
+
+    // Valid YAML and JSON.
+    let cordis_val: serde_yaml::Value = serde_yaml::from_str(&cordis).expect("valid YAML");
+    assert!(cordis_val.is_sequence());
+    let mcp_val: Value = serde_json::from_str(&mcp).expect("valid JSON");
+    assert!(mcp_val["mcpServers"]["rusty-ai-memory"].is_object());
+    assert_eq!(mcp_val["mcpServers"].as_object().unwrap().len(), 1);
+
+    // Must route through :8081/v1 (not :8080), use mcp-memory, POSIX slashes, zero legacy refs.
+    for (label, text) in [("cordis.patch.yml", &cordis), ("mcp-servers.json", &mcp)] {
+        assert!(!text.contains('\r'), "{label} must use LF line endings");
+        assert!(!text.contains(r"\\?\"), "{label} leaked verbatim prefix");
+        assert!(!text.contains("basic-memory"), "{label} leaked basic-memory");
+        assert!(
+            !text.contains("memory_mcp_server.py"),
+            "{label} leaked memory_mcp_server.py"
+        );
+        assert!(text.contains("mcp-memory"), "{label} missing mcp-memory");
+    }
+    assert!(cordis.contains("http://127.0.0.1:8081/v1"));
+    assert!(!cordis.contains(":8080"));
+    assert!(!mcp.contains('\\'));
+}

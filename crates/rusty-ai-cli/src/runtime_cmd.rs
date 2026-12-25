@@ -6,14 +6,14 @@ use rusty_ai_proxy::{
     start_minimal_control_server, ProxyConfig, ProxyServer, ShutdownCallback, ShutdownTarget,
 };
 use rusty_ai_supervisor::{
-    build_llama_server_argv, clear_runtime_metadata_if_owned, compute_release_fingerprint,
-    current_process_identity, effective_llama_api_key, evaluate_vram_gate, is_identity_alive,
-    probe_http_health, query_gpu_vram, read_runtime_metadata, redact_argv_for_display,
-    send_shutdown_request, spawn_detached_supervisor, spawn_managed_child,
-    terminate_verified_process, wait_for_http_health, write_runtime_metadata, BrakeCheck,
-    ControlRuntimeInfo, CrashBrakeState, HealthProbeResult, InferenceRuntimeInfo, ManagedChild,
-    ProxyRuntimeInfo, RuntimeMetadata, SpawnConfig, DEFAULT_HEALTH_TIMEOUT_SECS,
-    PROCESS_EXIT_GRACE_MS,
+    build_llama_server_argv, classify_vram_status, clear_runtime_metadata_if_owned,
+    compute_release_fingerprint, current_process_identity, effective_llama_api_key,
+    evaluate_vram_gate, is_identity_alive, probe_http_health, query_gpu_vram,
+    read_runtime_metadata, redact_argv_for_display, send_shutdown_request,
+    spawn_detached_supervisor, spawn_managed_child, terminate_verified_process,
+    wait_for_http_health, write_runtime_metadata, BrakeCheck, ControlRuntimeInfo, CrashBrakeState,
+    HealthProbeResult, InferenceRuntimeInfo, ManagedChild, ProxyRuntimeInfo, RuntimeMetadata,
+    SpawnConfig, VramStatus, DEFAULT_HEALTH_TIMEOUT_SECS, PROCESS_EXIT_GRACE_MS,
 };
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -153,10 +153,19 @@ struct StatusReport {
     vram_total_mib: Option<u64>,
     vram_used_mib: Option<u64>,
     vram_free_mib: Option<u64>,
+    vram_status: Option<VramStatus>,
+    vram_label: Option<String>,
     vram_tier: Option<VramTier>,
     crash_brake_tripped: bool,
     crash_brake_failures_in_window: usize,
     crash_brake_last_error: Option<String>,
+}
+
+fn is_inference_running_and_healthy(alive: bool, health: Option<&HealthProbeResult>) -> bool {
+    alive
+        && health
+            .and_then(|h| h.status_code)
+            .is_some_and(|c| (200..300).contains(&c))
 }
 
 fn now_ms() -> i64 {
@@ -1014,9 +1023,6 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
 
     let meta = read_runtime_metadata(&paths.runtime_json)?;
     let gpu = query_gpu_vram();
-    let vram_tier = gpu
-        .as_ref()
-        .map(|g| manifest.inference.evaluate_vram(g.free_mib));
 
     let (brake_tripped, brake_failures, brake_last_error) =
         match CrashBrakeState::load(&paths.crash_brake_json)? {
@@ -1076,6 +1082,10 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
         };
 
     let running = supervisor_alive || inference_alive;
+    let inference_healthy = is_inference_running_and_healthy(inference_alive, inf_health.as_ref());
+    let vram_summary = gpu
+        .as_ref()
+        .map(|g| classify_vram_status(g, &manifest.inference, inference_healthy));
     let report = StatusReport {
         running,
         runtime_id,
@@ -1091,7 +1101,9 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
         vram_total_mib: gpu.as_ref().map(|g| g.total_mib),
         vram_used_mib: gpu.as_ref().map(|g| g.used_mib),
         vram_free_mib: gpu.as_ref().map(|g| g.free_mib),
-        vram_tier,
+        vram_status: vram_summary.as_ref().map(|s| s.status),
+        vram_label: vram_summary.as_ref().map(|s| s.label.clone()),
+        vram_tier: vram_summary.as_ref().and_then(|s| s.cold_start_tier.clone()),
         crash_brake_tripped: brake_tripped,
         crash_brake_failures_in_window: brake_failures,
         crash_brake_last_error: brake_last_error,
@@ -1130,13 +1142,13 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
                 .unwrap_or_else(|| "unreachable".to_owned());
             println!("Proxy:       {health_str} | {url}");
         }
-        if let (Some(total), Some(used), Some(free), Some(tier)) = (
+        if let (Some(total), Some(used), Some(free), Some(label)) = (
             report.vram_total_mib,
             report.vram_used_mib,
             report.vram_free_mib,
-            &report.vram_tier,
+            report.vram_label.as_deref(),
         ) {
-            println!("GPU VRAM:    {used}/{total} MiB used, {free} MiB free ({tier:?})");
+            println!("GPU VRAM:    {used}/{total} MiB used, {free} MiB free ({label})");
         }
         println!(
             "Crash Brake: {} ({}/6 failures in 15m)",
@@ -1146,4 +1158,28 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
     }
 
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn probe(status_code: Option<u16>) -> HealthProbeResult {
+        HealthProbeResult {
+            reachable: status_code.is_some(),
+            status_code,
+            body: None,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn inference_running_and_healthy_checks_both_alive_and_2xx() {
+        assert!(is_inference_running_and_healthy(true, Some(&probe(Some(200)))));
+        assert!(is_inference_running_and_healthy(true, Some(&probe(Some(204)))));
+        assert!(!is_inference_running_and_healthy(true, Some(&probe(Some(503)))));
+        assert!(!is_inference_running_and_healthy(true, Some(&probe(None))));
+        assert!(!is_inference_running_and_healthy(true, None));
+        assert!(!is_inference_running_and_healthy(false, Some(&probe(Some(200)))));
+    }
 }

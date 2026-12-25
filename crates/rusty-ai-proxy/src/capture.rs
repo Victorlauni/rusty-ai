@@ -92,12 +92,32 @@ pub struct SseAccumulator {
     dropping_oversized_line: bool,
     pub model: Option<String>,
     pub content: BoundedCapture,
+    pub reasoning: BoundedCapture,
     tool_calls: BTreeMap<usize, ToolCallAcc>,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
     pub saw_first_output: bool,
     pub tool_calls_truncated: bool,
     limit_bytes: usize,
+}
+
+pub fn combine_reasoning_and_content(
+    content: Option<&str>,
+    reasoning: Option<&str>,
+    limit_bytes: usize,
+    already_truncated: bool,
+) -> (Option<String>, bool) {
+    let content = content.filter(|s| !s.is_empty());
+    let reasoning = reasoning.filter(|s| !s.is_empty());
+    let combined = match (content, reasoning) {
+        (Some(c), None) => c.to_owned(),
+        (None, Some(r)) => format!("<think>{r}</think>"),
+        (Some(c), Some(r)) => format!("<think>{r}</think>\n{c}"),
+        (None, None) => return (None, already_truncated),
+    };
+    let cap = BoundedCapture::from_bytes(combined.as_bytes(), limit_bytes);
+    let truncated = already_truncated || cap.truncated;
+    (cap.into_non_empty(), truncated)
 }
 
 impl SseAccumulator {
@@ -107,6 +127,7 @@ impl SseAccumulator {
             dropping_oversized_line: false,
             model: None,
             content: BoundedCapture::new(limit_bytes),
+            reasoning: BoundedCapture::new(limit_bytes),
             tool_calls: BTreeMap::new(),
             prompt_tokens: None,
             completion_tokens: None,
@@ -114,6 +135,18 @@ impl SseAccumulator {
             tool_calls_truncated: false,
             limit_bytes,
         }
+    }
+
+    pub fn take_response_text(&mut self) -> (Option<String>, bool) {
+        let content = std::mem::replace(&mut self.content, BoundedCapture::new(0));
+        let reasoning = std::mem::replace(&mut self.reasoning, BoundedCapture::new(0));
+        let already_truncated = content.truncated || reasoning.truncated;
+        combine_reasoning_and_content(
+            Some(content.as_str()),
+            Some(reasoning.as_str()),
+            self.limit_bytes,
+            already_truncated,
+        )
     }
 
     /// Feed a raw SSE byte chunk. Returns `true` if this chunk triggered the first output delta.
@@ -190,6 +223,12 @@ impl SseAccumulator {
         };
 
         if let Some(delta) = choice.get("delta") {
+            if let Some(r) = delta.get("reasoning_content").and_then(Value::as_str) {
+                if !r.is_empty() {
+                    self.saw_first_output = true;
+                    self.reasoning.push_str(r);
+                }
+            }
             if let Some(c) = delta.get("content").and_then(Value::as_str) {
                 if !c.is_empty() {
                     self.saw_first_output = true;
@@ -288,21 +327,19 @@ pub fn parse_non_streaming_response(
             .and_then(Value::as_array)
             .and_then(|arr| arr.first());
 
-        let mut truncated = false;
-        let response_text = choice
-            .and_then(|c| {
-                c.get("message")
-                    .and_then(|m| m.get("content"))
-                    .and_then(Value::as_str)
-                    .or_else(|| c.get("text").and_then(Value::as_str))
-            })
-            .and_then(|text| {
-                let cap = BoundedCapture::from_bytes(text.as_bytes(), limit_bytes);
-                if cap.truncated {
-                    truncated = true;
-                }
-                cap.into_non_empty()
-            });
+        let content_raw = choice.and_then(|c| {
+            c.get("message")
+                .and_then(|m| m.get("content"))
+                .and_then(Value::as_str)
+                .or_else(|| c.get("text").and_then(Value::as_str))
+        });
+        let reasoning_raw = choice
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("reasoning_content"))
+            .and_then(Value::as_str);
+
+        let (response_text, mut truncated) =
+            combine_reasoning_and_content(content_raw, reasoning_raw, limit_bytes, false);
 
         let tool_calls_json = choice
             .and_then(|c| c.get("message"))
@@ -416,5 +453,75 @@ mod tests {
         assert!(tc.contains("call_1"));
         assert!(tc.contains("ping"));
         assert!(tc.contains("{\\\"x\\\":1}"));
+    }
+
+    #[test]
+    fn non_streaming_captures_reasoning_only_and_reasoning_plus_content() {
+        let thinking_only_empty = serde_json::json!({
+            "model": "qwen3.5",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "Let me analyze step 1..."
+                },
+                "finish_reason": "length"
+            }]
+        });
+        let p1 = parse_non_streaming_response(thinking_only_empty.to_string().as_bytes(), 1024);
+        assert_eq!(
+            p1.response_text.as_deref(),
+            Some("<think>Let me analyze step 1...</think>")
+        );
+        assert!(!p1.truncated);
+
+        let thinking_only_null = serde_json::json!({
+            "model": "qwen3.5",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "reasoning_content": "Only thought."
+                }
+            }]
+        });
+        let p2 = parse_non_streaming_response(thinking_only_null.to_string().as_bytes(), 1024);
+        assert_eq!(p2.response_text.as_deref(), Some("<think>Only thought.</think>"));
+
+        let both = serde_json::json!({
+            "model": "qwen3.5",
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "42",
+                    "reasoning_content": "6 * 7 = 42"
+                }
+            }]
+        });
+        let p3 = parse_non_streaming_response(both.to_string().as_bytes(), 1024);
+        assert_eq!(p3.response_text.as_deref(), Some("<think>6 * 7 = 42</think>\n42"));
+    }
+
+    #[test]
+    fn sse_accumulator_captures_reasoning_content_and_triggers_ttft() {
+        let mut only_think = SseAccumulator::new(1024);
+        let t1 = b"data: {\"model\":\"qwen3.5\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Hmm \"}}]}\n\n";
+        let t2 = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"still thinking\"}}]}\n\ndata: [DONE]\n\n";
+        assert!(only_think.feed_bytes(t1));
+        assert!(!only_think.feed_bytes(t2));
+        only_think.finish();
+        let (text1, trunc1) = only_think.take_response_text();
+        assert_eq!(text1.as_deref(), Some("<think>Hmm still thinking</think>"));
+        assert!(!trunc1);
+
+        let mut both = SseAccumulator::new(1024);
+        let b1 = b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"check\"}}]}\n\n";
+        let b2 = b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\ndata: [DONE]\n\n";
+        assert!(both.feed_bytes(b1));
+        assert!(!both.feed_bytes(b2));
+        both.finish();
+        let (text2, trunc2) = both.take_response_text();
+        assert_eq!(text2.as_deref(), Some("<think>check</think>\ndone"));
+        assert!(!trunc2);
     }
 }

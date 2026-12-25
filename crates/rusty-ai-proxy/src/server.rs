@@ -297,14 +297,10 @@ impl SseTraceRecorder {
         let total_ms = self.started_at.elapsed().as_millis() as i64;
         let model = self.accumulator.model.take().or_else(|| self.request_model.take());
         let tool_calls_json = self.accumulator.tool_calls_json();
+        let (response_text, resp_truncated) = self.accumulator.take_response_text();
         let truncated = self.request_truncated
-            || self.accumulator.content.truncated
+            || resp_truncated
             || self.accumulator.tool_calls_truncated;
-        let response_text = std::mem::replace(
-            &mut self.accumulator.content,
-            BoundedCapture::new(0),
-        )
-        .into_non_empty();
         let status = if self.stream_error.is_some() || self.upstream_status >= 400 {
             "error"
         } else {

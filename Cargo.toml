@@ -5,6 +5,7 @@ members = [
     "crates/rusty-ai-db",
     "crates/rusty-ai-supervisor",
     "crates/rusty-ai-proxy",
+    "crates/rusty-ai-memory",
     "crates/rusty-ai-cli",
 ]
 

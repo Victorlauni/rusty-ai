@@ -25,4 +25,7 @@ pub use process::{
     spawn_detached_supervisor, spawn_managed_child, terminate_verified_process, ManagedChild,
     SpawnConfig, PROCESS_EXIT_GRACE_MS,
 };
-pub use vram::{evaluate_vram_gate, parse_nvidia_smi_csv, query_gpu_vram, GpuVramInfo, VramGateOutcome};
+pub use vram::{
+    classify_vram_status, evaluate_vram_gate, parse_nvidia_smi_csv, query_gpu_vram, GpuVramInfo,
+    VramGateOutcome, VramStatus, VramStatusSummary,
+};
