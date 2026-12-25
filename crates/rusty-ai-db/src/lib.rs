@@ -7,10 +7,11 @@ pub mod schema;
 pub mod traces;
 
 pub use curiosity::{
-    normalize_curiosity_topic, validate_http_url, AddCuriosityRequest, CuriosityAddResult,
+    normalize_curiosity_topic, validate_http_url, AddCuriosityRequest, ClaimCuriosityTarget,
+    ClaimedExploration, CompleteExplorationRequest, CompleteExplorationResult, CuriosityAddResult,
     CuriosityDomain, CuriosityItem, CuriositySourceKind, CuriosityStatus, ExplorationRun,
     ExplorationRunStatus, FinishExplorationRequest, ListCuriositiesFilter,
-    StartExplorationRequest, MAX_QUEUED_CURIOSITIES,
+    StartExplorationRequest, MAX_LIST_LIMIT, MAX_QUEUED_CURIOSITIES,
 };
 pub use db::{DbInspectInfo, StateDb};
 pub use error::DbError;

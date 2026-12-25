@@ -129,6 +129,16 @@ pub struct FencedContent {
     pub kept_bytes: usize,
 }
 
+/// Repeatedly escapes `<<<` and `>>>` markers until none remain, preventing
+/// nested breakout sequences such as `>>>>>` or `<<<<<`.
+pub fn escape_fence_markers(s: &str) -> String {
+    let mut out = s.to_owned();
+    while out.contains("<<<") || out.contains(">>>") {
+        out = out.replace("<<<", "< < <").replace(">>>", "> > >");
+    }
+    out
+}
+
 /// Wraps untrusted external or tool output in `<<< ... >>>` delimiters with
 /// UTF-8-safe truncation and breakout escaping.
 pub fn fence_untrusted(text: &str, max_bytes: usize) -> FencedContent {
@@ -136,7 +146,7 @@ pub fn fence_untrusted(text: &str, max_bytes: usize) -> FencedContent {
     let kept_bytes = floor_char_boundary(text, max_bytes);
     let truncated = kept_bytes < original_bytes;
     let slice = &text[..kept_bytes];
-    let escaped = slice.replace("<<<", "< < <").replace(">>>", "> > >");
+    let escaped = escape_fence_markers(slice);
     let content = if truncated {
         format!("<<<\n{escaped}\n[truncated]\n>>>")
     } else {
@@ -191,5 +201,36 @@ mod tests {
         assert_eq!(cut.original_bytes, 8);
         assert_eq!(cut.kept_bytes, 3); // stops before 4-byte emoji
         assert_eq!(cut.content, "<<<\naé\n[truncated]\n>>>");
+    }
+
+    #[test]
+    fn escape_fence_markers_handles_long_runs_without_residual_markers() {
+        for sample in [
+            ">>>>>",
+            "<<<<<",
+            ">>>>>>>>",
+            "<<<<<<<<",
+            "<<<>>>><<<>>>>><<<<<",
+            "prefix >>>>>> middle <<<<<<< suffix",
+        ] {
+            let escaped = escape_fence_markers(sample);
+            assert!(
+                !escaped.contains("<<<") && !escaped.contains(">>>"),
+                "residual fence marker in {escaped:?} (from {sample:?})"
+            );
+            let fenced = fence_untrusted(sample, 256);
+            assert!(fenced.content.starts_with("<<<\n"));
+            assert!(fenced.content.ends_with("\n>>>"));
+            let inner = fenced
+                .content
+                .strip_prefix("<<<\n")
+                .unwrap()
+                .strip_suffix("\n>>>")
+                .unwrap();
+            assert!(
+                !inner.contains("<<<") && !inner.contains(">>>"),
+                "fenced inner broke out for {sample:?}: {inner:?}"
+            );
+        }
     }
 }

@@ -131,9 +131,8 @@ fn run_status(args: MindStatusArgs) -> anyhow::Result<()> {
     let (queued_curiosities, exploration_runs) = match ws.as_ref().map(|p| &p.state_db) {
         Some(db_path) => match StateDb::open_read_only_if_exists(db_path)? {
             Some(db) => (
-                db.curiosity_count_by_status(CuriosityStatus::Queued)
-                    .unwrap_or(0),
-                db.exploration_count().unwrap_or(0),
+                db.curiosity_count_by_status(CuriosityStatus::Queued)?,
+                db.exploration_count()?,
             ),
             None => (0, 0),
         },

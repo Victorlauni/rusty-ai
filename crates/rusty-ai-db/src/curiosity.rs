@@ -1,12 +1,14 @@
 use crate::db::StateDb;
 use crate::error::DbError;
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::net::Ipv6Addr;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_QUEUED_CURIOSITIES: usize = 50;
+pub const MAX_LIST_LIMIT: usize = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -282,8 +284,65 @@ pub fn normalize_curiosity_topic(topic: &str) -> String {
         .to_lowercase()
 }
 
+#[derive(Debug, Clone)]
+pub enum ClaimCuriosityTarget {
+    NextQueued { fallback_seed: Option<AddCuriosityRequest> },
+    ById(i64),
+    EnqueueAndClaim(AddCuriosityRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimedExploration {
+    pub curiosity: CuriosityItem,
+    pub prev_status: CuriosityStatus,
+    pub run: ExplorationRun,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompleteExplorationRequest {
+    pub run_id: i64,
+    pub curiosity_id: i64,
+    pub finished_at_ms: Option<i64>,
+    pub sources: Vec<serde_json::Value>,
+    pub journal_rel_path: Option<String>,
+    pub belief_updated: bool,
+    pub novelty_score: Option<i64>,
+    pub teaser: Option<String>,
+    pub thought_summary: Option<String>,
+    pub curiosity_note: Option<String>,
+    pub followups: Vec<AddCuriosityRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompleteExplorationResult {
+    pub run: ExplorationRun,
+    pub curiosity: CuriosityItem,
+    pub followups_spawned: usize,
+    pub followup_warnings: Vec<String>,
+}
+
+fn validate_port(port_str: &str, trimmed: &str) -> Result<(), DbError> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(DbError::ValidationError(format!(
+            "invalid source_url '{trimmed}': invalid port '{port_str}'"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        DbError::ValidationError(format!(
+            "invalid source_url '{trimmed}': port '{port_str}' out of range"
+        ))
+    })?;
+    if port == 0 {
+        return Err(DbError::ValidationError(format!(
+            "invalid source_url '{trimmed}': port must be in 1..=65535"
+        )));
+    }
+    Ok(())
+}
+
 /// Validate that a source URL is strictly `http://` or `https://` with no embedded
-/// userinfo (`user:pass@host`), no control characters, and a non-empty host.
+/// userinfo (`user:pass@host`), no control characters, valid host (including strict
+/// bracketed IPv6 literal parsing), and valid optional port (`1..=65535`).
 pub fn validate_http_url(raw: &str) -> Result<String, DbError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -317,21 +376,52 @@ pub fn validate_http_url(raw: &str) -> Result<String, DbError> {
             "source_url must not contain embedded userinfo (user:pass@host)".to_owned(),
         ));
     }
-    // Check host portion is non-empty (handling IPv6 bracket notation).
-    let host_part = if authority.starts_with('[') {
+    if authority.starts_with('[') {
         let Some(end_bracket) = authority.find(']') else {
             return Err(DbError::ValidationError(format!(
                 "invalid source_url '{trimmed}': unclosed IPv6 host bracket"
             )));
         };
-        &authority[1..end_bracket]
+        let ipv6_str = &authority[1..end_bracket];
+        if Ipv6Addr::from_str(ipv6_str).is_err() {
+            return Err(DbError::ValidationError(format!(
+                "invalid source_url '{trimmed}': invalid IPv6 address literal '{ipv6_str}'"
+            )));
+        }
+        let after_bracket = &authority[end_bracket + 1..];
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return Err(DbError::ValidationError(format!(
+                    "invalid source_url '{trimmed}': unexpected trailing authority '{after_bracket}'"
+                )));
+            };
+            validate_port(port_str, trimmed)?;
+        }
     } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    if host_part.trim().is_empty() {
-        return Err(DbError::ValidationError(format!(
-            "invalid source_url '{trimmed}': empty host"
-        )));
+        if authority.contains('[') || authority.contains(']') {
+            return Err(DbError::ValidationError(format!(
+                "invalid source_url '{trimmed}': unexpected bracket in host"
+            )));
+        }
+        let (host_part, port_opt) = match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err(DbError::ValidationError(format!(
+                        "invalid source_url '{trimmed}': multiple ':' in authority (bracket IPv6 literals)"
+                    )));
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        if host_part.trim().is_empty() {
+            return Err(DbError::ValidationError(format!(
+                "invalid source_url '{trimmed}': empty host"
+            )));
+        }
+        if let Some(port_str) = port_opt {
+            validate_port(port_str, trimmed)?;
+        }
     }
     Ok(trimmed.to_owned())
 }
@@ -441,6 +531,86 @@ fn fetch_exploration_conn(conn: &Connection, id: i64) -> Result<ExplorationRun, 
     row_to_exploration(row)
 }
 
+fn insert_curiosity_tx(
+    tx: &Transaction<'_>,
+    req: &AddCuriosityRequest,
+    ts: i64,
+) -> Result<CuriosityAddResult, DbError> {
+    let topic = req.topic.trim();
+    if topic.is_empty() {
+        return Err(DbError::ValidationError(
+            "curiosity topic must not be empty".to_owned(),
+        ));
+    }
+    let question = req.question.trim();
+    if question.is_empty() {
+        return Err(DbError::ValidationError(
+            "curiosity question must not be empty".to_owned(),
+        ));
+    }
+    let source_url = match req.source_url.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(validate_http_url(raw)?),
+        _ => None,
+    };
+    let priority = req.priority.unwrap_or(50).clamp(1, 100);
+    let notes = non_empty_trimmed(req.notes.as_deref());
+
+    if let Some(existing) = find_active_duplicate_conn(tx, topic)? {
+        return Ok(CuriosityAddResult {
+            item: existing,
+            deduplicated: true,
+        });
+    }
+    let active_count: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM curiosity_items WHERE status IN ('queued', 'exploring');",
+        [],
+        |r| r.get(0),
+    )?;
+    if active_count >= MAX_QUEUED_CURIOSITIES as i64 {
+        return Err(DbError::ValidationError(format!(
+            "active curiosity queue cap ({MAX_QUEUED_CURIOSITIES}) reached; park, drop, or explore existing items first"
+        )));
+    }
+    tx.execute(
+        "INSERT INTO curiosity_items (
+            topic, question, domain, source_kind, source_url, priority,
+            status, attempts, last_explored_at_ms, created_at_ms, updated_at_ms, notes
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, ?7, ?7, ?8);",
+        params![
+            topic,
+            question,
+            req.domain.as_str(),
+            req.source_kind.as_str(),
+            source_url,
+            priority,
+            ts,
+            notes,
+        ],
+    )?;
+    let id = tx.last_insert_rowid();
+    let item = fetch_curiosity_conn(tx, id)?;
+    Ok(CuriosityAddResult {
+        item,
+        deduplicated: false,
+    })
+}
+
+fn pick_next_queued_conn(conn: &Connection) -> Result<Option<CuriosityItem>, DbError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, topic, question, domain, source_kind, source_url, priority, status,
+                attempts, last_explored_at_ms, created_at_ms, updated_at_ms, notes
+         FROM curiosity_items
+         WHERE status = 'queued'
+         ORDER BY priority DESC, created_at_ms ASC, id ASC
+         LIMIT 1;",
+    )?;
+    let mut rows = stmt.query([])?;
+    match rows.next()? {
+        Some(row) => Ok(Some(row_to_curiosity(row)?)),
+        None => Ok(None),
+    }
+}
+
 impl StateDb {
     pub fn curiosity_find_active_duplicate(&self, topic: &str) -> Result<Option<CuriosityItem>, DbError> {
         if self.is_read_only() && !table_exists(self.conn(), "curiosity_items")? {
@@ -451,69 +621,227 @@ impl StateDb {
 
     pub fn curiosity_add(&mut self, req: AddCuriosityRequest) -> Result<CuriosityAddResult, DbError> {
         self.ensure_writable()?;
-        let topic = req.topic.trim();
-        if topic.is_empty() {
-            return Err(DbError::ValidationError(
-                "curiosity topic must not be empty".to_owned(),
-            ));
-        }
-        let question = req.question.trim();
-        if question.is_empty() {
-            return Err(DbError::ValidationError(
-                "curiosity question must not be empty".to_owned(),
-            ));
-        }
-        let source_url = match req.source_url.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_http_url(raw)?),
-            _ => None,
-        };
-        let priority = req.priority.unwrap_or(50).clamp(1, 100);
-        let notes = non_empty_trimmed(req.notes.as_deref());
         let ts = now_ms();
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let res = insert_curiosity_tx(&tx, &req, ts)?;
+        tx.commit()?;
+        self.harden_if_file_backed()?;
+        Ok(res)
+    }
+
+    /// Atomically select (or enqueue), transition a curiosity item to `exploring`,
+    /// capture its prior status, and insert a `running` `exploration_runs` row
+    /// inside a single `IMMEDIATE` transaction.
+    pub fn curiosity_claim_and_start_exploration(
+        &mut self,
+        target: ClaimCuriosityTarget,
+        started_at_ms: Option<i64>,
+    ) -> Result<Option<ClaimedExploration>, DbError> {
+        self.ensure_writable()?;
+        let ts = started_at_ms.unwrap_or_else(now_ms);
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let selected = match target {
+            ClaimCuriosityTarget::ById(id) => {
+                let item = fetch_curiosity_conn(&tx, id)?;
+                if item.status == CuriosityStatus::Exploring {
+                    return Err(DbError::InvalidTransition {
+                        from: "exploring".to_owned(),
+                        to: "exploring".to_owned(),
+                        reason: format!("curiosity item #{id} is already being explored"),
+                    });
+                }
+                item
+            }
+            ClaimCuriosityTarget::EnqueueAndClaim(req) => {
+                let res = insert_curiosity_tx(&tx, &req, ts)?;
+                if res.item.status == CuriosityStatus::Exploring {
+                    return Err(DbError::InvalidTransition {
+                        from: "exploring".to_owned(),
+                        to: "exploring".to_owned(),
+                        reason: format!(
+                            "curiosity item #{} ('{}') is already being explored",
+                            res.item.id, res.item.topic
+                        ),
+                    });
+                }
+                res.item
+            }
+            ClaimCuriosityTarget::NextQueued { fallback_seed } => {
+                if let Some(next) = pick_next_queued_conn(&tx)? {
+                    next
+                } else if let Some(seed) = fallback_seed {
+                    let res = insert_curiosity_tx(&tx, &seed, ts)?;
+                    if res.item.status == CuriosityStatus::Exploring {
+                        return Ok(None);
+                    }
+                    res.item
+                } else {
+                    return Ok(None);
+                }
+            }
+        };
+
+        let prev_status = selected.status;
+        let attempts = selected.attempts.saturating_add(1);
+        tx.execute(
+            "UPDATE curiosity_items
+             SET status = 'exploring',
+                 attempts = ?1,
+                 last_explored_at_ms = ?2,
+                 updated_at_ms = ?2
+             WHERE id = ?3;",
+            params![attempts, ts, selected.id],
+        )?;
+        let curiosity = fetch_curiosity_conn(&tx, selected.id)?;
+
+        tx.execute(
+            "INSERT INTO exploration_runs (
+                curiosity_id, started_at_ms, finished_at_ms, status, sources_json,
+                journal_rel_path, belief_updated, followups_spawned, novelty_score,
+                teaser, thought_summary, error_text
+             ) VALUES (?1, ?2, NULL, 'running', '[]', NULL, 0, 0, NULL, NULL, NULL, NULL);",
+            params![curiosity.id, ts],
+        )?;
+        let run_id = tx.last_insert_rowid();
+        let run = fetch_exploration_conn(&tx, run_id)?;
+        tx.commit()?;
+        self.harden_if_file_backed()?;
+
+        Ok(Some(ClaimedExploration {
+            curiosity,
+            prev_status,
+            run,
+        }))
+    }
+
+    /// Atomically enqueue follow-ups, mark the curiosity `explored`, and finalize
+    /// the `exploration_runs` row `completed` inside a single `IMMEDIATE` transaction.
+    pub fn exploration_complete_tx(
+        &mut self,
+        req: CompleteExplorationRequest,
+    ) -> Result<CompleteExplorationResult, DbError> {
+        self.ensure_writable()?;
+        if let Some(score) = req.novelty_score {
+            if !(0..=100).contains(&score) {
+                return Err(DbError::ValidationError(format!(
+                    "novelty_score must be in 0..=100 (got {score})"
+                )));
+            }
+        }
+        let ts = req.finished_at_ms.unwrap_or_else(now_ms);
+        let sources_json = serde_json::to_string(&req.sources)?;
+        let journal_rel_path = non_empty_trimmed(req.journal_rel_path.as_deref());
+        let teaser = non_empty_trimmed(req.teaser.as_deref());
+        let thought_summary = non_empty_trimmed(req.thought_summary.as_deref());
+        let curiosity_note = non_empty_trimmed(req.curiosity_note.as_deref());
 
         let tx = self
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(existing) = find_active_duplicate_conn(&tx, topic)? {
-            return Ok(CuriosityAddResult {
-                item: existing,
-                deduplicated: true,
-            });
+        let _ = fetch_exploration_conn(&tx, req.run_id)?;
+        let current_curiosity = fetch_curiosity_conn(&tx, req.curiosity_id)?;
+
+        let mut followups_spawned = 0usize;
+        let mut followup_warnings = Vec::new();
+        for fu in &req.followups {
+            match insert_curiosity_tx(&tx, fu, ts) {
+                Ok(res) if !res.deduplicated => followups_spawned += 1,
+                Ok(_) => {}
+                Err(DbError::ValidationError(msg)) if msg.contains("queue cap") => {
+                    followup_warnings.push(format!("follow-up skipped: {msg}"));
+                }
+                Err(err) => return Err(err),
+            }
         }
-        let active_count: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM curiosity_items WHERE status IN ('queued', 'exploring');",
-            [],
-            |r| r.get(0),
-        )?;
-        if active_count >= MAX_QUEUED_CURIOSITIES as i64 {
-            return Err(DbError::ValidationError(format!(
-                "active curiosity queue cap ({MAX_QUEUED_CURIOSITIES}) reached; park, drop, or explore existing items first"
-            )));
-        }
+
+        let updated_notes = curiosity_note.or(current_curiosity.notes);
         tx.execute(
-            "INSERT INTO curiosity_items (
-                topic, question, domain, source_kind, source_url, priority,
-                status, attempts, last_explored_at_ms, created_at_ms, updated_at_ms, notes
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'queued', 0, NULL, ?7, ?7, ?8);",
+            "UPDATE curiosity_items
+             SET status = 'explored',
+                 last_explored_at_ms = ?1,
+                 updated_at_ms = ?1,
+                 notes = ?2
+             WHERE id = ?3;",
+            params![ts, updated_notes, req.curiosity_id],
+        )?;
+        let curiosity = fetch_curiosity_conn(&tx, req.curiosity_id)?;
+
+        tx.execute(
+            "UPDATE exploration_runs
+             SET finished_at_ms = ?1,
+                 status = 'completed',
+                 sources_json = ?2,
+                 journal_rel_path = ?3,
+                 belief_updated = ?4,
+                 followups_spawned = ?5,
+                 novelty_score = ?6,
+                 teaser = ?7,
+                 thought_summary = ?8,
+                 error_text = NULL
+             WHERE id = ?9;",
             params![
-                topic,
-                question,
-                req.domain.as_str(),
-                req.source_kind.as_str(),
-                source_url,
-                priority,
                 ts,
-                notes,
+                sources_json,
+                journal_rel_path,
+                if req.belief_updated { 1 } else { 0 },
+                followups_spawned as i64,
+                req.novelty_score,
+                teaser,
+                thought_summary,
+                req.run_id,
             ],
         )?;
-        let id = tx.last_insert_rowid();
-        let item = fetch_curiosity_conn(&tx, id)?;
+        let run = fetch_exploration_conn(&tx, req.run_id)?;
         tx.commit()?;
         self.harden_if_file_backed()?;
-        Ok(CuriosityAddResult {
-            item,
-            deduplicated: false,
+
+        Ok(CompleteExplorationResult {
+            run,
+            curiosity,
+            followups_spawned,
+            followup_warnings,
         })
+    }
+
+    /// Atomically mark an `exploration_runs` row `failed` and restore its curiosity
+    /// item to `restore_status` (preserving `attempts` and `last_explored_at_ms`).
+    pub fn exploration_fail_and_restore_curiosity(
+        &mut self,
+        run_id: i64,
+        curiosity_id: i64,
+        restore_status: CuriosityStatus,
+        error_text: &str,
+        finished_at_ms: Option<i64>,
+    ) -> Result<(), DbError> {
+        self.ensure_writable()?;
+        let ts = finished_at_ms.unwrap_or_else(now_ms);
+        let err_clean = non_empty_trimmed(Some(error_text));
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE exploration_runs
+             SET finished_at_ms = ?1,
+                 status = 'failed',
+                 error_text = ?2
+             WHERE id = ?3;",
+            params![ts, err_clean, run_id],
+        )?;
+        tx.execute(
+            "UPDATE curiosity_items
+             SET status = ?1,
+                 updated_at_ms = ?2
+             WHERE id = ?3;",
+            params![restore_status.as_str(), ts, curiosity_id],
+        )?;
+        tx.commit()?;
+        self.harden_if_file_backed()?;
+        Ok(())
     }
 
     pub fn curiosity_get(&self, id: i64) -> Result<CuriosityItem, DbError> {
@@ -530,7 +858,11 @@ impl StateDb {
         if self.is_read_only() && !table_exists(self.conn(), "curiosity_items")? {
             return Ok(Vec::new());
         }
-        let limit = if filter.limit == 0 { 50 } else { filter.limit } as i64;
+        let limit = if filter.limit == 0 {
+            50
+        } else {
+            filter.limit.min(MAX_LIST_LIMIT)
+        } as i64;
         let mut out = Vec::new();
         if let Some(status) = filter.status {
             let mut stmt = self.conn().prepare(
@@ -572,19 +904,7 @@ impl StateDb {
         if self.is_read_only() && !table_exists(self.conn(), "curiosity_items")? {
             return Ok(None);
         }
-        let mut stmt = self.conn().prepare(
-            "SELECT id, topic, question, domain, source_kind, source_url, priority, status,
-                    attempts, last_explored_at_ms, created_at_ms, updated_at_ms, notes
-             FROM curiosity_items
-             WHERE status = 'queued'
-             ORDER BY priority DESC, created_at_ms ASC, id ASC
-             LIMIT 1;",
-        )?;
-        let mut rows = stmt.query([])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(row_to_curiosity(row)?)),
-            None => Ok(None),
-        }
+        pick_next_queued_conn(self.conn())
     }
 
     pub fn curiosity_set_status(
@@ -746,7 +1066,11 @@ impl StateDb {
         if self.is_read_only() && !table_exists(self.conn(), "exploration_runs")? {
             return Ok(Vec::new());
         }
-        let lim = if limit == 0 { 20 } else { limit } as i64;
+        let lim = if limit == 0 {
+            20
+        } else {
+            limit.min(MAX_LIST_LIMIT)
+        } as i64;
         let mut stmt = self.conn().prepare(
             "SELECT id, curiosity_id, started_at_ms, finished_at_ms, status, sources_json,
                     journal_rel_path, belief_updated, followups_spawned, novelty_score,
@@ -793,6 +1117,14 @@ mod tests {
             validate_http_url(" http://arxiv.org/abs/2501.00001 ").unwrap(),
             "http://arxiv.org/abs/2501.00001"
         );
+        assert_eq!(
+            validate_http_url("http://example.com:8080/feed").unwrap(),
+            "http://example.com:8080/feed"
+        );
+        assert_eq!(
+            validate_http_url("https://[2606:2800:220:1:248:1893:25c8:1946]:443/rss").unwrap(),
+            "https://[2606:2800:220:1:248:1893:25c8:1946]:443/rss"
+        );
         for bad in [
             "",
             "file:///etc/passwd",
@@ -804,6 +1136,15 @@ mod tests {
             "http:///missing-host",
             "https://example.com/a b",
             "https://[::1/bad",
+            "https://[not-ipv6]/",
+            "https://[::1]junk/",
+            "https://[::1]:0/",
+            "https://example.com:0/",
+            "https://example.com:65536/",
+            "https://example.com:abc/",
+            "https://example.com:/",
+            "https://example.com:80:90/",
+            "https://exa[mple.com/",
         ] {
             assert!(validate_http_url(bad).is_err(), "expected rejection for {bad:?}");
         }
@@ -1063,5 +1404,143 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn list_limits_clamp_usize_max_without_negative_wrap() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let item = db
+            .curiosity_add(AddCuriosityRequest {
+                topic: "Clamp check".to_owned(),
+                question: "No negative LIMIT?".to_owned(),
+                domain: CuriosityDomain::AiTech,
+                source_kind: CuriositySourceKind::Owner,
+                source_url: None,
+                priority: Some(50),
+                notes: None,
+            })
+            .unwrap()
+            .item;
+        let run = db
+            .exploration_start(StartExplorationRequest {
+                curiosity_id: Some(item.id),
+                started_at_ms: Some(1_000),
+            })
+            .unwrap();
+        assert_eq!(run.status, ExplorationRunStatus::Running);
+        let items = db
+            .curiosity_list(ListCuriositiesFilter {
+                status: None,
+                limit: usize::MAX,
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        let runs = db.exploration_list(usize::MAX).unwrap();
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[test]
+    fn atomic_claim_prevents_double_claim_and_restores_prev_status() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let parked = db
+            .curiosity_add(AddCuriosityRequest {
+                topic: "Parked topic".to_owned(),
+                question: "Should stay parked on failure?".to_owned(),
+                domain: CuriosityDomain::Philosophy,
+                source_kind: CuriositySourceKind::Owner,
+                source_url: None,
+                priority: Some(60),
+                notes: None,
+            })
+            .unwrap()
+            .item;
+        db.curiosity_set_status(parked.id, CuriosityStatus::Parked, None)
+            .unwrap();
+
+        let claimed = db
+            .curiosity_claim_and_start_exploration(ClaimCuriosityTarget::ById(parked.id), Some(1_000))
+            .unwrap()
+            .expect("claim parked item by id");
+        assert_eq!(claimed.prev_status, CuriosityStatus::Parked);
+        assert_eq!(claimed.curiosity.status, CuriosityStatus::Exploring);
+        assert_eq!(claimed.curiosity.attempts, 1);
+
+        // Double-claim on exploring item fails closed.
+        let dup_err = db
+            .curiosity_claim_and_start_exploration(ClaimCuriosityTarget::ById(parked.id), Some(1_100))
+            .unwrap_err();
+        assert!(matches!(dup_err, DbError::InvalidTransition { .. }));
+
+        // NextQueued skips the currently exploring item.
+        assert!(db
+            .curiosity_claim_and_start_exploration(
+                ClaimCuriosityTarget::NextQueued { fallback_seed: None },
+                Some(1_200),
+            )
+            .unwrap()
+            .is_none());
+
+        // Restoring on failure preserves Parked instead of resetting to Queued.
+        db.exploration_fail_and_restore_curiosity(
+            claimed.run.id,
+            parked.id,
+            claimed.prev_status,
+            "simulated failure",
+            Some(1_300),
+        )
+        .unwrap();
+        assert_eq!(db.curiosity_get(parked.id).unwrap().status, CuriosityStatus::Parked);
+        assert_eq!(db.exploration_get(claimed.run.id).unwrap().status, ExplorationRunStatus::Failed);
+
+        // Queued claim + atomic completion transaction.
+        let queued = db
+            .curiosity_add(AddCuriosityRequest {
+                topic: "Queued topic".to_owned(),
+                question: "Complete atomically?".to_owned(),
+                domain: CuriosityDomain::AiTech,
+                source_kind: CuriositySourceKind::Owner,
+                source_url: None,
+                priority: Some(80),
+                notes: None,
+            })
+            .unwrap()
+            .item;
+        let q_claim = db
+            .curiosity_claim_and_start_exploration(
+                ClaimCuriosityTarget::NextQueued { fallback_seed: None },
+                Some(2_000),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(q_claim.curiosity.id, queued.id);
+        assert_eq!(q_claim.prev_status, CuriosityStatus::Queued);
+
+        let completed = db
+            .exploration_complete_tx(CompleteExplorationRequest {
+                run_id: q_claim.run.id,
+                curiosity_id: queued.id,
+                finished_at_ms: Some(2_500),
+                sources: vec![json!({ "kind": "memory", "ref": "MEMORY.md" })],
+                journal_rel_path: Some("explorations/2026-12-25-queued.md".to_owned()),
+                belief_updated: true,
+                novelty_score: Some(77),
+                teaser: Some("Hook".to_owned()),
+                thought_summary: Some("Done".to_owned()),
+                curiosity_note: Some("journal saved".to_owned()),
+                followups: vec![AddCuriosityRequest {
+                    topic: "Follow-up one".to_owned(),
+                    question: "Next?".to_owned(),
+                    domain: CuriosityDomain::AiTech,
+                    source_kind: CuriositySourceKind::Followup,
+                    source_url: None,
+                    priority: Some(60),
+                    notes: None,
+                }],
+            })
+            .unwrap();
+        assert_eq!(completed.followups_spawned, 1);
+        assert_eq!(completed.curiosity.status, CuriosityStatus::Explored);
+        assert_eq!(completed.run.status, ExplorationRunStatus::Completed);
+        assert_eq!(db.curiosity_count_by_status(CuriosityStatus::Queued).unwrap(), 1);
     }
 }

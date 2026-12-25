@@ -2,13 +2,14 @@ use crate::error::ProactiveError;
 use crate::reflect::{normalize_chat_completions_url, strip_json_code_fence, DEFAULT_MODEL_ALIAS};
 use crate::sandbox_fetch::{fetch_public_url, FetchConfig, DEFAULT_FETCH_TIMEOUT};
 use rusty_ai_core::identity::{
-    assemble_system_prompt, is_protected_identity_path, IdentityBundle, PromptMode,
+    assemble_system_prompt, is_protected_identity_path, IdentityBundle, MindState, PromptMode,
 };
 use rusty_ai_core::secrets::{is_blocked_filename, redact_secret_like, scan_text_strict};
 use rusty_ai_core::text::{fence_untrusted, floor_char_boundary};
 use rusty_ai_db::{
-    AddCuriosityRequest, CuriosityDomain, CuriosityItem, CuriositySourceKind, CuriosityStatus,
-    ExplorationRunStatus, FinishExplorationRequest, StartExplorationRequest, StateDb,
+    AddCuriosityRequest, ClaimCuriosityTarget, CompleteExplorationRequest, CuriosityDomain,
+    CuriosityItem, CuriositySourceKind, CuriosityStatus, ExplorationRunStatus,
+    FinishExplorationRequest, StartExplorationRequest, StateDb,
 };
 use rusty_ai_memory::{
     build_embedder_auto, current_utc_date, is_heading_line, memory_update_mind_state,
@@ -264,8 +265,20 @@ fn choose_journal_rel_path(memory_dir: &Path, date: &str, topic: &str) -> String
     format!("explorations/{date}-{slug}-{}.md", now_ms())
 }
 
+fn reject_nul(label: &str, raw: &str) -> Result<(), ProactiveError> {
+    if raw.contains('\0') {
+        return Err(ProactiveError::Execution(format!(
+            "{label} must not contain NUL bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn sanitize_single_line(raw: &str) -> String {
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+    raw.replace('\0', "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn validate_and_sanitize_journal(raw: &str) -> Result<String, ProactiveError> {
@@ -310,6 +323,8 @@ fn extract_json_object(raw: &str) -> &str {
 }
 
 fn validate_synthesis(syn: &ExploreSynthesis) -> Result<String, ProactiveError> {
+    reject_nul("thought_journal", &syn.thought_journal)?;
+    reject_nul("thought_summary", &syn.thought_summary)?;
     let journal = validate_and_sanitize_journal(&syn.thought_journal)?;
     if syn.thought_summary.trim().is_empty() {
         return Err(ProactiveError::Execution(
@@ -319,25 +334,33 @@ fn validate_synthesis(syn: &ExploreSynthesis) -> Result<String, ProactiveError> 
     ensure_no_secrets("thought_journal", &journal)?;
     ensure_no_secrets("thought_summary", &syn.thought_summary)?;
     if let Some(t) = syn.teaser.as_deref() {
+        reject_nul("teaser", t)?;
         ensure_no_secrets("teaser", t)?;
     }
     if let Some(b) = &syn.belief_update {
+        reject_nul("belief_update.statement", &b.statement)?;
         ensure_no_secrets("belief_update.statement", &b.statement)?;
         if let Some(c) = b.confidence.as_deref() {
+            reject_nul("belief_update.confidence", c)?;
             ensure_no_secrets("belief_update.confidence", c)?;
         }
         if let Some(r) = b.reason.as_deref() {
+            reject_nul("belief_update.reason", r)?;
             ensure_no_secrets("belief_update.reason", r)?;
         }
     }
     for (idx, fu) in syn.follow_up_curiosities.iter().enumerate() {
+        reject_nul(&format!("follow_up[{idx}].topic"), &fu.topic)?;
+        reject_nul(&format!("follow_up[{idx}].question"), &fu.question)?;
         ensure_no_secrets(&format!("follow_up[{idx}].topic"), &fu.topic)?;
         ensure_no_secrets(&format!("follow_up[{idx}].question"), &fu.question)?;
         if let Some(d) = fu.domain.as_deref() {
+            reject_nul(&format!("follow_up[{idx}].domain"), d)?;
             ensure_no_secrets(&format!("follow_up[{idx}].domain"), d)?;
         }
     }
     if let Some(m) = syn.mood_shift.as_deref() {
+        reject_nul("mood_shift", m)?;
         ensure_no_secrets("mood_shift", m)?;
         let clean = sanitize_single_line(m);
         if clean.starts_with('#') || clean.starts_with("```") || clean.starts_with("~~~") {
@@ -347,6 +370,7 @@ fn validate_synthesis(syn: &ExploreSynthesis) -> Result<String, ProactiveError> 
         }
     }
     if let Some(o) = syn.new_obsession.as_deref() {
+        reject_nul("new_obsession", o)?;
         ensure_no_secrets("new_obsession", o)?;
         let clean = sanitize_single_line(o);
         if clean.starts_with('#') || clean.starts_with("```") || clean.starts_with("~~~") {
@@ -527,7 +551,10 @@ async fn call_tool_free_explore(
     timeout: Duration,
 ) -> Result<String, ProactiveError> {
     let url = normalize_chat_completions_url(endpoint);
-    let client = reqwest::Client::builder().timeout(timeout).build()?;
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .no_proxy()
+        .build()?;
     let body = json!({
         "model": model,
         "messages": [
@@ -625,17 +652,17 @@ fn select_curiosity_dry_run(
     Ok(None)
 }
 
-fn select_curiosity_live(
-    db: &mut StateDb,
+fn build_claim_target(
     opts: &ExploreOptions,
     identity: &IdentityBundle,
-) -> Result<Option<CuriosityItem>, ProactiveError> {
+) -> Result<ClaimCuriosityTarget, ProactiveError> {
     if let Some(id) = opts.curiosity_id {
-        return Ok(Some(db.curiosity_get(id)?));
+        return Ok(ClaimCuriosityTarget::ById(id));
     }
     if let Some(raw_topic) = opts.topic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        reject_nul("topic", raw_topic)?;
         ensure_no_secrets("topic", raw_topic)?;
-        let res = db.curiosity_add(AddCuriosityRequest {
+        return Ok(ClaimCuriosityTarget::EnqueueAndClaim(AddCuriosityRequest {
             topic: raw_topic.to_owned(),
             question: format!("What is worth learning right now about {raw_topic}?"),
             domain: CuriosityDomain::OwnerNotes,
@@ -643,33 +670,24 @@ fn select_curiosity_live(
             source_url: None,
             priority: Some(80),
             notes: Some("requested via rusty-ai explore --topic".to_owned()),
-        })?;
-        return Ok(Some(res.item));
+        }));
     }
-    if let Some(next) = db.curiosity_pick_next()? {
-        return Ok(Some(next));
-    }
-    if let Some(obs) = identity
+    let fallback_seed = identity
         .mind_state
         .active_obsessions
         .iter()
         .map(|s| s.trim())
-        .find(|s| !s.is_empty())
-    {
-        if scan_text_strict(obs).is_empty() {
-            let res = db.curiosity_add(AddCuriosityRequest {
-                topic: obs.to_owned(),
-                question: format!("What new angle or insight connects to '{obs}'?"),
-                domain: CuriosityDomain::Serendipity,
-                source_kind: CuriositySourceKind::Seed,
-                source_url: None,
-                priority: Some(50),
-                notes: Some("seeded from mind-state.json active_obsessions".to_owned()),
-            })?;
-            return Ok(Some(res.item));
-        }
-    }
-    Ok(None)
+        .find(|s| !s.is_empty() && !s.contains('\0') && scan_text_strict(s).is_empty())
+        .map(|obs| AddCuriosityRequest {
+            topic: obs.to_owned(),
+            question: format!("What new angle or insight connects to '{obs}'?"),
+            domain: CuriosityDomain::Serendipity,
+            source_kind: CuriositySourceKind::Seed,
+            source_url: None,
+            priority: Some(50),
+            notes: Some("seeded from mind-state.json active_obsessions".to_owned()),
+        });
+    Ok(ClaimCuriosityTarget::NextQueued { fallback_seed })
 }
 
 fn skipped_report(dry_run: bool, run_id: Option<i64>, reason: &str) -> ExploreReport {
@@ -698,24 +716,33 @@ fn fail_run_and_reset_curiosity(
     state_db: &Path,
     run_id: i64,
     curiosity_id: i64,
+    restore_status: CuriosityStatus,
     err_msg: &str,
 ) {
     if let Ok(mut db) = StateDb::open(state_db) {
         let safe_err = redact_secret_like(err_msg).redacted_text;
-        let _ = db.exploration_finish(FinishExplorationRequest {
-            id: run_id,
-            status: ExplorationRunStatus::Failed,
-            finished_at_ms: Some(now_ms()),
-            sources: Vec::new(),
-            journal_rel_path: None,
-            belief_updated: false,
-            followups_spawned: 0,
-            novelty_score: None,
-            teaser: None,
-            thought_summary: None,
-            error_text: Some(safe_err),
-        });
-        let _ = db.curiosity_set_status(curiosity_id, CuriosityStatus::Queued, None);
+        let _ = db.exploration_fail_and_restore_curiosity(
+            run_id,
+            curiosity_id,
+            restore_status,
+            &safe_err,
+            Some(now_ms()),
+        );
+    }
+}
+
+fn restore_snapshot_file(path: &Path, prior: Option<&[u8]>) {
+    match prior {
+        Some(bytes) => {
+            if let Ok(text) = std::str::from_utf8(bytes) {
+                let _ = write_lf_atomic(path, text);
+            } else {
+                let _ = fs::write(path, bytes);
+            }
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
     }
 }
 
@@ -774,7 +801,8 @@ pub async fn run(opts: ExploreOptions) -> Result<ExploreReport, ProactiveError> 
     let mut db = StateDb::open(&opts.state_db)?;
     db.ensure_writable()?;
 
-    let Some(curiosity) = select_curiosity_live(&mut db, &opts, &identity)? else {
+    let target = build_claim_target(&opts, &identity)?;
+    let Some(claimed) = db.curiosity_claim_and_start_exploration(target, Some(now_ms()))? else {
         let skipped = db.exploration_start(StartExplorationRequest {
             curiosity_id: None,
             started_at_ms: Some(now_ms()),
@@ -798,18 +826,21 @@ pub async fn run(opts: ExploreOptions) -> Result<ExploreReport, ProactiveError> 
             "no queued curiosity or active obsession available",
         ));
     };
-
-    let curiosity = db.curiosity_set_status(curiosity.id, CuriosityStatus::Exploring, None)?;
-    let run_row = db.exploration_start(StartExplorationRequest {
-        curiosity_id: Some(curiosity.id),
-        started_at_ms: Some(now_ms()),
-    })?;
+    let curiosity = claimed.curiosity;
+    let prev_status = claimed.prev_status;
+    let run_id = claimed.run.id;
     drop(db);
 
-    match execute_live_pulse(&opts, &identity, &curiosity, run_row.id).await {
+    match execute_live_pulse(&opts, &identity, &curiosity, run_id).await {
         Ok(report) => Ok(report),
         Err(err) => {
-            fail_run_and_reset_curiosity(&opts.state_db, run_row.id, curiosity.id, &err.to_string());
+            fail_run_and_reset_curiosity(
+                &opts.state_db,
+                run_id,
+                curiosity.id,
+                prev_status,
+                &err.to_string(),
+            );
             Err(err)
         }
     }
@@ -855,6 +886,7 @@ async fn gather_evidence(
                     Ok(resp) => {
                         for hit in resp.hits {
                             let safe_snip = redact_secret_like(&hit.snippet).redacted_text;
+                            let safe_heading = redact_secret_like(&hit.heading).redacted_text;
                             let entry = format!(
                                 "[{} | {} L{}-{}] {}",
                                 hit.kind.as_str(),
@@ -866,7 +898,7 @@ async fn gather_evidence(
                             sources.push(ExploreSourceSummary {
                                 kind: "memory".to_owned(),
                                 reference: format!("{}:{}-{}", hit.rel_path, hit.start_line, hit.end_line),
-                                title: Some(hit.heading),
+                                title: Some(safe_heading),
                                 bytes: safe_snip.len(),
                                 truncated: false,
                             });
@@ -917,6 +949,14 @@ async fn gather_evidence(
         };
 
         for url in urls {
+            if let Some(hit) = scan_text_strict(&url).into_iter().next() {
+                let redacted_url = redact_secret_like(&url).redacted_text;
+                warnings.push(format!(
+                    "fetch skipped for '{redacted_url}': secret pattern detected ({})",
+                    hit.rule_id
+                ));
+                continue;
+            }
             match fetch_public_url(&url, &fetch_cfg).await {
                 Ok(doc) => {
                     let safe_url = redact_secret_like(&doc.final_url).redacted_text;
@@ -966,11 +1006,19 @@ async fn execute_live_pulse(
     curiosity: &CuriosityItem,
     run_id: i64,
 ) -> Result<ExploreReport, ProactiveError> {
+    // Reject secret-tainted DB curiosity fields before gathering evidence or calling the LLM.
+    ensure_no_secrets("curiosity.topic", &curiosity.topic)?;
+    ensure_no_secrets("curiosity.question", &curiosity.question)?;
+
     let (sources, recalled, evidence_blocks, mut warnings) =
         gather_evidence(opts, curiosity).await;
     let recalled_refs: Vec<&str> = recalled.iter().map(String::as_str).collect();
     let system_prompt = assemble_system_prompt(identity, PromptMode::Explore, &recalled_refs);
     let user_prompt = build_user_prompt(curiosity, &evidence_blocks);
+
+    // Final outbound secret scan across complete prompts BEFORE calling the LLM.
+    ensure_no_secrets("system_prompt", &system_prompt)?;
+    ensure_no_secrets("user_prompt", &user_prompt)?;
 
     let raw_reply = call_tool_free_explore(
         &opts.endpoint,
@@ -1010,7 +1058,7 @@ async fn execute_live_pulse(
         None => current_utc_date(),
     };
 
-    // 1. Write exploration journal entry.
+    // === Preflight ALL targets, assemble ALL artifacts, and secret-scan BEFORE any write ===
     let journal_rel_path = choose_journal_rel_path(&opts.memory_dir, &date, &curiosity.topic);
     let journal_path = check_confined_memory_path(&opts.memory_dir, &journal_rel_path)?;
     let mut journal_doc = format!(
@@ -1035,13 +1083,13 @@ async fn execute_live_pulse(
         }
     }
     journal_doc.push_str(&format!("\n## Synthesis\n\n{clean_journal_body}\n"));
-    write_lf_atomic(&journal_path, &journal_doc)?;
+    ensure_no_secrets("journal_doc", &journal_doc)?;
 
-    // 2. Append belief_update to BELIEFS.md if present and non-empty.
-    let mut belief_updated = false;
-    if let Some(bu) = &synthesis.belief_update {
+    let belief_plan: Option<(PathBuf, Option<Vec<u8>>, String)> = if let Some(bu) = &synthesis.belief_update {
         let statement = sanitize_single_line(&bu.statement);
-        if !statement.is_empty() {
+        if statement.is_empty() {
+            None
+        } else {
             let beliefs_path = check_confined_memory_path(&opts.memory_dir, "BELIEFS.md")?;
             let confidence = bu
                 .confidence
@@ -1056,23 +1104,29 @@ async fn execute_live_pulse(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "surfaced during autonomous exploration".to_owned());
             let heading_title = sanitize_single_line(&curiosity.topic);
-            let mut existing = if beliefs_path.is_file() {
-                fs::read_to_string(&beliefs_path)?.replace("\r\n", "\n")
+            let prior_bytes = if beliefs_path.is_file() {
+                Some(fs::read(&beliefs_path)?)
             } else {
-                "# BELIEFS — Rusty\n".to_owned()
+                None
+            };
+            let mut existing = match &prior_bytes {
+                Some(b) => String::from_utf8_lossy(b).replace("\r\n", "\n"),
+                None => "# BELIEFS — Rusty\n".to_owned(),
             };
             if !existing.is_empty() && !existing.ends_with('\n') {
                 existing.push('\n');
             }
-            existing.push_str(&format!(
+            let entry = format!(
                 "\n## {date} — {heading_title}\n- **Stance:** {statement}\n- **Confidence:** {confidence}\n- **Source:** {journal_rel_path} ({reason})\n"
-            ));
-            write_lf_atomic(&beliefs_path, &existing)?;
-            belief_updated = true;
+            );
+            ensure_no_secrets("belief_entry", &entry)?;
+            existing.push_str(&entry);
+            Some((beliefs_path, prior_bytes, existing))
         }
-    }
+    } else {
+        None
+    };
 
-    // 3. Update mind-state.json if mood_shift or new_obsession is present.
     let mood_shift = synthesis
         .mood_shift
         .as_deref()
@@ -1083,73 +1137,121 @@ async fn execute_live_pulse(
         .as_deref()
         .map(sanitize_single_line)
         .filter(|s| !s.is_empty());
-    let mut mind_state_updated = false;
-    if mood_shift.is_some() || new_obsession.is_some() {
-        memory_update_mind_state(
-            &opts.memory_dir,
-            UpdateMindStateRequest {
-                mood: mood_shift,
-                add_obsession: new_obsession,
-                ..UpdateMindStateRequest::default()
-            },
-        )?;
-        mind_state_updated = true;
-    }
+    let mind_state_plan: Option<(PathBuf, Option<Vec<u8>>)> =
+        if mood_shift.is_some() || new_obsession.is_some() {
+            let ms_path = check_confined_memory_path(&opts.memory_dir, "mind-state.json")?;
+            let prior_bytes = if ms_path.is_file() {
+                MindState::load_strict(&ms_path).map_err(|e| {
+                    ProactiveError::Execution(format!("existing mind-state.json invalid: {e}"))
+                })?;
+                Some(fs::read(&ms_path)?)
+            } else {
+                None
+            };
+            Some((ms_path, prior_bytes))
+        } else {
+            None
+        };
 
-    // 4. Enqueue up to 2 follow-up curiosities (deduped, queue-cap safe).
-    let mut db = StateDb::open(&opts.state_db)?;
-    let mut followups_spawned = 0usize;
-    for fu in synthesis.follow_up_curiosities.iter().take(MAX_FOLLOWUPS) {
-        let topic = sanitize_single_line(&fu.topic);
-        let question = sanitize_single_line(&fu.question);
-        if topic.is_empty() || question.is_empty() {
-            continue;
-        }
-        let domain = fu
-            .domain
-            .as_deref()
-            .and_then(|d| CuriosityDomain::from_str(d).ok())
-            .unwrap_or(curiosity.domain);
-        match db.curiosity_add(AddCuriosityRequest {
-            topic,
-            question,
-            domain,
-            source_kind: CuriositySourceKind::Followup,
-            source_url: None,
-            priority: fu.priority,
-            notes: Some(format!("follow-up from exploration run #{run_id}")),
-        }) {
-            Ok(res) if !res.deduplicated => followups_spawned += 1,
-            Ok(_) => {}
-            Err(e) => warnings.push(format!("follow-up skipped: {e}")),
-        }
-    }
-
-    // 5. Mark curiosity explored and finalize exploration_runs row.
-    db.curiosity_set_status(
-        curiosity.id,
-        CuriosityStatus::Explored,
-        Some(format!("journal: {journal_rel_path}")),
-    )?;
     let sources_json_vals: Vec<Value> = sources
         .iter()
         .filter_map(|s| serde_json::to_value(s).ok())
         .collect();
-    db.exploration_finish(FinishExplorationRequest {
-        id: run_id,
-        status: ExplorationRunStatus::Completed,
-        finished_at_ms: Some(now_ms()),
-        sources: sources_json_vals,
-        journal_rel_path: Some(journal_rel_path.clone()),
-        belief_updated,
-        followups_spawned: followups_spawned as i64,
-        novelty_score,
-        teaser: clean_teaser.clone(),
-        thought_summary: Some(clean_summary.clone()),
-        error_text: None,
-    })?;
+    let serialized_sources = serde_json::to_string(&sources_json_vals)?;
+    ensure_no_secrets("sources_json", &serialized_sources)?;
 
-    // 6. Incremental reindex so explorations/*.md is immediately searchable as kind=exploration.
+    let followups: Vec<AddCuriosityRequest> = synthesis
+        .follow_up_curiosities
+        .iter()
+        .take(MAX_FOLLOWUPS)
+        .filter_map(|fu| {
+            let topic = sanitize_single_line(&fu.topic);
+            let question = sanitize_single_line(&fu.question);
+            if topic.is_empty() || question.is_empty() {
+                return None;
+            }
+            let domain = fu
+                .domain
+                .as_deref()
+                .and_then(|d| CuriosityDomain::from_str(d).ok())
+                .unwrap_or(curiosity.domain);
+            Some(AddCuriosityRequest {
+                topic,
+                question,
+                domain,
+                source_kind: CuriositySourceKind::Followup,
+                source_url: None,
+                priority: fu.priority,
+                notes: Some(format!("follow-up from exploration run #{run_id}")),
+            })
+        })
+        .collect();
+
+    // === Execute writes with best-effort rollback on any failure prior to DB commit ===
+    let mut journal_written = false;
+    let mut beliefs_written = false;
+    let mut mind_state_written = false;
+
+    let write_and_commit = (|| -> Result<usize, ProactiveError> {
+        write_lf_atomic(&journal_path, &journal_doc)?;
+        journal_written = true;
+
+        if let Some((ref beliefs_path, _, ref updated_beliefs)) = belief_plan {
+            write_lf_atomic(beliefs_path, updated_beliefs)?;
+            beliefs_written = true;
+        }
+
+        if mind_state_plan.is_some() {
+            memory_update_mind_state(
+                &opts.memory_dir,
+                UpdateMindStateRequest {
+                    mood: mood_shift,
+                    add_obsession: new_obsession,
+                    ..UpdateMindStateRequest::default()
+                },
+            )?;
+            mind_state_written = true;
+        }
+
+        let mut db = StateDb::open(&opts.state_db)?;
+        let done = db.exploration_complete_tx(CompleteExplorationRequest {
+            run_id,
+            curiosity_id: curiosity.id,
+            finished_at_ms: Some(now_ms()),
+            sources: sources_json_vals,
+            journal_rel_path: Some(journal_rel_path.clone()),
+            belief_updated: belief_plan.is_some(),
+            novelty_score,
+            teaser: clean_teaser.clone(),
+            thought_summary: Some(clean_summary.clone()),
+            curiosity_note: Some(format!("journal: {journal_rel_path}")),
+            followups,
+        })?;
+        warnings.extend(done.followup_warnings);
+        Ok(done.followups_spawned)
+    })();
+
+    let followups_spawned = match write_and_commit {
+        Ok(count) => count,
+        Err(err) => {
+            if mind_state_written {
+                if let Some((ref ms_path, ref prior)) = mind_state_plan {
+                    restore_snapshot_file(ms_path, prior.as_deref());
+                }
+            }
+            if beliefs_written {
+                if let Some((ref beliefs_path, ref prior, _)) = belief_plan {
+                    restore_snapshot_file(beliefs_path, prior.as_deref());
+                }
+            }
+            if journal_written {
+                let _ = fs::remove_file(&journal_path);
+            }
+            return Err(err);
+        }
+    };
+
+    // Incremental reindex so explorations/*.md is immediately searchable as kind=exploration.
     let mut reindexed = false;
     if let Ok((emb, _)) = build_embedder_auto(opts.workspace_root.as_deref(), &opts.embedder) {
         if let Ok(mut idx) = MemoryIndex::open(&opts.memory_index_db) {
@@ -1168,8 +1270,8 @@ async fn execute_live_pulse(
         question: Some(curiosity.question.clone()),
         sources,
         journal_rel_path: Some(journal_rel_path),
-        belief_updated,
-        mind_state_updated,
+        belief_updated: belief_plan.is_some(),
+        mind_state_updated: mind_state_plan.is_some(),
         followups_spawned,
         novelty_score,
         teaser: clean_teaser,
@@ -1548,5 +1650,296 @@ mod tests {
         let runs = db.exploration_list(5).unwrap();
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].status, ExplorationRunStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn explore_catches_tainted_db_curiosity_redacts_headings_and_skips_secret_urls() {
+        let mem = init_mind_repo("bootstrap/tainted-db");
+        let fake_tok = ["sk", "-", "ant", "-", "taintedDbSecretABCDEFGHIJKL"].concat();
+        // Memory file with secret inside Markdown heading.
+        fs::write(
+            mem.path().join("MEMORY.md"),
+            format!("# SecretHeading {fake_tok}\n- Spiking heading check.\n"),
+        )
+        .unwrap();
+        git_in(mem.path(), &["add", "MEMORY.md"]);
+        git_in(mem.path(), &["commit", "-m", "secret heading fixture"]);
+
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.db");
+        let llm_hits = Arc::new(AtomicUsize::new(0));
+        let web_hits = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/tok",
+                get({
+                    let wh = web_hits.clone();
+                    move || {
+                        wh.fetch_add(1, Ordering::SeqCst);
+                        async { "never" }
+                    }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post({
+                    let lh = llm_hits.clone();
+                    move || {
+                        lh.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Json(json!({
+                                "id": "ok-1",
+                                "choices": [{ "index": 0, "message": { "role": "assistant", "content": "{}" } }]
+                            }))
+                        }
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut db = StateDb::open(&state_db).unwrap();
+        // 1. Secret-tainted parked curiosity must abort BEFORE LLM call and stay Parked.
+        let tainted = db
+            .curiosity_add(AddCuriosityRequest {
+                topic: format!("Tainted {fake_tok}"),
+                question: "Should stop early".to_owned(),
+                domain: CuriosityDomain::AiTech,
+                source_kind: CuriositySourceKind::Owner,
+                source_url: None,
+                priority: Some(50),
+                notes: None,
+            })
+            .unwrap()
+            .item;
+        db.curiosity_set_status(tainted.id, CuriosityStatus::Parked, None)
+            .unwrap();
+        drop(db);
+
+        let err = run(ExploreOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: state_db.clone(),
+            memory_index_db: tmp.path().join("index.db"),
+            endpoint: format!("http://{addr}/v1"),
+            curiosity_id: Some(tainted.id),
+            no_web: true,
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("secret pattern detected"));
+        assert_eq!(llm_hits.load(Ordering::SeqCst), 0);
+        assert!(!mem.path().join("explorations").exists());
+        let db = StateDb::open(&state_db).unwrap();
+        assert_eq!(
+            db.curiosity_get(tainted.id).unwrap().status,
+            CuriosityStatus::Parked
+        );
+        drop(db);
+
+        // 2. Dry-run gather_evidence redacts hit.heading and skips secret URLs with 0 HTTP hits.
+        let mut db = StateDb::open(&state_db).unwrap();
+        let clean = db
+            .curiosity_add(AddCuriosityRequest {
+                topic: "Spiking heading check".to_owned(),
+                question: "Check redaction?".to_owned(),
+                domain: CuriosityDomain::AiTech,
+                source_kind: CuriositySourceKind::Owner,
+                source_url: Some(format!("http://{addr}/tok?k={fake_tok}")),
+                priority: Some(70),
+                notes: None,
+            })
+            .unwrap()
+            .item;
+        drop(db);
+
+        let dry = run(ExploreOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db,
+            memory_index_db: tmp.path().join("index.db"),
+            endpoint: format!("http://{addr}/v1"),
+            curiosity_id: Some(clean.id),
+            dry_run: true,
+            allow_loopback_fetch_for_tests: true,
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(web_hits.load(Ordering::SeqCst), 0);
+        assert!(dry.warnings.iter().any(|w| w.contains("secret pattern detected")));
+        for src in &dry.sources {
+            if let Some(t) = &src.title {
+                assert!(!t.contains(&fake_tok), "heading leaked secret: {t}");
+            }
+            assert!(!src.reference.contains(&fake_tok), "reference leaked secret");
+        }
+    }
+
+    #[tokio::test]
+    async fn explore_preflight_and_post_journal_db_failure_rollback_cleanly() {
+        // Case 1: corrupt mind-state.json fails preflight before writing journal or BELIEFS.md.
+        let mem1 = init_mind_repo("bootstrap/preflight-fail");
+        let orig_beliefs = fs::read_to_string(mem1.path().join("BELIEFS.md")).unwrap();
+        fs::write(mem1.path().join("mind-state.json"), "{not-valid-json").unwrap();
+        git_in(mem1.path(), &["add", "mind-state.json"]);
+        git_in(mem1.path(), &["commit", "-m", "corrupt mind state"]);
+
+        let reply_json = json!({
+            "thought_journal": "Clean synthesis.",
+            "thought_summary": "Summary.",
+            "novelty_score": 60,
+            "teaser": null,
+            "belief_update": { "statement": "New stance.", "confidence": "low", "reason": "test" },
+            "follow_up_curiosities": [],
+            "mood_shift": "curious",
+            "new_obsession": null
+        })
+        .to_string();
+        let reply_c1 = reply_json.clone();
+        let app1 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let r = reply_c1.clone();
+                async move {
+                    Json(json!({
+                        "id": "pf-1",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": r } }]
+                    }))
+                }
+            }),
+        );
+        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a1 = l1.local_addr().unwrap();
+        let s1 = tokio::spawn(async move {
+            let _ = axum::serve(l1, app1).await;
+        });
+
+        let tmp1 = TempDir::new().unwrap();
+        let err1 = run(ExploreOptions {
+            memory_dir: mem1.path().to_path_buf(),
+            state_db: tmp1.path().join("state.db"),
+            memory_index_db: tmp1.path().join("index.db"),
+            endpoint: format!("http://{a1}/v1"),
+            no_web: true,
+            topic: Some("Preflight check".to_owned()),
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap_err();
+        s1.abort();
+        assert!(err1.to_string().contains("mind-state.json invalid"));
+        assert!(!mem1.path().join("explorations").exists());
+        assert_eq!(
+            fs::read_to_string(mem1.path().join("BELIEFS.md")).unwrap(),
+            orig_beliefs
+        );
+
+        // Case 2: NUL byte rejected before any write.
+        let mem2 = init_mind_repo("bootstrap/nul-reject");
+        let nul_reply = json!({
+            "thought_journal": "bad\u{0000}journal",
+            "thought_summary": "Summary",
+            "novelty_score": 40,
+            "teaser": null,
+            "belief_update": null,
+            "follow_up_curiosities": [],
+            "mood_shift": null,
+            "new_obsession": null
+        })
+        .to_string();
+        let app2 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let r = nul_reply.clone();
+                async move {
+                    Json(json!({
+                        "id": "nul-1",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": r } }]
+                    }))
+                }
+            }),
+        );
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        let s2 = tokio::spawn(async move {
+            let _ = axum::serve(l2, app2).await;
+        });
+        let tmp2 = TempDir::new().unwrap();
+        let err2 = run(ExploreOptions {
+            memory_dir: mem2.path().to_path_buf(),
+            state_db: tmp2.path().join("state.db"),
+            memory_index_db: tmp2.path().join("index.db"),
+            endpoint: format!("http://{a2}/v1"),
+            no_web: true,
+            topic: Some("NUL check".to_owned()),
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap_err();
+        s2.abort();
+        assert!(err2.to_string().contains("NUL"));
+        assert!(!mem2.path().join("explorations").exists());
+
+        // Case 3: DB write_floor bump during LLM call fails exploration_complete_tx -> rollback removes journal and restores BELIEFS.md & mind-state.json.
+        let mem3 = init_mind_repo("bootstrap/rollback-db");
+        let beliefs_before = fs::read_to_string(mem3.path().join("BELIEFS.md")).unwrap();
+        let ms_before = fs::read_to_string(mem3.path().join("mind-state.json")).unwrap();
+        let tmp3 = TempDir::new().unwrap();
+        let db3 = tmp3.path().join("state.db");
+        let db3_hook = db3.clone();
+        let reply_c3 = reply_json;
+        let app3 = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let db_path = db3_hook.clone();
+                let r = reply_c3.clone();
+                async move {
+                    let db = StateDb::open(&db_path).unwrap();
+                    db.conn()
+                        .execute(
+                            "UPDATE schema_meta SET value = '99' WHERE key = 'write_floor';",
+                            [],
+                        )
+                        .unwrap();
+                    Json(json!({
+                        "id": "rb-1",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": r } }]
+                    }))
+                }
+            }),
+        );
+        let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a3 = l3.local_addr().unwrap();
+        let s3 = tokio::spawn(async move {
+            let _ = axum::serve(l3, app3).await;
+        });
+
+        let err3 = run(ExploreOptions {
+            memory_dir: mem3.path().to_path_buf(),
+            state_db: db3,
+            memory_index_db: tmp3.path().join("index.db"),
+            endpoint: format!("http://{a3}/v1"),
+            no_web: true,
+            topic: Some("Rollback check".to_owned()),
+            date_override: Some("2026-12-25".to_owned()),
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap_err();
+        s3.abort();
+        assert!(err3.to_string().contains("write_floor"));
+        assert!(!mem3.path().join("explorations/2026-12-25-rollback-check.md").exists());
+        assert_eq!(
+            fs::read_to_string(mem3.path().join("BELIEFS.md")).unwrap(),
+            beliefs_before
+        );
+        assert_eq!(
+            fs::read_to_string(mem3.path().join("mind-state.json")).unwrap(),
+            ms_before
+        );
     }
 }

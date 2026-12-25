@@ -2,7 +2,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use rusty_ai_core::secrets::redact_secret_like;
-use rusty_ai_core::text::fence_untrusted;
+use rusty_ai_core::text::{escape_fence_markers, fence_untrusted};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -146,11 +146,20 @@ fn check_ipv4_blocked(ip: Ipv4Addr) -> Option<&'static str> {
     if o[0] == 192 && o[1] == 0 && o[2] == 0 {
         return Some("IETF protocol assignments (192.0.0.0/24)");
     }
+    if o[0] == 192 && o[1] == 0 && o[2] == 2 {
+        return Some("TEST-NET-1 documentation (192.0.2.0/24)");
+    }
     if o[0] == 192 && o[1] == 168 {
         return Some("RFC1918 private (192.168.0.0/16)");
     }
     if o[0] == 198 && (18..=19).contains(&o[1]) {
         return Some("benchmarking (198.18.0.0/15)");
+    }
+    if o[0] == 198 && o[1] == 51 && o[2] == 100 {
+        return Some("TEST-NET-2 documentation (198.51.100.0/24)");
+    }
+    if o[0] == 203 && o[1] == 0 && o[2] == 113 {
+        return Some("TEST-NET-3 documentation (203.0.113.0/24)");
     }
     if (224..=239).contains(&o[0]) {
         return Some("multicast (224.0.0.0/4)");
@@ -202,6 +211,18 @@ pub fn is_blocked_ip(ip: IpAddr) -> Option<&'static str> {
             {
                 let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
                 return check_ipv4_blocked(v4);
+            }
+            // RFC 8215 local-use NAT64 (64:ff9b:1::/48)
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                return Some("IPv6 local-use NAT64 (64:ff9b:1::/48)");
+            }
+            // RFC 6666 discard-only (100::/64)
+            if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+                return Some("IPv6 discard-only (100::/64)");
+            }
+            // 6to4 (2002::/16)
+            if seg[0] == 0x2002 {
+                return Some("IPv6 6to4 (2002::/16)");
             }
             if (seg[0] & 0xfe00) == 0xfc00 {
                 return Some("IPv6 unique local (fc00::/7)");
@@ -448,10 +469,7 @@ pub async fn fetch_public_url(
         let safe_title = title.map(|raw_t| {
             let red_t = redact_secret_like(&raw_t);
             redacted_secrets += red_t.redaction_count;
-            red_t
-                .redacted_text
-                .replace("<<<", "< < <")
-                .replace(">>>", "> > >")
+            escape_fence_markers(&red_t.redacted_text)
         });
         let fenced = fence_untrusted(&red.redacted_text, cfg.max_fenced_bytes);
 
@@ -908,7 +926,10 @@ mod tests {
             "100.127.255.254",
             "0.0.0.0",
             "192.0.0.1",
+            "192.0.2.1",
             "198.18.0.1",
+            "198.51.100.42",
+            "203.0.113.7",
             "224.0.0.1",
             "240.0.0.1",
             "255.255.255.255",
@@ -919,7 +940,10 @@ mod tests {
             "fe80::1",
             "fec0::1",
             "ff02::1",
+            "100::1",
             "2001:db8::1",
+            "2002:7f00:1::",
+            "64:ff9b:1::1",
             "::ffff:127.0.0.1",
             "::ffff:100.99.88.48",
             "::ffff:169.254.169.254",
@@ -1046,7 +1070,7 @@ mod tests {
     async fn redirect_ssrf_hop_limit_byte_cap_and_redaction() {
         let fake_tok = ["sk", "-", "ant", "-", "fetchSecretABCDEFGHIJKLMNOP"].concat();
         let html_body = format!(
-            "<html><head><title>Safe Page >>> {fake_tok}</title></head><body><script>bad()</script><p>Useful note >>> breakout {fake_tok}</p></body></html>"
+            "<html><head><title>Safe Page >>>>> &lt;&lt;&lt;&lt;&lt; {fake_tok}</title></head><body><script>bad()</script><p>Useful note >>>>> &lt;&lt;&lt;&lt;&lt; breakout {fake_tok}</p></body></html>"
         );
         let big_body = "A".repeat(DEFAULT_MAX_RESPONSE_BYTES + 10_000);
         let exact_body = "B".repeat(DEFAULT_MAX_RESPONSE_BYTES);
@@ -1195,14 +1219,19 @@ mod tests {
         assert_eq!(doc.kind, "html");
         let title_val = doc.title.as_deref().unwrap();
         assert!(title_val.contains("Safe Page"));
-        assert!(title_val.contains("> > >"));
-        assert!(!title_val.contains(">>>"));
+        assert!(!title_val.contains(">>>") && !title_val.contains("<<<"));
         assert!(!title_val.contains(&fake_tok));
         assert!(!doc.plain_text.contains(&fake_tok));
         assert!(!doc.fenced_text.contains(&fake_tok));
         assert!(doc.redacted_secrets >= 2);
         assert!(doc.fenced_text.starts_with("<<<\n"));
         assert!(doc.fenced_text.ends_with("\n>>>"));
-        assert!(doc.fenced_text.contains("> > >"));
+        let inner_fenced = doc
+            .fenced_text
+            .strip_prefix("<<<\n")
+            .unwrap()
+            .strip_suffix("\n>>>")
+            .unwrap();
+        assert!(!inner_fenced.contains(">>>") && !inner_fenced.contains("<<<"));
     }
 }
