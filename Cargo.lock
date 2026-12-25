@@ -1629,6 +1629,7 @@ dependencies = [
  "rusty-ai-proactive",
  "rusty-ai-proxy",
  "rusty-ai-supervisor",
+ "rusty-ai-web",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1740,6 +1741,29 @@ dependencies = [
  "uuid",
  "which",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "rusty-ai-web"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "http",
+ "reqwest",
+ "rusty-ai-core",
+ "rusty-ai-db",
+ "rusty-ai-memory",
+ "rusty-ai-proactive",
+ "rusty-ai-supervisor",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-stream",
+ "uuid",
 ]
 
 [[package]]

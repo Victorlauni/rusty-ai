@@ -1,0 +1,154 @@
+use crate::error::WebError;
+use rusty_ai_core::config::{resolve_relative, EnvStore, WorkspacePaths};
+use rusty_ai_core::release::ReleaseManifest;
+use rusty_ai_memory::{resolve_embedder_selection, EmbedderSelection};
+use rusty_ai_proactive::DEFAULT_MODEL_ALIAS;
+use rusty_ai_supervisor::effective_llama_api_key;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Mutex;
+
+pub const DEFAULT_WEB_BIND: &str = "127.0.0.1:8082";
+pub const DEFAULT_PROXY_URL: &str = "http://127.0.0.1:8081";
+pub const MAX_BODY_BYTES: usize = 256 * 1024;
+pub const PROXY_HEALTH_TIMEOUT: Duration = Duration::from_millis(1500);
+pub const PROXY_CHAT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Normalized base proxy origin URL (no trailing slash, no trailing `/v1`).
+pub fn normalize_proxy_base_url(raw: &str) -> Result<String, WebError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(WebError::InvalidProxyUrl(raw.to_owned()));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(WebError::InvalidProxyUrl(raw.to_owned()));
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(WebError::InvalidProxyUrl(raw.to_owned()));
+    };
+    if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+        return Err(WebError::InvalidProxyUrl(raw.to_owned()));
+    }
+    if rest.is_empty() || rest.starts_with('/') || rest.contains('@') {
+        return Err(WebError::InvalidProxyUrl(raw.to_owned()));
+    }
+    let base = trimmed.strip_suffix("/v1").unwrap_or(trimmed).trim_end_matches('/');
+    Ok(base.to_owned())
+}
+
+#[derive(Debug, Clone)]
+pub struct WebConfig {
+    pub bind_addr: SocketAddr,
+    pub allow_remote_bind: bool,
+    pub proxy_base_url: String,
+    pub workspace_root: PathBuf,
+    pub memory_dir: PathBuf,
+    pub state_db: PathBuf,
+    pub memory_index_db: PathBuf,
+    pub model_alias: String,
+    pub api_key: Option<String>,
+    pub embedder_selection: EmbedderSelection,
+    pub feed_urls: Vec<String>,
+    pub read_roots: Vec<PathBuf>,
+}
+
+impl WebConfig {
+    pub fn from_workspace(
+        bind_addr: SocketAddr,
+        allow_remote_bind: bool,
+        proxy_url: &str,
+        paths: &WorkspacePaths,
+        env: &EnvStore,
+    ) -> Result<Self, WebError> {
+        let proxy_base_url = normalize_proxy_base_url(proxy_url)?;
+        let model_alias = ReleaseManifest::load(&paths.release_manifest)
+            .ok()
+            .map(|m| m.inference.model_alias)
+            .unwrap_or_else(|| DEFAULT_MODEL_ALIAS.to_owned());
+        let embedder_selection =
+            resolve_embedder_selection(None, false, None, None, env).unwrap_or_default();
+        let api_key = effective_llama_api_key(env).map(|s| s.expose().to_owned());
+        let feed_urls = env
+            .get_prefixed("EXPLORE_FEEDS")
+            .map(|raw| {
+                raw.split([',', ';', '\n'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let read_roots = env
+            .get_prefixed("EXPLORE_READ_ROOTS")
+            .map(|raw| {
+                std::env::split_paths(&raw)
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| {
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            resolve_relative(&p.to_string_lossy(), &paths.workspace_root)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(Self {
+            bind_addr,
+            allow_remote_bind,
+            proxy_base_url,
+            workspace_root: paths.workspace_root.clone(),
+            memory_dir: paths.memory_dir.clone(),
+            state_db: paths.state_db.clone(),
+            memory_index_db: paths.memory_index_db.clone(),
+            model_alias,
+            api_key,
+            embedder_selection,
+            feed_urls,
+            read_roots,
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct WebState {
+    pub config: Arc<WebConfig>,
+    pub health_client: reqwest::Client,
+    pub chat_client: reqwest::Client,
+    /// Non-blocking guard (`try_lock_owned`) preventing concurrent explore/heartbeat runs.
+    pub action_guard: Arc<Mutex<()>>,
+}
+
+impl WebState {
+    pub fn new(config: WebConfig) -> Result<Self, WebError> {
+        let health_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(PROXY_HEALTH_TIMEOUT)
+            .build()?;
+        let chat_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(PROXY_CHAT_TIMEOUT)
+            .build()?;
+        Ok(Self {
+            config: Arc::new(config),
+            health_client,
+            chat_client,
+            action_guard: Arc::new(Mutex::new(())),
+        })
+    }
+
+    pub fn proxy_v1_url(&self) -> String {
+        format!("{}/v1", self.config.proxy_base_url)
+    }
+
+    pub fn proxy_health_url(&self) -> String {
+        format!("{}/health", self.config.proxy_base_url)
+    }
+
+    pub fn proxy_chat_completions_url(&self) -> String {
+        format!("{}/v1/chat/completions", self.config.proxy_base_url)
+    }
+}

@@ -13,6 +13,7 @@ mod release_cmd;
 mod render_cmd;
 mod runtime_cmd;
 mod trace_cmd;
+mod web_cmd;
 
 use clap::{Parser, Subcommand};
 use std::process::ExitCode;
@@ -70,6 +71,8 @@ enum Commands {
     Outbox(outbox_cmd::OutboxArgs),
     /// Generate-only OS scheduler templates (never auto-registers tasks).
     Schedule(proactive_cmd::ScheduleArgs),
+    /// Run the localhost web API and streaming chat backend (loopback-only by default).
+    Web(web_cmd::WebArgs),
     /// Internal detached supervisor process entry point.
     #[command(hide = true)]
     Supervise(runtime_cmd::SuperviseArgs),
@@ -98,6 +101,7 @@ fn run() -> anyhow::Result<bool> {
         Commands::Heartbeat(args) => heartbeat_cmd::run(args).map(|()| true),
         Commands::Outbox(args) => outbox_cmd::run(args).map(|()| true),
         Commands::Schedule(args) => proactive_cmd::run_schedule_cmd(args).map(|()| true),
+        Commands::Web(args) => web_cmd::run(args).map(|()| true),
         Commands::Supervise(args) => runtime_cmd::run_supervise(args),
     }
 }

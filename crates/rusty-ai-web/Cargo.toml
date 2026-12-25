@@ -1,0 +1,30 @@
+[package]
+name = "rusty-ai-web"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.84"
+
+[features]
+default = []
+onnx-embed = ["rusty-ai-memory/onnx-embed"]
+
+[dependencies]
+rusty-ai-core = { path = "../rusty-ai-core" }
+rusty-ai-db = { path = "../rusty-ai-db" }
+rusty-ai-memory = { path = "../rusty-ai-memory" }
+rusty-ai-proactive = { path = "../rusty-ai-proactive" }
+rusty-ai-supervisor = { path = "../rusty-ai-supervisor" }
+axum = { workspace = true }
+bytes = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

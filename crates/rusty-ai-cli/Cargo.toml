@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-onnx-embed = ["rusty-ai-memory/onnx-embed"]
+onnx-embed = ["rusty-ai-memory/onnx-embed", "rusty-ai-web/onnx-embed"]
 
 [dependencies]
 rusty-ai-core = { path = "../rusty-ai-core" }
@@ -19,6 +19,7 @@ rusty-ai-memory = { path = "../rusty-ai-memory" }
 rusty-ai-proactive = { path = "../rusty-ai-proactive" }
 rusty-ai-proxy = { path = "../rusty-ai-proxy" }
 rusty-ai-supervisor = { path = "../rusty-ai-supervisor" }
+rusty-ai-web = { path = "../rusty-ai-web" }
 anyhow = { workspace = true }
 clap = { workspace = true }
 reqwest = { workspace = true }
