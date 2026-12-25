@@ -516,14 +516,14 @@ fn mcp_memory_stdio_end_to_end() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 4. tools/list lists all 9 tools with inputSchema
+    // 4. tools/list lists all 11 tools with inputSchema
     let tools = send_rpc(
         &mut stdin,
         &mut reader,
         serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let list = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(list.len(), 9);
+    assert_eq!(list.len(), 11);
     for t in list {
         assert!(t["inputSchema"].is_object());
     }
@@ -538,6 +538,8 @@ fn mcp_memory_stdio_end_to_end() {
         "memory_update_mind_state",
         "memory_propose_identity_edit",
         "hitl_item_create",
+        "curiosity_add",
+        "curiosity_list",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -780,6 +782,85 @@ fn mcp_memory_stdio_end_to_end() {
     )
     .into_owned();
     assert_eq!(branch_soul, "# SOUL — Rusty\nProposed MCP soul edit.\n");
+
+    // 15. curiosity_add rejects bad URL/secret, queues valid item, deduplicates, and curiosity_list reads back
+    let bad_cur = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "curiosity_add",
+                "arguments": {
+                    "topic": "Bad url",
+                    "question": "Should reject?",
+                    "source_url": "file:///etc/passwd"
+                }
+            }
+        }),
+    );
+    assert_eq!(bad_cur["result"]["isError"], true);
+
+    let add_cur = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 16,
+            "method": "tools/call",
+            "params": {
+                "name": "curiosity_add",
+                "arguments": {
+                    "topic": "MCP Curiosity Smoke",
+                    "question": "Can Rusty inspect her queue mid-chat?",
+                    "domain": "ai_tech",
+                    "priority": 77
+                }
+            }
+        }),
+    );
+    assert_eq!(add_cur["result"]["isError"], false);
+
+    let dup_cur = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 17,
+            "method": "tools/call",
+            "params": {
+                "name": "curiosity_add",
+                "arguments": {
+                    "topic": "mcp curiosity smoke",
+                    "question": "Duplicate?"
+                }
+            }
+        }),
+    );
+    assert_eq!(dup_cur["result"]["isError"], false);
+    let dup_payload: Value =
+        serde_json::from_str(dup_cur["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dup_payload["deduplicated"], true);
+
+    let list_cur = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 18,
+            "method": "tools/call",
+            "params": {
+                "name": "curiosity_list",
+                "arguments": { "status": "queued" }
+            }
+        }),
+    );
+    assert_eq!(list_cur["result"]["isError"], false);
+    let cur_payload: Value =
+        serde_json::from_str(list_cur["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(cur_payload["count"], 1);
 
     drop(stdin);
     let status = child.wait().unwrap();
@@ -1372,12 +1453,15 @@ fn mind_status_prompt_and_doctor_identity_checks_are_readonly_and_clean() {
     assert_eq!(st["mood"], "snarky and sharp");
     assert_eq!(st["belief_count"], 1);
     assert_eq!(st["episode_count"], 1);
+    assert_eq!(st["queued_curiosities"], 0);
+    assert_eq!(st["exploration_runs"], 0);
     assert!(st["active_embedder"]["diagnostic"].as_str().is_some());
 
     for (mode, needle) in [
         ("chat", "=== Operating Contract (Chat) ==="),
         ("brief", "NO_REPLY"),
         ("reflect", "L<n>#<4-hex>"),
+        ("explore", "=== Operating Contract (Explore"),
     ] {
         let p_out = rusty_ai()
             .args(["mind", "prompt", "--mode", mode, "--root"])
@@ -1444,4 +1528,211 @@ fn memory_cli_explicit_args_with_root_still_load_workspace_env() {
         stderr.contains("onnx-embed") || stderr.contains("ONNX model file not found"),
         "expected ONNX error triggered by .env, got stderr: {stderr}"
     );
+}
+
+#[test]
+fn curiosity_and_explore_cli_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let ws = TempDir::new().unwrap();
+    let agent = ws.path().join("agent");
+    let mem = ws.path().join("memory");
+    fs::create_dir_all(&agent).unwrap();
+    fs::create_dir_all(&mem).unwrap();
+    let manifest_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.yaml");
+    fs::copy(manifest_src, agent.join("agent-release.yaml")).unwrap();
+
+    git_in(&mem, &["init", "-b", "bootstrap/cli-explore"]);
+    git_in(&mem, &["config", "user.name", "Test"]);
+    git_in(&mem, &["config", "user.email", "test@example.invalid"]);
+    fs::write(mem.join("SOUL.md"), "# SOUL\nImmutable.\n").unwrap();
+    fs::write(mem.join("VALUES.md"), "# VALUES\nImmutable.\n").unwrap();
+    fs::write(mem.join("BELIEFS.md"), "# BELIEFS\n").unwrap();
+    fs::write(mem.join("MEMORY.md"), "# MEMORY\n- Local Rust control plane.\n").unwrap();
+    fs::write(
+        mem.join("mind-state.json"),
+        r#"{
+  "schema_version": 1,
+  "name": "Rusty",
+  "mood": "steady",
+  "energy": "high",
+  "active_obsessions": ["local sovereignty"],
+  "running_jokes": [],
+  "recent_callbacks": [],
+  "curiosity_domains": ["ai_tech"],
+  "proactive_rhythm": "chatty_friend",
+  "last_ping_at": null,
+  "updated_at": "2026-12-25T00:00:00Z"
+}
+"#,
+    )
+    .unwrap();
+    git_in(&mem, &["add", "."]);
+    git_in(&mem, &["commit", "-m", "seed"]);
+
+    // 1. curiosity list on absent DB must not create agent/data/state.db.
+    let list_empty = rusty_ai()
+        .args(["curiosity", "list", "--root"])
+        .arg(ws.path())
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(list_empty.status.success(), "{}", String::from_utf8_lossy(&list_empty.stderr));
+    let empty_arr: Value = serde_json::from_slice(&list_empty.stdout).unwrap();
+    assert_eq!(empty_arr.as_array().unwrap().len(), 0);
+    assert!(!agent.join("data").exists());
+
+    // 2. Add, dedup, park, drop.
+    let add1 = rusty_ai()
+        .args([
+            "curiosity",
+            "add",
+            "Work-stealing schedulers",
+            "--question",
+            "How does Tokio balance tasks?",
+            "--domain",
+            "ai_tech",
+            "--priority",
+            "80",
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(add1.status.success(), "{}", String::from_utf8_lossy(&add1.stderr));
+    let id1 = serde_json::from_slice::<Value>(&add1.stdout).unwrap()["item"]["id"]
+        .as_i64()
+        .unwrap();
+
+    let add2 = rusty_ai()
+        .args([
+            "curiosity",
+            "add",
+            "Temp topic",
+            "--question",
+            "Park and drop test",
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(add2.status.success());
+    let id2 = serde_json::from_slice::<Value>(&add2.stdout).unwrap()["item"]["id"]
+        .as_i64()
+        .unwrap();
+
+    assert!(rusty_ai()
+        .args(["curiosity", "park", &id2.to_string(), "--root", ws.path().to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(rusty_ai()
+        .args(["curiosity", "drop", &id2.to_string(), "--root", ws.path().to_str().unwrap()])
+        .output()
+        .unwrap()
+        .status
+        .success());
+
+    // 3. Dry-run explore performs zero mutation.
+    let dry = rusty_ai()
+        .args([
+            "explore",
+            "--dry-run",
+            "--no-web",
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_val: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_val["status"], "dry_run");
+    assert_eq!(dry_val["curiosity_id"], id1);
+    assert!(!mem.join("explorations").exists());
+
+    // 4. Live explore against mock proxy.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            let inner = serde_json::json!({
+                "thought_journal": "Tokio uses LIFO slot + work-stealing deques.",
+                "thought_summary": "Explored Tokio scheduling basics.",
+                "novelty_score": 73,
+                "teaser": "Neat detail about Tokio's LIFO slot!",
+                "belief_update": {
+                    "statement": "Work-stealing with a LIFO slot keeps local cache hot.",
+                    "confidence": "medium",
+                    "reason": "CLI integration check"
+                },
+                "follow_up_curiosities": [
+                    { "topic": "io_uring vs IOCP", "question": "How do they compare?", "domain": "ai_tech", "priority": 65 }
+                ],
+                "mood_shift": "intrigued",
+                "new_obsession": null
+            })
+            .to_string();
+            let body = serde_json::json!({
+                "id": "cli-exp-1",
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": inner }, "finish_reason": "stop" }]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let live = rusty_ai()
+        .args([
+            "explore",
+            "--no-web",
+            "--endpoint",
+            &format!("http://{addr}/v1"),
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(live.status.success(), "{}", String::from_utf8_lossy(&live.stderr));
+    let live_val: Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(live_val["status"], "completed");
+    assert_eq!(live_val["belief_updated"], true);
+    assert_eq!(live_val["followups_spawned"], 1);
+    assert_eq!(live_val["novelty_score"], 73);
+    let jrel = live_val["journal_rel_path"].as_str().unwrap();
+    assert!(mem.join(jrel).is_file());
+
+    // 5. History and mind status reflect the completed run + 1 queued follow-up.
+    let hist = rusty_ai()
+        .args(["explore", "history", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(hist.status.success(), "{}", String::from_utf8_lossy(&hist.stderr));
+    let hist_arr: Value = serde_json::from_slice(&hist.stdout).unwrap();
+    assert_eq!(hist_arr.as_array().unwrap().len(), 1);
+    assert_eq!(hist_arr[0]["status"], "completed");
+
+    let ms = rusty_ai()
+        .args(["mind", "status", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(ms.status.success(), "{}", String::from_utf8_lossy(&ms.stderr));
+    let ms_val: Value = serde_json::from_slice(&ms.stdout).unwrap();
+    assert_eq!(ms_val["queued_curiosities"], 1);
+    assert_eq!(ms_val["exploration_runs"], 1);
+    assert_eq!(ms_val["mood"], "intrigued");
 }

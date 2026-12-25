@@ -1,5 +1,5 @@
 use crate::error::DbError;
-use crate::schema::{MIGRATION_V1_SQL, SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY};
+use crate::schema::{MIGRATION_V1_SQL, MIGRATION_V2_SQL, SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -232,8 +232,19 @@ fn run_migrations(conn: &mut Connection) -> Result<(i64, i64, bool), DbError> {
     if version < 1 {
         tx.execute_batch(MIGRATION_V1_SQL)?;
         tx.execute(
-            "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+            "INSERT INTO schema_meta (key, value) VALUES (?1, '1')
              ON CONFLICT(key) DO NOTHING;",
+            params![WRITE_FLOOR_KEY],
+        )?;
+        tx.pragma_update(None, "user_version", 1i64)?;
+        version = 1;
+    }
+
+    if version < 2 {
+        tx.execute_batch(MIGRATION_V2_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
             params![WRITE_FLOOR_KEY, SUPPORTED_SCHEMA_VERSION.to_string()],
         )?;
         tx.pragma_update(None, "user_version", SUPPORTED_SCHEMA_VERSION)?;
@@ -354,6 +365,8 @@ mod tests {
             "item_events",
             "item_links",
             "proactive_runs",
+            "curiosity_items",
+            "exploration_runs",
         ];
         for table in expected {
             let count: i64 = db
@@ -368,9 +381,83 @@ mod tests {
         }
 
         let info = StateDb::inspect_read_only(&db_path).unwrap().unwrap();
-        assert_eq!(info.user_version, 1);
-        assert_eq!(info.write_floor, Some(1));
+        assert_eq!(info.user_version, 2);
+        assert_eq!(info.write_floor, Some(2));
         assert!(info.writable);
+    }
+
+    #[test]
+    fn migration_v1_to_v2_preserves_existing_rows_and_bumps_write_floor() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("legacy-v1.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, '1');",
+                params![WRITE_FLOOR_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (title, done_means, status, version, created_at_ms, updated_at_ms)
+                 VALUES ('Legacy item', 'kept intact', 'planned', 1, 100, 100);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO traces (created_at_ms, source, status, truncated)
+                 VALUES (100, 'proxy', 'ok', 0);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO proactive_runs (job_name, scheduled_for_ms, state, quiet, created_at_ms)
+                 VALUES ('brief', 100, 'completed', 0, 100);",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 1i64).unwrap();
+        }
+
+        let mut db = StateDb::open(&db_path).unwrap();
+        assert_eq!(db.user_version(), 2);
+        assert_eq!(db.write_floor(), 2);
+        assert!(!db.is_read_only());
+
+        let items = db
+            .list_items(crate::items::ListItemsFilter {
+                include_all: true,
+                status: None,
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Legacy item");
+
+        let trace_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM traces;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(trace_count, 1);
+
+        let proactive_count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM proactive_runs;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(proactive_count, 1);
+
+        let added = db
+            .curiosity_add(crate::curiosity::AddCuriosityRequest {
+                topic: "Post-migration check".to_owned(),
+                question: "Does v2 work after upgrade?".to_owned(),
+                domain: crate::curiosity::CuriosityDomain::AiTech,
+                source_kind: crate::curiosity::CuriositySourceKind::Owner,
+                source_url: None,
+                priority: Some(70),
+                notes: None,
+            })
+            .unwrap();
+        assert!(!added.deduplicated);
+        assert_eq!(db.curiosity_count_by_status(crate::curiosity::CuriosityStatus::Queued).unwrap(), 1);
     }
 
     #[test]
@@ -425,7 +512,7 @@ mod tests {
             err,
             DbError::SchemaWriteFloorTooNew {
                 db_write_floor: 99,
-                supported_version: 1
+                supported_version: SUPPORTED_SCHEMA_VERSION
             }
         ));
     }

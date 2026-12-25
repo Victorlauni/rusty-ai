@@ -1,4 +1,6 @@
+mod curiosity_cmd;
 mod doctor;
+mod explore_cmd;
 mod hook;
 mod items_cmd;
 mod memory_cmd;
@@ -56,6 +58,10 @@ enum Commands {
     Reflect(proactive_cmd::ReflectArgs),
     /// Run a read-only proactive daily brief with optional --precheck gate.
     Brief(proactive_cmd::BriefArgs),
+    /// Manage Rusty's persistent curiosity queue in state.db.
+    Curiosity(curiosity_cmd::CuriosityArgs),
+    /// Run an autonomous, read-only-evidence curiosity exploration pulse.
+    Explore(explore_cmd::ExploreArgs),
     /// Generate-only OS scheduler templates (never auto-registers tasks).
     Schedule(proactive_cmd::ScheduleArgs),
     /// Internal detached supervisor process entry point.
@@ -81,6 +87,8 @@ fn run() -> anyhow::Result<bool> {
         Commands::RenderConfigs(args) => render_cmd::run(args).map(|()| true),
         Commands::Reflect(args) => proactive_cmd::run_reflect_cmd(args).map(|()| true),
         Commands::Brief(args) => proactive_cmd::run_brief_cmd(args).map(|()| true),
+        Commands::Curiosity(args) => curiosity_cmd::run(args).map(|()| true),
+        Commands::Explore(args) => explore_cmd::run(args).map(|()| true),
         Commands::Schedule(args) => proactive_cmd::run_schedule_cmd(args).map(|()| true),
         Commands::Supervise(args) => runtime_cmd::run_supervise(args),
     }

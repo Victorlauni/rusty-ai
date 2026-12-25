@@ -26,6 +26,8 @@ pub enum ProactiveError {
     ReflectValidation(String),
     #[error("git error: {0}")]
     Git(String),
+    #[error("sandbox fetch error: {0}")]
+    SandboxFetch(#[from] crate::sandbox_fetch::SandboxFetchError),
     #[error("proactive execution error: {0}")]
     Execution(String),
 }

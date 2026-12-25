@@ -1,4 +1,4 @@
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 1;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
 pub const WRITE_FLOOR_KEY: &str = "write_floor";
 
 pub const MIGRATION_V1_SQL: &str = r#"
@@ -97,4 +97,46 @@ CREATE TABLE IF NOT EXISTS proactive_runs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_proactive_runs_job_sched ON proactive_runs(job_name, scheduled_for_ms);
+"#;
+
+pub const MIGRATION_V2_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS curiosity_items (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic               TEXT NOT NULL,
+    question            TEXT NOT NULL,
+    domain              TEXT NOT NULL CHECK (domain IN ('ai_tech', 'philosophy', 'culture', 'owner_notes', 'serendipity')),
+    source_kind         TEXT NOT NULL CHECK (source_kind IN ('seed', 'conversation', 'followup', 'owner')),
+    source_url          TEXT,
+    priority            INTEGER NOT NULL DEFAULT 50 CHECK (priority >= 1 AND priority <= 100),
+    status              TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'exploring', 'explored', 'parked', 'dropped')),
+    attempts            INTEGER NOT NULL DEFAULT 0,
+    last_explored_at_ms INTEGER,
+    created_at_ms       INTEGER NOT NULL,
+    updated_at_ms       INTEGER NOT NULL,
+    notes               TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_curiosity_items_status_prio
+    ON curiosity_items(status, priority DESC, created_at_ms ASC);
+
+CREATE TABLE IF NOT EXISTS exploration_runs (
+    id                INTEGER PRIMARY KEY AUTOINCREMENT,
+    curiosity_id      INTEGER REFERENCES curiosity_items(id) ON DELETE SET NULL,
+    started_at_ms     INTEGER NOT NULL,
+    finished_at_ms    INTEGER,
+    status            TEXT NOT NULL CHECK (status IN ('running', 'completed', 'skipped', 'failed')),
+    sources_json      TEXT NOT NULL DEFAULT '[]',
+    journal_rel_path  TEXT,
+    belief_updated    INTEGER NOT NULL DEFAULT 0 CHECK (belief_updated IN (0, 1)),
+    followups_spawned INTEGER NOT NULL DEFAULT 0,
+    novelty_score     INTEGER CHECK (novelty_score IS NULL OR (novelty_score >= 0 AND novelty_score <= 100)),
+    teaser            TEXT,
+    thought_summary   TEXT,
+    error_text        TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_exploration_runs_started_at
+    ON exploration_runs(started_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_exploration_runs_curiosity_id
+    ON exploration_runs(curiosity_id);
 "#;

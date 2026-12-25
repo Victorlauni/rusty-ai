@@ -934,7 +934,7 @@ mod tests {
             ins_err,
             DbError::SchemaWriteFloorTooNew {
                 db_write_floor: 99,
-                supported_version: 1
+                supported_version: crate::schema::SUPPORTED_SCHEMA_VERSION
             }
         ));
         let tag_err = ro_db
@@ -949,7 +949,7 @@ mod tests {
             tag_err,
             DbError::SchemaWriteFloorTooNew {
                 db_write_floor: 99,
-                supported_version: 1
+                supported_version: crate::schema::SUPPORTED_SCHEMA_VERSION
             }
         ));
     }

@@ -19,6 +19,7 @@ pub enum ChunkKind {
     Belief,
     Fact,
     Episode,
+    Exploration,
     #[default]
     Note,
 }
@@ -31,6 +32,7 @@ impl ChunkKind {
             Self::Belief => "belief",
             Self::Fact => "fact",
             Self::Episode => "episode",
+            Self::Exploration => "exploration",
             Self::Note => "note",
         }
     }
@@ -46,9 +48,10 @@ impl FromStr for ChunkKind {
             "belief" | "beliefs" => Ok(Self::Belief),
             "fact" | "facts" | "memory" => Ok(Self::Fact),
             "episode" | "episodes" => Ok(Self::Episode),
+            "exploration" | "explorations" => Ok(Self::Exploration),
             "note" | "notes" => Ok(Self::Note),
             other => Err(MemoryError::InvalidArgument(format!(
-                "invalid chunk kind '{other}' (expected soul, values, belief, fact, episode, or note)"
+                "invalid chunk kind '{other}' (expected soul, values, belief, fact, episode, exploration, or note)"
             ))),
         }
     }
@@ -69,6 +72,8 @@ pub fn classify_memory_path(rel_path: &str) -> ChunkKind {
         ChunkKind::Fact
     } else if lower.starts_with("episodes/") {
         ChunkKind::Episode
+    } else if lower.starts_with("explorations/") {
+        ChunkKind::Exploration
     } else {
         ChunkKind::Note
     }
@@ -887,6 +892,7 @@ mod tests {
         assert_eq!(classify_memory_path("MEMORY.md"), ChunkKind::Fact);
         assert_eq!(classify_memory_path("memory/benchmarks.md"), ChunkKind::Fact);
         assert_eq!(classify_memory_path("episodes/2026-12.md"), ChunkKind::Episode);
+        assert_eq!(classify_memory_path("explorations/2026-12-25-rabbit-hole.md"), ChunkKind::Exploration);
         assert_eq!(classify_memory_path("notes/hardware-profile.md"), ChunkKind::Note);
         assert_eq!(classify_memory_path("archive.md"), ChunkKind::Note);
     }

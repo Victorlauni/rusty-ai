@@ -81,6 +81,7 @@ UPDATE memory_chunks SET kind = CASE
     WHEN lower(rel_path) = 'beliefs.md' THEN 'belief'
     WHEN lower(rel_path) = 'memory.md' OR lower(rel_path) LIKE 'memory/%' THEN 'fact'
     WHEN lower(rel_path) LIKE 'episodes/%' THEN 'episode'
+    WHEN lower(rel_path) LIKE 'explorations/%' THEN 'exploration'
     ELSE 'note'
 END;
 CREATE INDEX IF NOT EXISTS idx_memory_chunks_kind ON memory_chunks(kind);
@@ -964,6 +965,7 @@ mod tests {
     fn indexes_living_mind_files_with_chunk_kinds_and_filters() {
         let mem = TempDir::new().unwrap();
         fs::create_dir_all(mem.path().join("episodes")).unwrap();
+        fs::create_dir_all(mem.path().join("explorations")).unwrap();
         fs::create_dir_all(mem.path().join("memory")).unwrap();
         fs::create_dir_all(mem.path().join("notes")).unwrap();
 
@@ -976,16 +978,21 @@ mod tests {
             "# Ep\n\n## 2026-12-24 — Genesis\nQuantum phoenix episode entry.\n",
         )
         .unwrap();
+        fs::write(
+            mem.path().join("explorations/2026-12-25-test.md"),
+            "# Exploration\n\nQuantum phoenix exploration note.\n",
+        )
+        .unwrap();
         fs::write(mem.path().join("memory/topic.md"), "# Topic\n\nQuantum phoenix topic fact.\n").unwrap();
         fs::write(mem.path().join("notes/misc.md"), "# Misc\n\nQuantum phoenix note.\n").unwrap();
 
         let emb = HashEmbedder::default();
         let mut idx = MemoryIndex::open_in_memory().unwrap();
         let rep = idx.reindex(mem.path(), &emb, false).unwrap();
-        assert_eq!(rep.files_updated, 7);
+        assert_eq!(rep.files_updated, 8);
 
         let all = idx.search("quantum phoenix", 10, SearchMode::Hybrid, &emb).unwrap();
-        assert_eq!(all.hits.len(), 7);
+        assert_eq!(all.hits.len(), 8);
         let kinds: HashSet<ChunkKind> = all.hits.iter().map(|h| h.kind).collect();
         for expected in [
             ChunkKind::Soul,
@@ -993,6 +1000,7 @@ mod tests {
             ChunkKind::Belief,
             ChunkKind::Fact,
             ChunkKind::Episode,
+            ChunkKind::Exploration,
             ChunkKind::Note,
         ] {
             assert!(kinds.contains(&expected), "missing chunk kind {expected:?}");
@@ -1004,6 +1012,13 @@ mod tests {
         assert_eq!(ep_only.hits.len(), 1);
         assert_eq!(ep_only.hits[0].rel_path, "episodes/2026-12.md");
         assert_eq!(ep_only.hits[0].kind, ChunkKind::Episode);
+
+        let exp_only = idx
+            .search_with_kind("quantum phoenix", 10, SearchMode::Hybrid, Some(ChunkKind::Exploration), &emb)
+            .unwrap();
+        assert_eq!(exp_only.hits.len(), 1);
+        assert_eq!(exp_only.hits[0].rel_path, "explorations/2026-12-25-test.md");
+        assert_eq!(exp_only.hits[0].kind, ChunkKind::Exploration);
     }
 
     #[test]

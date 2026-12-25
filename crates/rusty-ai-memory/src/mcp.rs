@@ -8,7 +8,10 @@ use crate::ops::{
     ProposeNoteRequest, RecordEpisodeRequest, UpdateMindStateRequest,
 };
 use rusty_ai_core::secrets::scan_text_strict;
-use rusty_ai_db::{AddItemRequest, ItemQuestion, ItemStatus, SetItemRequest, StateDb};
+use rusty_ai_db::{
+    validate_http_url, AddCuriosityRequest, AddItemRequest, CuriosityDomain, CuriositySourceKind,
+    CuriosityStatus, ItemQuestion, ItemStatus, ListCuriositiesFilter, SetItemRequest, StateDb,
+};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -75,7 +78,7 @@ pub fn tool_definitions() -> Value {
                     "query": { "type": "string", "description": "Natural language or keyword query." },
                     "top_k": { "type": "integer", "minimum": 1, "maximum": 50, "default": 5 },
                     "mode": { "type": "string", "enum": ["hybrid", "fts", "vec"], "default": "hybrid" },
-                    "kind": { "type": "string", "enum": ["soul", "values", "belief", "fact", "episode", "note"], "description": "Optional chunk kind filter." }
+                    "kind": { "type": "string", "enum": ["soul", "values", "belief", "fact", "episode", "exploration", "note"], "description": "Optional chunk kind filter." }
                 },
                 "required": ["query"]
             }
@@ -186,6 +189,32 @@ pub fn tool_definitions() -> Value {
                     "recommended": { "type": "integer", "minimum": 0 }
                 },
                 "required": ["title", "comment", "ask"]
+            }
+        },
+        {
+            "name": "curiosity_add",
+            "description": "Queue a new curiosity rabbit-hole item in state.db (deduped, secret-scanned, http/https URL validated).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "topic": { "type": "string", "description": "Short topic label." },
+                    "question": { "type": "string", "description": "What Rusty wants to explore or learn." },
+                    "domain": { "type": "string", "enum": ["ai_tech", "philosophy", "culture", "owner_notes", "serendipity"], "default": "serendipity" },
+                    "priority": { "type": "integer", "minimum": 1, "maximum": 100, "default": 50 },
+                    "source_url": { "type": "string", "description": "Optional public http:// or https:// starting URL." }
+                },
+                "required": ["topic", "question"]
+            }
+        },
+        {
+            "name": "curiosity_list",
+            "description": "Inspect queued, exploring, explored, parked, or dropped curiosity items from state.db (read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": { "type": "string", "enum": ["queued", "exploring", "explored", "parked", "dropped", "all"], "default": "all" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+                }
             }
         }
     ])
@@ -533,6 +562,102 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
             };
             text_result(serde_json::to_value(updated).unwrap_or(Value::Null), false)
         }
+        "curiosity_add" => {
+            let Some(db_path) = ctx.state_db.as_deref() else {
+                return err_result("state.db path is not configured for curiosity_add");
+            };
+            let topic = args
+                .get("topic")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            if topic.is_empty() || question.is_empty() {
+                return err_result("topic and question are required");
+            }
+            let domain_raw = args
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or("serendipity");
+            let domain = match CuriosityDomain::from_str(domain_raw) {
+                Ok(d) => d,
+                Err(e) => return err_result(e.to_string()),
+            };
+            let priority = args.get("priority").and_then(Value::as_i64);
+            let source_url = match args.get("source_url").and_then(Value::as_str) {
+                Some(raw) if !raw.trim().is_empty() => match validate_http_url(raw) {
+                    Ok(u) => Some(u),
+                    Err(e) => return err_result(e.to_string()),
+                },
+                _ => None,
+            };
+            for (field, value) in [
+                ("topic", topic.as_str()),
+                ("question", question.as_str()),
+                ("source_url", source_url.as_deref().unwrap_or("")),
+            ] {
+                if !value.is_empty() {
+                    if let Some(hit) = scan_text_strict(value).into_iter().next() {
+                        return err_result(format!(
+                            "secret pattern detected in {field} ({}); refusing to queue curiosity",
+                            hit.rule_id
+                        ));
+                    }
+                }
+            }
+            let mut db = match StateDb::open(db_path) {
+                Ok(d) => d,
+                Err(e) => return err_result(e.to_string()),
+            };
+            match db.curiosity_add(AddCuriosityRequest {
+                topic,
+                question,
+                domain,
+                source_kind: CuriositySourceKind::Conversation,
+                source_url,
+                priority,
+                notes: None,
+            }) {
+                Ok(res) => text_result(
+                    json!({ "item": res.item, "deduplicated": res.deduplicated }),
+                    false,
+                ),
+                Err(e) => err_result(e.to_string()),
+            }
+        }
+        "curiosity_list" => {
+            let Some(db_path) = ctx.state_db.as_deref() else {
+                return err_result("state.db path is not configured for curiosity_list");
+            };
+            let status = match args.get("status").and_then(Value::as_str) {
+                None => None,
+                Some(raw) if raw.trim().is_empty() || raw.trim().eq_ignore_ascii_case("all") => None,
+                Some(raw) => match CuriosityStatus::from_str(raw) {
+                    Ok(s) => Some(s),
+                    Err(e) => return err_result(e.to_string()),
+                },
+            };
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|v| v.clamp(1, 100) as usize)
+                .unwrap_or(25);
+            let items = match StateDb::open_read_only_if_exists(db_path) {
+                Ok(Some(db)) => match db.curiosity_list(ListCuriositiesFilter { status, limit }) {
+                    Ok(list) => list,
+                    Err(e) => return err_result(e.to_string()),
+                },
+                Ok(None) => Vec::new(),
+                Err(e) => return err_result(e.to_string()),
+            };
+            text_result(json!({ "items": items, "count": items.len() }), false)
+        }
         other => err_result(format!("unknown tool: {other}")),
     }
 }
@@ -682,5 +807,92 @@ mod tests {
         let e1 = ctx.resolve_embedder().unwrap();
         let e2 = ctx.resolve_embedder().unwrap();
         assert!(Arc::ptr_eq(&e1, &e2));
+    }
+
+    #[test]
+    fn curiosity_tools_reject_secrets_and_bad_urls_without_creating_db() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.db");
+        let ctx = McpContext::new(
+            tmp.path().to_path_buf(),
+            tmp.path().join("memory-index.db"),
+            Some(state_db.clone()),
+            EmbedderSelection::default(),
+        );
+
+        let fake_tok = ["sk", "-", "ant", "-", "curiositySecretABCDEFGHIJKL"].concat();
+        let secret_res = dispatch_tool_call(
+            "curiosity_add",
+            &json!({
+                "topic": "Token check",
+                "question": format!("See {fake_tok} # suiai:allow-secret-example")
+            }),
+            &ctx,
+        );
+        assert_eq!(secret_res["isError"], true);
+        assert!(secret_res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("secret pattern detected"));
+        assert!(!state_db.exists());
+
+        for bad_url in ["file:///etc/passwd", "ftp://example.com/feed", "http://user:pass@example.com/"] {
+            let bad = dispatch_tool_call(
+                "curiosity_add",
+                &json!({
+                    "topic": "Bad URL",
+                    "question": "Blocked?",
+                    "source_url": bad_url
+                }),
+                &ctx,
+            );
+            assert_eq!(bad["isError"], true, "expected error for {bad_url}");
+            assert!(!state_db.exists());
+        }
+
+        // curiosity_list on absent DB succeeds read-only without creating state.db.
+        let empty = dispatch_tool_call("curiosity_list", &json!({}), &ctx);
+        assert_eq!(empty["isError"], false);
+        let empty_payload: Value =
+            serde_json::from_str(empty["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(empty_payload["count"], 0);
+        assert!(!state_db.exists());
+
+        // Valid add + dedup + list round-trip.
+        let added = dispatch_tool_call(
+            "curiosity_add",
+            &json!({
+                "topic": "Spiking Nets",
+                "question": "How energy-efficient are they?",
+                "domain": "ai_tech",
+                "priority": 72,
+                "source_url": "https://example.com/spiking"
+            }),
+            &ctx,
+        );
+        assert_eq!(added["isError"], false);
+        let added_payload: Value =
+            serde_json::from_str(added["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(added_payload["deduplicated"], false);
+        assert_eq!(added_payload["item"]["source_kind"], "conversation");
+
+        let dup = dispatch_tool_call(
+            "curiosity_add",
+            &json!({
+                "topic": "spiking  nets",
+                "question": "Same topic?"
+            }),
+            &ctx,
+        );
+        assert_eq!(dup["isError"], false);
+        let dup_payload: Value =
+            serde_json::from_str(dup["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dup_payload["deduplicated"], true);
+
+        let listed = dispatch_tool_call("curiosity_list", &json!({ "status": "queued" }), &ctx);
+        assert_eq!(listed["isError"], false);
+        let listed_payload: Value =
+            serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(listed_payload["count"], 1);
     }
 }
