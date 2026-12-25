@@ -43,6 +43,27 @@ impl StateDb {
         }))
     }
 
+    /// Open an existing SQLite database strictly read-only without ever creating
+    /// files or directories. Returns `Ok(None)` if `path` does not exist.
+    pub fn open_read_only_if_exists(path: &Path) -> Result<Option<Self>, DbError> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        let user_version = read_user_version(&conn)?;
+        let write_floor = read_write_floor(&conn)?.unwrap_or(user_version);
+        Ok(Some(Self {
+            conn,
+            path: Some(path.to_path_buf()),
+            user_version,
+            write_floor,
+            read_only_due_to_floor: true,
+        }))
+    }
+
     pub fn open(path: &Path) -> Result<Self, DbError> {
         // Probe existing non-empty database read-only first so we never mutate
         // or rewrite a database whose write_floor exceeds our supported schema.
@@ -263,8 +284,44 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("data").join("state.db");
         assert!(StateDb::inspect_read_only(&db_path).unwrap().is_none());
+        assert!(StateDb::open_read_only_if_exists(&db_path).unwrap().is_none());
         assert!(!db_path.exists());
         assert!(!temp.path().join("data").exists());
+    }
+
+    #[test]
+    fn open_read_only_if_exists_reads_without_allowing_writes() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("state.db");
+        {
+            let mut rw = StateDb::open(&db_path).unwrap();
+            rw.add_item(crate::items::AddItemRequest {
+                title: "ro check item".to_owned(),
+                done_means: None,
+                status: crate::items::ItemStatus::Planned,
+                actor: "test".to_owned(),
+            })
+            .unwrap();
+        }
+        let mut ro = StateDb::open_read_only_if_exists(&db_path)
+            .unwrap()
+            .expect("existing db should open read-only");
+        assert!(ro.is_read_only());
+        let listed = ro
+            .list_items(crate::items::ListItemsFilter {
+                include_all: true,
+                status: None,
+            })
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(ro
+            .add_item(crate::items::AddItemRequest {
+                title: "blocked".to_owned(),
+                done_means: None,
+                status: crate::items::ItemStatus::Planned,
+                actor: "test".to_owned(),
+            })
+            .is_err());
     }
 
     #[test]

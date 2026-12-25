@@ -1,6 +1,7 @@
 use anyhow::Context;
 use clap::{Args, Subcommand};
 use rusty_ai_core::config::{display_path, EnvStore, WorkspacePaths};
+use rusty_ai_core::secrets::redact_secret_like;
 use rusty_ai_db::{
     ExportFormat, ExportTracesRequest, ListTracesFilter, StateDb, TagTraceRequest, TraceTagKind,
 };
@@ -234,12 +235,34 @@ pub fn run(args: TraceArgs) -> anyhow::Result<()> {
                         .with_context(|| format!("failed to read {}", display_path(&path)))?,
                 ),
                 None => t.edited_response,
-            };
+            }
+            .map(|text| {
+                let res = redact_secret_like(&text);
+                if res.redaction_count > 0 {
+                    eprintln!(
+                        "WARN: Redacted {} secret pattern(s) from edited_response before persisting tag ({}).",
+                        res.redaction_count,
+                        res.rule_ids.join(", ")
+                    );
+                }
+                res.redacted_text
+            });
+            let note = t.note.map(|text| {
+                let res = redact_secret_like(&text);
+                if res.redaction_count > 0 {
+                    eprintln!(
+                        "WARN: Redacted {} secret pattern(s) from note before persisting tag ({}).",
+                        res.redaction_count,
+                        res.rule_ids.join(", ")
+                    );
+                }
+                res.redacted_text
+            });
             let created = db.tag_trace(TagTraceRequest {
                 trace_id: id,
                 tag: kind,
                 edited_response,
-                note: t.note,
+                note,
             })?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&created)?);

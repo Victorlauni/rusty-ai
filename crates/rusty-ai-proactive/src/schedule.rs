@@ -72,10 +72,17 @@ fn clean_path_str(path: &Path, use_windows_sep: bool) -> String {
 }
 
 fn systemd_quote(s: &str) -> String {
-    if s.contains(' ') || s.contains('\t') {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+    let escaped_pct = s.replace('%', "%%");
+    if escaped_pct
+        .chars()
+        .any(|c| matches!(c, ' ' | '\t' | '"' | '\\' | '%'))
+    {
+        format!(
+            "\"{}\"",
+            escaped_pct.replace('\\', "\\\\").replace('"', "\\\"")
+        )
     } else {
-        s.to_owned()
+        escaped_pct
     }
 }
 
@@ -200,7 +207,7 @@ fn render_windows_task_xml(description: &str, start_time: &str, binary: &str, ar
     let dir = xml_escape(work_dir);
     format!(
         "\
-<?xml version=\"1.0\" encoding=\"UTF-16\"?>
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">
   <RegistrationInfo>
     <Description>{desc}</Description>
@@ -363,9 +370,20 @@ mod tests {
         );
         assert!(win.generate_only);
         assert_eq!(win.files.len(), 2);
+        assert!(win.files[0].content.contains("encoding=\"UTF-8\""));
+        assert!(win.files[1].content.contains("encoding=\"UTF-8\""));
         assert!(win.files[0].content.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(win.files[0].content.contains("<WakeToRun>false</WakeToRun>"));
         assert!(win.commands.iter().any(|c| c.contains("schtasks /Create")));
+
+        // systemd_quote escapes %, quotes, and backslashes safely.
+        let special = render_schedules(
+            ScheduleOs::Linux,
+            Path::new("/opt/100% safe/\"rusty\"/rusty-ai"),
+            Path::new("/home/user/ws"),
+        );
+        assert!(special.files[0].content.contains("100%% safe"));
+        assert!(special.files[0].content.contains("\\\"rusty\\\""));
 
         let mac = render_schedules(ScheduleOs::Macos, bin, root);
         assert!(mac.generate_only);

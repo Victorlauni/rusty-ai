@@ -1,6 +1,6 @@
 use crate::catchup::{recover_and_claim, DEFAULT_GRACE_WINDOW_MS};
 use crate::error::ProactiveError;
-use rusty_ai_core::secrets::{redact_secret_like, scan_added_lines, AddedLine};
+use rusty_ai_core::secrets::{redact_secret_like, scan_text_strict};
 use rusty_ai_core::text::fence_untrusted;
 use rusty_ai_db::{
     AddItemRequest, CreateProactiveRunRequest, ItemQuestion, ItemStatus, LinkItemRequest,
@@ -8,7 +8,8 @@ use rusty_ai_db::{
 };
 use rusty_ai_memory::{
     extract_transient_status_lines, has_imperative_keyword, has_typed_owner_prefix,
-    migrate_transient_status_lines, protection_reason, sha256_hex, write_lf_atomic, FenceState,
+    is_heading_line as is_markdown_heading_line, migrate_transient_status_lines, protection_reason,
+    sha256_hex, write_lf_atomic, FenceState,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -269,16 +270,7 @@ fn sanitize_demote_topic(raw: &str) -> Result<String, ProactiveError> {
 }
 
 fn ensure_no_secrets(label: &str, text: &str) -> Result<(), ProactiveError> {
-    let lines: Vec<AddedLine> = text
-        .lines()
-        .enumerate()
-        .map(|(i, l)| AddedLine {
-            file: Some(label.to_owned()),
-            line_number: i + 1,
-            content: l.to_owned(),
-        })
-        .collect();
-    if let Some(hit) = scan_added_lines(&lines).into_iter().next() {
+    if let Some(hit) = scan_text_strict(text).into_iter().next() {
         return Err(ProactiveError::ReflectValidation(format!(
             "secret pattern detected in {label} ({})",
             hit.rule_id
@@ -288,13 +280,7 @@ fn ensure_no_secrets(label: &str, text: &str) -> Result<(), ProactiveError> {
 }
 
 fn is_heading_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
-    (1..=6).contains(&hashes)
-        && trimmed[hashes..]
-            .chars()
-            .next()
-            .is_some_and(|c| c == ' ' || c == '\t')
+    is_markdown_heading_line(line).is_some()
 }
 
 /// Strictly validate EVERY op in a reflection plan before mutating any file.
@@ -429,6 +415,17 @@ pub fn validate_reflect_plan(
                 {
                     return Err(ProactiveError::ReflectValidation(
                         "merge replacement must be a single non-empty line".to_owned(),
+                    ));
+                }
+                if FenceState::new().step(rep_clean) {
+                    return Err(ProactiveError::ReflectValidation(
+                        "merge replacement must not introduce a fenced code block delimiter"
+                            .to_owned(),
+                    ));
+                }
+                if is_heading_line(rep_clean) {
+                    return Err(ProactiveError::ReflectValidation(
+                        "merge replacement must not introduce a markdown heading".to_owned(),
                     ));
                 }
                 let mut target_nums = Vec::with_capacity(targets.len());
@@ -807,7 +804,9 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
             cfg.memory_dir.display()
         )));
     }
-    let original_memory = fs::read_to_string(&memory_path)?.replace("\r\n", "\n");
+    let original_bytes = fs::read(&memory_path)?;
+    let original_sha = sha256_hex(&original_bytes);
+    let original_memory = String::from_utf8_lossy(&original_bytes).replace("\r\n", "\n");
 
     // 1. Deterministic zero-LLM status-line migration preview (no disk mutation yet).
     let extraction = extract_transient_status_lines(&original_memory);
@@ -825,20 +824,24 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
     let traces_inspected = traces.len();
     let traces_block = format_bounded_traces(&traces);
 
-    // Live mode tracks run state in proactive_runs.
+    // Live mode tracks run state in proactive_runs, reusing a claimed pending slot if present.
     let mut run_id: Option<i64> = None;
     if !cfg.dry_run {
         let mut db = StateDb::open(&cfg.state_db)?;
         let now = now_ms();
-        let _ = recover_and_claim(&mut db, "reflect", now, DEFAULT_GRACE_WINDOW_MS, Vec::new())?;
-        let created = db.create_proactive_run(CreateProactiveRunRequest {
-            job_name: "reflect".to_owned(),
-            scheduled_for_ms: now,
-            initial_state: ProactiveRunState::Dispatching,
-            summary: Some(format!("reflect date={}", cfg.date.format())),
-            created_at_ms: Some(now),
-        })?;
-        run_id = Some(created.id);
+        let decision = recover_and_claim(&mut db, "reflect", now, DEFAULT_GRACE_WINDOW_MS, Vec::new())?;
+        if let Some(claimed) = decision.claimed_run {
+            run_id = Some(claimed.id);
+        } else {
+            let created = db.create_proactive_run(CreateProactiveRunRequest {
+                job_name: "reflect".to_owned(),
+                scheduled_for_ms: now,
+                initial_state: ProactiveRunState::Dispatching,
+                summary: Some(format!("reflect date={}", cfg.date.format())),
+                created_at_ms: Some(now),
+            })?;
+            run_id = Some(created.id);
+        }
     }
 
     let messages = build_reflect_messages(cfg.date, &numbered, &traces_block);
@@ -952,6 +955,16 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
             return Err(err);
         }
     };
+
+    // Fail closed if MEMORY.md changed concurrently or differs on an existing reflection branch.
+    let branch_memory_sha = sha256_hex(&fs::read(&memory_path)?);
+    if branch_memory_sha != original_sha {
+        let msg = format!(
+            "CAS conflict on MEMORY.md after branch checkout '{active_branch}' (expected {original_sha}, actual {branch_memory_sha})"
+        );
+        mark_run_failed(&cfg.state_db, run_id, &msg);
+        return Err(ProactiveError::ReflectValidation(msg));
+    }
 
     // 4. Apply deterministic status-line migration (writes journal/YYYY-MM.md first, then MEMORY.md).
     if !extraction.extracted_lines.is_empty() {
@@ -1221,6 +1234,44 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("secret"));
+
+        // 4b. Opt-out markers MUST NOT bypass strict secret scanning in reflect plans.
+        for marker in [
+            "# suiai:allow-secret-example",
+            "# rusty-ai:allow-secret-example",
+        ] {
+            let optout_secret = ReflectPlan {
+                summary: "ok".to_owned(),
+                ops: vec![ReflectOp::Merge {
+                    targets: vec![ref_for(md, 9), ref_for(md, 10)],
+                    replacement: format!("- 2026-12-01 token={fake_tok} {marker}"),
+                    reason: "try bypass".to_owned(),
+                }],
+            };
+            assert!(
+                validate_reflect_plan(md, &optout_secret)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("secret"),
+                "opt-out marker {marker} should not bypass reflect secret check"
+            );
+        }
+
+        // 4c. Fence and heading injection in Merge.replacement must be rejected.
+        for bad_rep in ["```bash", "~~~", "## Injected heading", "   # Top heading"] {
+            let inj = ReflectPlan {
+                summary: "inject".to_owned(),
+                ops: vec![ReflectOp::Merge {
+                    targets: vec![ref_for(md, 9), ref_for(md, 10)],
+                    replacement: bad_rep.to_owned(),
+                    reason: "try".to_owned(),
+                }],
+            };
+            assert!(
+                validate_reflect_plan(md, &inj).is_err(),
+                "expected rejection for Merge.replacement={bad_rep:?}"
+            );
+        }
 
         // 5. Duplicate line target rejected
         let dup = ReflectPlan {

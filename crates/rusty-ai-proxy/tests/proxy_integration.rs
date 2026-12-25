@@ -467,3 +467,70 @@ async fn captures_reasoning_content_non_streaming_and_sse_with_redaction() {
         Some("<think>Step 1. Step 2.</think>\nFinal answer.")
     );
 }
+
+#[tokio::test]
+async fn redacts_multiline_pem_blocks_and_boundary_secrets_in_traces() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let rsa_begin = ["-----BEGIN ", "RSA ", "PRIVATE KEY-----"].concat();
+    let rsa_end = ["-----END ", "RSA ", "PRIVATE KEY-----"].concat();
+    let enc_begin = ["-----BEGIN ", "ENCRYPTED ", "PRIVATE KEY-----"].concat();
+    let enc_end = ["-----END ", "ENCRYPTED ", "PRIVATE KEY-----"].concat();
+    let b64_line = "MIIEowIBAAKCAQEAsecretPEMbodyLine123456";
+    let pem_resp = format!("{enc_begin}\n{b64_line}\n{enc_end}");
+    let shutdown_token = "tok-pem-shutdown-789".to_owned();
+
+    let (upstream_url, mock_handle) = spawn_mock_upstream(pem_resp).await;
+    let mut cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        upstream_url,
+        db_path.clone(),
+    );
+    cfg.capture_limit_bytes = 128;
+    cfg.shutdown_token = Some(shutdown_token.clone());
+
+    let server = ProxyServer::bind(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr());
+    let proxy_task = tokio::spawn(async move { server.run_until_shutdown().await });
+    let client = reqwest::Client::new();
+
+    let req_pem = format!("{rsa_begin}\n{b64_line}\n{rsa_end}");
+    let resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "mock-qwen",
+            "messages": [{ "role": "user", "content": format!("ECHO_SECRET {req_pem}") }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tid = resp
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = resp.text().await.unwrap();
+
+    let stop = client
+        .post(format!("{base}/_internal/shutdown"))
+        .header("Authorization", format!("Bearer {shutdown_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status(), StatusCode::OK);
+    let _ = proxy_task.await.unwrap().unwrap();
+    mock_handle.abort();
+
+    let db = StateDb::open(&db_path).unwrap();
+    let trace_id = db.resolve_trace_id(&tid).unwrap();
+    let detail = db.get_trace(trace_id).unwrap();
+    let req_saved = detail.trace.request_json.unwrap();
+    let resp_saved = detail.trace.response_text.unwrap();
+    assert!(!req_saved.contains(b64_line), "PEM body leaked in request: {req_saved}");
+    assert!(!resp_saved.contains(b64_line), "PEM body leaked in response: {resp_saved}");
+    assert!(req_saved.contains("[REDACTED:private_key_block]"));
+    assert!(resp_saved.contains("[REDACTED:private_key_block]"));
+}

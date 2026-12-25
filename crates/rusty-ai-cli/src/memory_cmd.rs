@@ -170,12 +170,7 @@ pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
         .or_else(|| ws.as_ref().map(|p| p.memory_index_db.clone()))
         .context("could not determine --index-db")?;
 
-    let ctx = McpContext {
-        memory_dir,
-        index_db,
-        state_db,
-        embedder,
-    };
+    let ctx = McpContext::new(memory_dir, index_db, state_db, embedder);
     run_mcp_stdio(&ctx)?;
     Ok(())
 }

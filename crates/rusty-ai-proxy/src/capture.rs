@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_CAPTURE_LIMIT_BYTES: usize = 64 * 1024;
 const MAX_SSE_LINE_BUFFER_BYTES: usize = 256 * 1024;
+const REDACTION_OVERHANG_BYTES: usize = 8 * 1024;
 
 /// UTF-8-safe bounded floor char boundary helper (stable on rustc 1.84).
 pub fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -44,6 +45,15 @@ impl BoundedCapture {
             cap.push_str(&prefix);
             cap.truncated = true;
         }
+        cap
+    }
+
+    /// Redact secrets on the FULL payload BEFORE truncating to `limit_bytes`
+    /// so secrets straddling the truncation boundary cannot be bisected.
+    pub fn from_redacted_bytes(bytes: &[u8], limit_bytes: usize) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let redacted = redact_secret_like(&text).redacted_text;
+        let cap = Self::from_bytes(redacted.as_bytes(), limit_bytes);
         cap
     }
 
@@ -115,19 +125,21 @@ pub fn combine_reasoning_and_content(
         (Some(c), Some(r)) => format!("<think>{r}</think>\n{c}"),
         (None, None) => return (None, already_truncated),
     };
-    let cap = BoundedCapture::from_bytes(combined.as_bytes(), limit_bytes);
+    let redacted = redact_secret_like(&combined).redacted_text;
+    let cap = BoundedCapture::from_bytes(redacted.as_bytes(), limit_bytes);
     let truncated = already_truncated || cap.truncated;
     (cap.into_non_empty(), truncated)
 }
 
 impl SseAccumulator {
     pub fn new(limit_bytes: usize) -> Self {
+        let buffer_cap = limit_bytes.saturating_add(REDACTION_OVERHANG_BYTES);
         Self {
             partial_line: Vec::new(),
             dropping_oversized_line: false,
             model: None,
-            content: BoundedCapture::new(limit_bytes),
-            reasoning: BoundedCapture::new(limit_bytes),
+            content: BoundedCapture::new(buffer_cap),
+            reasoning: BoundedCapture::new(buffer_cap),
             tool_calls: BTreeMap::new(),
             prompt_tokens: None,
             completion_tokens: None,
@@ -251,10 +263,11 @@ impl SseAccumulator {
                             entry.name = Some(name.to_owned());
                         }
                         if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                            if entry.arguments.len() + args.len() <= self.limit_bytes {
+                            let arg_cap = self.limit_bytes.saturating_add(REDACTION_OVERHANG_BYTES);
+                            if entry.arguments.len() + args.len() <= arg_cap {
                                 entry.arguments.push_str(args);
                             } else {
-                                let rem = self.limit_bytes.saturating_sub(entry.arguments.len());
+                                let rem = arg_cap.saturating_sub(entry.arguments.len());
                                 let end = floor_char_boundary(args, rem);
                                 entry.arguments.push_str(&args[..end]);
                                 self.tool_calls_truncated = true;
@@ -290,7 +303,7 @@ impl SseAccumulator {
             })
             .collect();
         let raw = serde_json::to_string(&arr).ok()?;
-        let cap = BoundedCapture::from_bytes(raw.as_bytes(), self.limit_bytes);
+        let cap = BoundedCapture::from_redacted_bytes(raw.as_bytes(), self.limit_bytes);
         if cap.truncated {
             self.tool_calls_truncated = true;
         }
@@ -346,7 +359,7 @@ pub fn parse_non_streaming_response(
             .and_then(|m| m.get("tool_calls"))
             .and_then(|tc| serde_json::to_string(tc).ok())
             .and_then(|raw| {
-                let cap = BoundedCapture::from_bytes(raw.as_bytes(), limit_bytes);
+                let cap = BoundedCapture::from_redacted_bytes(raw.as_bytes(), limit_bytes);
                 if cap.truncated {
                     truncated = true;
                 }
@@ -363,7 +376,7 @@ pub fn parse_non_streaming_response(
         };
     }
 
-    let cap = BoundedCapture::from_bytes(body, limit_bytes);
+    let cap = BoundedCapture::from_redacted_bytes(body, limit_bytes);
     let truncated = cap.truncated;
     ParsedNonStreamingResponse {
         model: None,
@@ -523,5 +536,18 @@ mod tests {
         let (text2, trunc2) = both.take_response_text();
         assert_eq!(text2.as_deref(), Some("<think>check</think>\ndone"));
         assert!(!trunc2);
+    }
+
+    #[test]
+    fn redaction_runs_before_truncation_at_boundary() {
+        let secret = ["sk", "-", "ant", "-", "boundarySECRET1234567890abcdef"].concat();
+        let prefix = "A".repeat(40);
+        let payload = format!("{prefix}{secret} tail");
+        let cap = BoundedCapture::from_redacted_bytes(payload.as_bytes(), 55);
+        assert!(cap.truncated);
+        assert!(!cap.as_str().contains("sk-ant-"));
+        assert!(!cap.as_str().contains("boundarySECRET"));
+        assert!(cap.as_str().starts_with(&prefix));
+        assert!(cap.as_str().contains("[REDACTED:"));
     }
 }

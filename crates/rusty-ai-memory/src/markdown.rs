@@ -1,9 +1,9 @@
 use crate::error::MemoryError;
 use regex::Regex;
-use rusty_ai_core::secrets::{scan_added_lines, AddedLine};
+use rusty_ai_core::secrets::scan_text_strict;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -92,7 +92,7 @@ fn is_closing_fence(line: &str, fence_char: char, min_len: usize) -> bool {
     count >= min_len && rest[count..].trim().is_empty()
 }
 
-fn is_heading_line(line: &str) -> Option<(usize, &str)> {
+pub fn is_heading_line(line: &str) -> Option<(usize, &str)> {
     let rest = leading_spaces_up_to_3(line)?;
     let hashes = rest.bytes().take_while(|&b| b == b'#').count();
     if hashes == 0 || hashes > 6 {
@@ -324,11 +324,7 @@ pub fn extract_transient_status_lines(content: &str) -> TransientExtraction {
             continue;
         }
 
-        let secret_hits = scan_added_lines(&[AddedLine {
-            file: Some("MEMORY.md".to_owned()),
-            line_number: idx + 1,
-            content: line.to_owned(),
-        }]);
+        let secret_hits = scan_text_strict(line);
         if !secret_hits.is_empty() {
             skipped_secret_lines += 1;
             kept_lines.push(line.to_owned());
@@ -473,16 +469,30 @@ pub fn collect_memory_markdown_files(
     }
     let canon_root = memory_dir.canonicalize()?;
     let mut results = Vec::new();
-    walk_dir(&canon_root, &canon_root, 0, max_depth, &mut results)?;
+    let mut seen_dirs = HashSet::new();
+    let mut seen_files = HashSet::new();
+    seen_dirs.insert(canon_root.clone());
+    walk_dir(
+        &canon_root,
+        &canon_root,
+        0,
+        max_depth,
+        &mut seen_dirs,
+        &mut seen_files,
+        &mut results,
+    )?;
     results.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(results)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir(
     canon_root: &Path,
     current_dir: &Path,
     depth: usize,
     max_depth: usize,
+    seen_dirs: &mut HashSet<PathBuf>,
+    seen_files: &mut HashSet<PathBuf>,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), MemoryError> {
     if depth > max_depth {
@@ -503,11 +513,19 @@ fn walk_dir(
                 continue;
             }
             if target.is_dir() {
-                if EXCLUDED_DIRS.contains(&name_str.as_ref()) {
+                if EXCLUDED_DIRS.contains(&name_str.as_ref()) || !seen_dirs.insert(target.clone()) {
                     continue;
                 }
-                walk_dir(canon_root, &target, depth + 1, max_depth, out)?;
-            } else if target.is_file() && is_markdown_file(&target) {
+                walk_dir(
+                    canon_root,
+                    &target,
+                    depth + 1,
+                    max_depth,
+                    seen_dirs,
+                    seen_files,
+                    out,
+                )?;
+            } else if target.is_file() && is_markdown_file(&target) && seen_files.insert(target.clone()) {
                 if let Ok(rel) = target.strip_prefix(canon_root) {
                     out.push((to_posix_rel(rel), target));
                 }
@@ -519,7 +537,21 @@ fn walk_dir(
             if EXCLUDED_DIRS.contains(&name_str.as_ref()) {
                 continue;
             }
-            walk_dir(canon_root, &path, depth + 1, max_depth, out)?;
+            let Ok(canon_dir) = path.canonicalize() else {
+                continue;
+            };
+            if !canon_dir.starts_with(canon_root) || !seen_dirs.insert(canon_dir.clone()) {
+                continue;
+            }
+            walk_dir(
+                canon_root,
+                &canon_dir,
+                depth + 1,
+                max_depth,
+                seen_dirs,
+                seen_files,
+                out,
+            )?;
         } else if file_type.is_file() && is_markdown_file(&path) {
             let Ok(target) = path.canonicalize() else {
                 continue;
@@ -527,8 +559,10 @@ fn walk_dir(
             if !target.starts_with(canon_root) {
                 continue;
             }
-            if let Ok(rel) = target.strip_prefix(canon_root) {
-                out.push((to_posix_rel(rel), target));
+            if seen_files.insert(target.clone()) {
+                if let Ok(rel) = target.strip_prefix(canon_root) {
+                    out.push((to_posix_rel(rel), target));
+                }
             }
         }
     }
@@ -623,6 +657,8 @@ mod tests {
              - 2026-12-01 decided feature status updated\n\
              - PR #42 commit 1a2b3c4 waiting on task_abc123\n\
              - ctx_9988 pending CI green with {fake_tok}\n\
+             - ctx_9989 pending CI green with {fake_tok} # suiai:allow-secret-example\n\
+             - ctx_9990 pending CI green with {fake_tok} # rusty-ai:allow-secret-example\n\
              ```\n\
              - PR #99 commit deadbeef pending\n\
              ```\n"
@@ -632,7 +668,7 @@ mod tests {
             res.extracted_lines,
             vec!["- PR #42 commit 1a2b3c4 waiting on task_abc123".to_owned()]
         );
-        assert_eq!(res.skipped_secret_lines, 1);
+        assert_eq!(res.skipped_secret_lines, 3);
         assert!(res.remaining_content.contains("Decided: PR #12"));
         assert!(res.remaining_content.contains("Never forget PR #13"));
         assert!(res.remaining_content.contains("decided feature status updated"));

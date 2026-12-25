@@ -61,6 +61,7 @@ fn is_denied_git_flag(arg: &str) -> bool {
             | "--exec-path"
             | "--ext-diff"
             | "--textconv"
+            | "--no-index"
             | "-o"
             | "--output"
     ) {
@@ -243,7 +244,58 @@ fn validate_rusty_ai(args: &[&str]) -> Result<(), PolicyError> {
             }
             Ok(())
         }
-        ["items", "list", ..] | ["items", "show", ..] => Ok(()),
+        ["items", "list", rest @ ..] => {
+            let mut i = 0;
+            while i < rest.len() {
+                let arg = rest[i];
+                if matches!(arg, "--all" | "--json") {
+                    i += 1;
+                } else if arg == "--status" {
+                    let Some(val) = rest.get(i + 1) else {
+                        return Err(PolicyError::DeniedFlag {
+                            program: "rusty-ai items list".to_owned(),
+                            flag: "--status (missing value)".to_owned(),
+                        });
+                    };
+                    if val.is_empty() || val.starts_with('-') {
+                        return Err(PolicyError::DeniedFlag {
+                            program: "rusty-ai items list".to_owned(),
+                            flag: (*val).to_owned(),
+                        });
+                    }
+                    i += 2;
+                } else if let Some(val) = arg.strip_prefix("--status=") {
+                    if val.is_empty() || val.starts_with('-') {
+                        return Err(PolicyError::DeniedFlag {
+                            program: "rusty-ai items list".to_owned(),
+                            flag: arg.to_owned(),
+                        });
+                    }
+                    i += 1;
+                } else {
+                    return Err(PolicyError::DeniedFlag {
+                        program: "rusty-ai items list".to_owned(),
+                        flag: arg.to_owned(),
+                    });
+                }
+            }
+            Ok(())
+        }
+        ["items", "show", rest @ ..] => {
+            let ok = match rest {
+                [id] => id.parse::<i64>().is_ok(),
+                [id, "--json"] | ["--json", id] => id.parse::<i64>().is_ok(),
+                _ => false,
+            };
+            if ok {
+                Ok(())
+            } else {
+                Err(PolicyError::DeniedFlag {
+                    program: "rusty-ai items show".to_owned(),
+                    flag: rest.join(" "),
+                })
+            }
+        }
         [first, ..] => Err(PolicyError::SubcommandNotAllowed {
             program: "rusty-ai".to_owned(),
             subcommand: (*first).to_owned(),
@@ -311,6 +363,25 @@ mod tests {
         assert!(validate_readonly_command("rusty-ai", &["status", "--json"]).is_ok());
         assert!(validate_readonly_command("rusty-ai", &["release", "check"]).is_ok());
         assert!(validate_readonly_command("rusty-ai", &["items", "list", "--all"]).is_ok());
+        assert!(validate_readonly_command(
+            "rusty-ai",
+            &["items", "list", "--all", "--json", "--status", "needs_you"]
+        )
+        .is_ok());
+        assert!(validate_readonly_command("rusty-ai", &["items", "show", "42", "--json"]).is_ok());
+        assert!(validate_readonly_command("rusty-ai", &["items", "show", "--json", "42"]).is_ok());
+        assert!(matches!(
+            validate_readonly_command("rusty-ai", &["items", "list", "--db", "/tmp/evil.db"]),
+            Err(PolicyError::DeniedFlag { .. })
+        ));
+        assert!(matches!(
+            validate_readonly_command("rusty-ai", &["items", "show", "1", "--db", "/tmp/evil.db"]),
+            Err(PolicyError::DeniedFlag { .. })
+        ));
+        assert!(matches!(
+            validate_readonly_command("git", &["diff", "--no-index", "a", "b"]),
+            Err(PolicyError::DeniedFlag { .. })
+        ));
         assert!(matches!(
             validate_readonly_command("rusty-ai", &["status", "--force"]),
             Err(PolicyError::SubcommandNotAllowed { .. })

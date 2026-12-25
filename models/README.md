@@ -10,4 +10,4 @@ Large model weights and LoRA adapters are **ignored by Git** and tracked by **DV
 
 ## Integrity Pinning
 
-Always verify and record SHA-256 hashes in `agent-release.yaml` before launching or promoting a release. `scripts/start_inference.py` verifies both base model and active adapter SHA-256 hashes when pinned.
+Always verify and record SHA-256 hashes in `agent-release.yaml` before launching or promoting a release. `rusty-ai release check` and `rusty-ai start` verify both base model and active adapter SHA-256 hashes when pinned.

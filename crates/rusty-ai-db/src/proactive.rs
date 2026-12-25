@@ -450,10 +450,12 @@ impl StateDb {
         let mut expired_pending_ids = Vec::new();
 
         for (id, slot_ms) in pending_rows {
+            // Leave future pending slots untouched until their scheduled time arrives.
+            if slot_ms > req.now_ms.saturating_add(FUTURE_SLOT_SKEW_MS) {
+                continue;
+            }
             let age_ms = req.now_ms.saturating_sub(slot_ms);
-            let within_grace =
-                slot_ms <= req.now_ms.saturating_add(FUTURE_SLOT_SKEW_MS)
-                    && age_ms <= req.grace_window_ms;
+            let within_grace = age_ms <= req.grace_window_ms;
 
             if claimed_id.is_none() && within_grace {
                 tx.execute(
@@ -692,6 +694,41 @@ mod tests {
             .unwrap();
         assert!(dec2.claimed_run.is_none());
         assert_eq!(dec2.expired_pending_ids.len(), 2);
+
+        // Future pending slots beyond FUTURE_SLOT_SKEW_MS remain pending and are not superseded.
+        let future_slot = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "future-job".to_owned(),
+                scheduled_for_ms: now + FUTURE_SLOT_SKEW_MS + 60_000,
+                initial_state: ProactiveRunState::Pending,
+                summary: None,
+                created_at_ms: Some(now),
+            })
+            .unwrap();
+        let due_slot = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "future-job".to_owned(),
+                scheduled_for_ms: now - 1_000,
+                initial_state: ProactiveRunState::Pending,
+                summary: None,
+                created_at_ms: Some(now - 1_000),
+            })
+            .unwrap();
+        let dec3 = db
+            .recover_and_claim_slot(CatchUpRequest {
+                job_name: "future-job".to_owned(),
+                now_ms: now,
+                grace_window_ms: grace,
+                owed_slots_ms: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(dec3.claimed_run.as_ref().map(|r| r.id), Some(due_slot.id));
+        assert!(dec3.collapsed_pending_ids.is_empty());
+        assert!(dec3.expired_pending_ids.is_empty());
+        assert_eq!(
+            db.get_proactive_run(future_slot.id).unwrap().state,
+            ProactiveRunState::Pending
+        );
     }
 
     #[test]

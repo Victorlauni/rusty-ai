@@ -144,16 +144,15 @@ pub struct CancelArgs {
     pub expected_version: Option<i64>,
 }
 
-fn open_state_db(override_path: Option<&PathBuf>) -> anyhow::Result<StateDb> {
-    let db_path = match override_path {
-        Some(p) => p.clone(),
+fn resolve_state_db_path(override_path: Option<&PathBuf>) -> anyhow::Result<PathBuf> {
+    match override_path {
+        Some(p) => Ok(p.clone()),
         None => {
             let base = WorkspacePaths::resolve(None)?;
             let env = EnvStore::load(&base.env_file)?;
-            base.with_env(&env).state_db
+            Ok(base.with_env(&env).state_db)
         }
-    };
-    Ok(StateDb::open(&db_path)?)
+    }
 }
 
 fn actor_name() -> String {
@@ -165,11 +164,12 @@ fn actor_name() -> String {
 
 pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
     let json_out = args.json;
-    let mut db = open_state_db(args.db.as_ref())?;
+    let db_path = resolve_state_db_path(args.db.as_ref())?;
     let actor = actor_name();
 
     match args.command {
         ItemsCommands::Add(a) => {
+            let mut db = StateDb::open(&db_path)?;
             let status = ItemStatus::from_str(&a.status)?;
             let item = db.add_item(AddItemRequest {
                 title: a.title,
@@ -192,10 +192,13 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
                 .as_deref()
                 .map(ItemStatus::from_str)
                 .transpose()?;
-            let items = db.list_items(ListItemsFilter {
-                include_all: l.all,
-                status,
-            })?;
+            let items = match StateDb::open_read_only_if_exists(&db_path)? {
+                Some(db) => db.list_items(ListItemsFilter {
+                    include_all: l.all,
+                    status,
+                })?,
+                None => Vec::new(),
+            };
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&items)?);
             } else if items.is_empty() {
@@ -213,6 +216,13 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Show(s) => {
+            let Some(db) = StateDb::open_read_only_if_exists(&db_path)? else {
+                return Err(rusty_ai_db::DbError::NotFound {
+                    entity: "item",
+                    id: s.id.to_string(),
+                }
+                .into());
+            };
             let detail = db.get_item_detail(s.id)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
@@ -262,6 +272,7 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Set(s) => {
+            let mut db = StateDb::open(&db_path)?;
             let status = ItemStatus::from_str(&s.status)?;
             let question = s.ask.map(|prompt| ItemQuestion {
                 prompt,
@@ -290,6 +301,7 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Comment(c) => {
+            let mut db = StateDb::open(&db_path)?;
             let item = db.comment_item(c.id, &c.text, c.expected_version, &actor)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&item)?);
@@ -298,6 +310,7 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Answer(a) => {
+            let mut db = StateDb::open(&db_path)?;
             let item = db.answer_item(a.id, &a.text, a.expected_version, &actor)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&item)?);
@@ -309,6 +322,7 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Link(l) => {
+            let mut db = StateDb::open(&db_path)?;
             let (item, link) = db.link_item(LinkItemRequest {
                 item_id: l.id,
                 kind: l.kind,
@@ -338,6 +352,7 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Done(d) => {
+            let mut db = StateDb::open(&db_path)?;
             let item = db.done_item(
                 d.id,
                 d.note,
@@ -353,6 +368,7 @@ pub fn run(args: ItemsArgs) -> anyhow::Result<()> {
             }
         }
         ItemsCommands::Cancel(c) => {
+            let mut db = StateDb::open(&db_path)?;
             let item = db.cancel_item(c.id, c.reason, c.force, c.expected_version, &actor)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&item)?);

@@ -18,7 +18,7 @@ parameters:
 
 ## Steps
 
-1. Run `python scripts/export_mlflow_traces.py --dry-run` first (after user approval if running live against MLflow) to inspect candidate counts and any secret-filter rejections.
+1. Run `rusty-ai trace list` and `rusty-ai trace export --out <path> --format sft` (or `--format dpo`) to inspect candidate counts and verify secret redaction.
 2. Separate candidates into:
    - **SFT candidates:** Traces tagged `approved` with grounded, policy-compliant responses.
    - **DPO candidates:** Traces tagged `corrected` or `rejected` with an explicit human-authored `chosen` replacement.

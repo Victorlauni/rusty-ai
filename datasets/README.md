@@ -11,5 +11,5 @@ Raw datasets are **ignored by Git** and tracked by **DVC** using a local folder 
 
 ## Safety Policy
 
-- Run `python scripts/export_mlflow_traces.py` so every record is scanned for secrets and deduplicated by `trace_id` before appending.
+- Run `rusty-ai trace export --out datasets/sft/hitl_approved.jsonl --format sft` (or `--format dpo`) so captured payloads are redacted for secrets and deduplicated by `trace_id` before appending.
 - Never rewrite or delete historical rows manually; append new verified corrections instead and run `dvc add datasets/sft datasets/dpo`.

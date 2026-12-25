@@ -169,12 +169,19 @@ fn resolve_upstream_auth(
     upstream_api_key: Option<&SecretValue>,
 ) -> Option<String> {
     if let Some(auth) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
-        if !auth.is_empty() {
-            return Some(auth.to_owned());
+        let trimmed = auth.trim();
+        let is_placeholder = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+            .is_some_and(|tok| tok.trim().eq_ignore_ascii_case("local-no-auth"));
+        if !trimmed.is_empty() {
+            if is_placeholder && upstream_api_key.is_some() {
+                return upstream_api_key.map(|k| format!("Bearer {}", k.expose()));
+            }
+            return Some(trimmed.to_owned());
         }
     }
-    upstream_api_key
-        .map(|k| format!("Bearer {}", k.expose()))
+    upstream_api_key.map(|k| format!("Bearer {}", k.expose()))
 }
 
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
@@ -375,7 +382,7 @@ async fn forward_completion(
     let started_at = Instant::now();
     let free_vram_mib = sample_free_vram(&state.vram_sampler);
 
-    let req_cap = BoundedCapture::from_bytes(&body, state.capture_limit_bytes);
+    let req_cap = BoundedCapture::from_redacted_bytes(&body, state.capture_limit_bytes);
     let request_truncated = req_cap.truncated;
     let request_json = req_cap.into_non_empty();
     let request_model = serde_json::from_slice::<Value>(&body)
@@ -722,4 +729,38 @@ pub async fn start_minimal_control_server(
         shutdown_tx,
         shutdown_rx,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_upstream_auth_overrides_local_no_auth_placeholder() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer local-no-auth"),
+        );
+        let key = SecretValue::new("real-upstream-key".to_owned());
+        assert_eq!(
+            resolve_upstream_auth(&headers, Some(&key)).as_deref(),
+            Some("Bearer real-upstream-key")
+        );
+
+        let mut custom = HeaderMap::new();
+        custom.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer caller-token"),
+        );
+        assert_eq!(
+            resolve_upstream_auth(&custom, Some(&key)).as_deref(),
+            Some("Bearer caller-token")
+        );
+
+        assert_eq!(
+            resolve_upstream_auth(&headers, None).as_deref(),
+            Some("Bearer local-no-auth")
+        );
+    }
 }

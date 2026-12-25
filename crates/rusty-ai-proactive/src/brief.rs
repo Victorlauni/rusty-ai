@@ -242,15 +242,19 @@ pub async fn run_brief(cfg: BriefConfig) -> Result<BriefReport, ProactiveError> 
     if !cfg.dry_run {
         let mut db = StateDb::open(&cfg.state_db)?;
         let now = now_ms();
-        let _ = recover_and_claim(&mut db, "brief", now, DEFAULT_GRACE_WINDOW_MS, Vec::new())?;
-        let created = db.create_proactive_run(CreateProactiveRunRequest {
-            job_name: "brief".to_owned(),
-            scheduled_for_ms: now,
-            initial_state: ProactiveRunState::Dispatching,
-            summary: Some(format!("brief backend={}", cfg.backend.as_str())),
-            created_at_ms: Some(now),
-        })?;
-        run_id = Some(created.id);
+        let decision = recover_and_claim(&mut db, "brief", now, DEFAULT_GRACE_WINDOW_MS, Vec::new())?;
+        if let Some(claimed) = decision.claimed_run {
+            run_id = Some(claimed.id);
+        } else {
+            let created = db.create_proactive_run(CreateProactiveRunRequest {
+                job_name: "brief".to_owned(),
+                scheduled_for_ms: now,
+                initial_state: ProactiveRunState::Dispatching,
+                summary: Some(format!("brief backend={}", cfg.backend.as_str())),
+                created_at_ms: Some(now),
+            })?;
+            run_id = Some(created.id);
+        }
     }
 
     // 1. Optional zero-LLM --precheck gate runs BEFORE touching llama-server/proxy/dsh.

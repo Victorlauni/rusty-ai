@@ -324,3 +324,191 @@ async fn brief_detects_wrapped_no_reply_as_quiet_and_non_quiet_prose() {
     assert_eq!(r2.state, ProactiveRunState::Completed);
     assert!(!r2.quiet);
 }
+
+#[tokio::test]
+async fn reflect_fails_closed_on_concurrent_edit_or_divergent_existing_branch() {
+    let initial_md = "\
+# Memory
+- Rule: Keep LLM 100% in VRAM.
+- 2026-12-20 Note one.
+- 2026-12-21 Note two.
+- 2026-12-22 Note three.
+- 2026-12-23 Draft to retire.
+";
+    let date = parse_utc_date("2026-12-24").unwrap();
+    let lines = number_and_hash_memory_lines(initial_md);
+    let retire_ref = lines
+        .iter()
+        .find(|l| l.text.contains("Draft to retire"))
+        .unwrap()
+        .ref_id
+        .clone();
+    let plan_json = json!({
+        "summary": "Retire draft.",
+        "ops": [{ "op": "retire", "target": retire_ref, "reason": "done" }]
+    })
+    .to_string();
+
+    // Case (a): concurrent edit during the LLM call must fail closed without clobbering.
+    let mem_a = init_memory_repo("bootstrap/test-a", initial_md);
+    let state_a = TempDir::new().unwrap();
+    let db_a = state_a.path().join("state.db");
+    let mem_path_a = mem_a.path().join("MEMORY.md");
+    let mem_path_a_hook = mem_path_a.clone();
+    let plan_a = plan_json.clone();
+    let app_a = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let p = mem_path_a_hook.clone();
+            let reply = plan_a.clone();
+            async move {
+                fs::write(&p, format!("{initial_md}- 2026-12-24 Concurrent human edit.\n")).unwrap();
+                Json(json!({
+                    "id": "m-race",
+                    "choices": [{ "index": 0, "message": { "role": "assistant", "content": reply } }]
+                }))
+            }
+        }),
+    );
+    let l_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = l_a.local_addr().unwrap();
+    let h_a = tokio::spawn(async move {
+        let _ = axum::serve(l_a, app_a).await;
+    });
+    let err_a = run_reflect(ReflectConfig {
+        memory_dir: mem_a.path().to_path_buf(),
+        state_db: db_a.clone(),
+        date,
+        proxy_url: format!("http://{addr_a}/v1/chat/completions"),
+        dry_run: false,
+        ..ReflectConfig::default()
+    })
+    .await
+    .unwrap_err();
+    h_a.abort();
+    assert!(
+        err_a.to_string().contains("uncommitted") || err_a.to_string().contains("CAS"),
+        "expected fail-closed race error, got {err_a}"
+    );
+    assert!(fs::read_to_string(&mem_path_a)
+        .unwrap()
+        .contains("Concurrent human edit."));
+
+    // Case (b): existing agent/memory-2026-12-24 branch with differing MEMORY.md fails closed.
+    let mem_b = init_memory_repo("bootstrap/test-b", initial_md);
+    git_in(mem_b.path(), &["checkout", "-b", "agent/memory-2026-12-24"]);
+    fs::write(
+        mem_b.path().join("MEMORY.md"),
+        format!("{initial_md}- 2026-12-24 Prior branch commit.\n"),
+    )
+    .unwrap();
+    git_in(mem_b.path(), &["add", "MEMORY.md"]);
+    git_in(mem_b.path(), &["commit", "-m", "prior branch edit"]);
+    git_in(mem_b.path(), &["checkout", "bootstrap/test-b"]);
+
+    let state_b = TempDir::new().unwrap();
+    let db_b = state_b.path().join("state.db");
+    let (mock_url_b, _st_b, h_b) = start_mock_llm(plan_json).await;
+    let err_b = run_reflect(ReflectConfig {
+        memory_dir: mem_b.path().to_path_buf(),
+        state_db: db_b.clone(),
+        date,
+        proxy_url: mock_url_b,
+        dry_run: false,
+        ..ReflectConfig::default()
+    })
+    .await
+    .unwrap_err();
+    h_b.abort();
+    assert!(
+        err_b.to_string().contains("CAS conflict"),
+        "expected CAS conflict on divergent branch, got {err_b}"
+    );
+    assert!(fs::read_to_string(mem_b.path().join("MEMORY.md"))
+        .unwrap()
+        .contains("Prior branch commit."));
+    assert!(!mem_b.path().join("archive.md").exists());
+}
+
+#[tokio::test]
+async fn brief_and_reflect_reuse_claimed_pending_slot_without_duplicates() {
+    use rusty_ai_db::CreateProactiveRunRequest;
+
+    let mem = init_memory_repo("bootstrap/slot-test", "# Memory\n- Rule: Stay safe.\n");
+    let state_dir = TempDir::new().unwrap();
+    let state_db = state_dir.path().join("state.db");
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    let (brief_seed, reflect_seed) = {
+        let mut db = StateDb::open(&state_db).unwrap();
+        let b = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "brief".to_owned(),
+                scheduled_for_ms: now_ms - 60_000,
+                initial_state: ProactiveRunState::Pending,
+                summary: Some("pre-seeded brief".to_owned()),
+                created_at_ms: Some(now_ms - 60_000),
+            })
+            .unwrap();
+        let r = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "reflect".to_owned(),
+                scheduled_for_ms: now_ms - 60_000,
+                initial_state: ProactiveRunState::Pending,
+                summary: Some("pre-seeded reflect".to_owned()),
+                created_at_ms: Some(now_ms - 60_000),
+            })
+            .unwrap();
+        (b.id, r.id)
+    };
+
+    let (mock_url, st, handle) = start_mock_llm("NO_REPLY".to_owned()).await;
+    let brief_rep = run_brief(BriefConfig {
+        workspace_root: mem.path().to_path_buf(),
+        agent_dir: mem.path().to_path_buf(),
+        memory_dir: mem.path().to_path_buf(),
+        state_db: state_db.clone(),
+        backend: BriefBackend::Proxy,
+        proxy_url: mock_url.clone(),
+        ..BriefConfig::default()
+    })
+    .await
+    .unwrap();
+    assert_eq!(brief_rep.run_id, Some(brief_seed));
+
+    *st.reply_content.lock().unwrap() =
+        json!({ "summary": "No changes.", "ops": [] }).to_string();
+    let reflect_rep = run_reflect(ReflectConfig {
+        memory_dir: mem.path().to_path_buf(),
+        state_db: state_db.clone(),
+        date: parse_utc_date("2026-12-24").unwrap(),
+        proxy_url: mock_url,
+        dry_run: false,
+        ..ReflectConfig::default()
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    assert_eq!(reflect_rep.run_id, Some(reflect_seed));
+
+    let db = StateDb::open(&state_db).unwrap();
+    let all_runs = db
+        .list_proactive_runs(ListProactiveRunsFilter {
+            job_name: None,
+            state: None,
+            limit: 20,
+        })
+        .unwrap();
+    assert_eq!(all_runs.len(), 2, "must not duplicate claimed slots: {all_runs:?}");
+    assert_eq!(
+        db.get_proactive_run(brief_seed).unwrap().state,
+        ProactiveRunState::Completed
+    );
+    assert_eq!(
+        db.get_proactive_run(reflect_seed).unwrap().state,
+        ProactiveRunState::Completed
+    );
+}

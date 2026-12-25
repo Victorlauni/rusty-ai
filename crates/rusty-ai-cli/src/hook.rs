@@ -129,10 +129,10 @@ fn parse_unified_zero_added_lines(diff: &str) -> Vec<AddedLine> {
 fn run_pre_commit(args: PreCommitArgs) -> anyhow::Result<bool> {
     let repo = resolve_repo_root(args.repo.as_deref())?;
 
-    // 1. Branch protection
+    // 1. Branch protection (blocks both main and master)
     if let Some(branch) = current_branch(&repo) {
-        if branch == "main" && !main_override_enabled() {
-            eprintln!("ERROR: Direct commits to 'main' are blocked by rusty-ai safety policy.");
+        if matches!(branch.as_str(), "main" | "master") && !main_override_enabled() {
+            eprintln!("ERROR: Direct commits to '{branch}' are blocked by rusty-ai safety policy.");
             eprintln!("       Create a feature/proposal branch and merge via human review.");
             eprintln!(
                 "       (Human override only: RUSTY_AI_HUMAN_MAIN_OVERRIDE=1 or SUIAI_HUMAN_MAIN_OVERRIDE=1)"
@@ -141,11 +141,11 @@ fn run_pre_commit(args: PreCommitArgs) -> anyhow::Result<bool> {
         }
     }
 
-    // 2. Blocked filenames
+    // 2. Blocked filenames (including renamed files via ACMR)
     let staged_out = Command::new("git")
         .arg("-C")
         .arg(&repo)
-        .args(["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"])
+        .args(["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"])
         .output()
         .context("failed to list staged files")?;
     if !staged_out.status.success() {

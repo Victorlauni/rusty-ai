@@ -1,12 +1,17 @@
 use clap::Args;
 use rusty_ai_core::config::{display_path, strip_verbatim_prefix, EnvStore, WorkspacePaths};
 use rusty_ai_core::release::{
-    ReleaseManifest, VramTier, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
+    ReleaseManifest, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
 };
 use rusty_ai_db::StateDb;
+use rusty_ai_supervisor::{
+    classify_vram_status, is_identity_alive, probe_http_health, query_gpu_vram,
+    read_runtime_metadata, ProcessIdentity, VramStatus,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
@@ -57,44 +62,37 @@ struct DoctorReport {
     checks: Vec<CheckRow>,
 }
 
-struct GpuInfo {
-    name: String,
-    total_mib: u64,
-    free_mib: u64,
-    driver: String,
+fn gpu_check_status(vram_status: VramStatus) -> CheckStatus {
+    match vram_status {
+        VramStatus::Loaded | VramStatus::Ok => CheckStatus::Ok,
+        VramStatus::Warn => CheckStatus::Warn,
+        VramStatus::BelowMin => CheckStatus::Fail,
+    }
 }
 
-fn query_nvidia_smi() -> Option<GpuInfo> {
-    let smi = which::which("nvidia-smi").ok()?;
-    let output = Command::new(smi)
-        .args([
-            "--query-gpu=name,memory.total,memory.used,memory.free,driver_version",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let first = stdout.lines().next()?.trim();
-    let parts: Vec<&str> = first.split(',').map(str::trim).collect();
-    if parts.len() < 5 {
-        return None;
-    }
-    let parse_u64 = |s: &str| -> u64 {
-        s.chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse()
-            .unwrap_or(0)
+fn is_supervised_inference_active(runtime_json: &Path) -> bool {
+    let Ok(Some(meta)) = read_runtime_metadata(runtime_json) else {
+        return false;
     };
-    Some(GpuInfo {
-        name: parts[0].to_owned(),
-        total_mib: parse_u64(parts[1]),
-        free_mib: parse_u64(parts[3]),
-        driver: parts[4].to_owned(),
-    })
+    let Some(inf) = meta.inference else {
+        return false;
+    };
+    let id = ProcessIdentity {
+        pid: inf.pid,
+        start_time_ticks: inf.start_time_ticks,
+    };
+    if !is_identity_alive(&id) {
+        return false;
+    }
+    let url = format!("http://127.0.0.1:{}/health", inf.port);
+    tokio::runtime::Runtime::new()
+        .ok()
+        .map(|rt| {
+            rt.block_on(probe_http_health(&url, Duration::from_secs(1)))
+                .status_code
+                .is_some_and(|c| (200..300).contains(&c))
+        })
+        .unwrap_or(false)
 }
 
 fn run_git_capture(repo: &Path, args: &[&str]) -> Option<String> {
@@ -195,7 +193,8 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         }
     };
 
-    // GPU / VRAM check with two-tier warn/min thresholds.
+    // GPU / VRAM check reusing supervisor runtime metadata + classify_vram_status
+    // so an active loaded llama-server reports OK (loaded) instead of FAIL.
     let (warn_mib, min_mib) = match &manifest {
         Some(m) => (
             m.inference.effective_warn_vram_mib(),
@@ -203,32 +202,38 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         ),
         None => (DEFAULT_WARN_FREE_VRAM_MIB, DEFAULT_MIN_FREE_VRAM_MIB),
     };
-    if let Some(gpu) = query_nvidia_smi() {
-        let tier = match &manifest {
-            Some(m) => m.inference.evaluate_vram(gpu.free_mib),
-            None => {
-                if gpu.free_mib >= warn_mib {
-                    VramTier::Ok
-                } else if gpu.free_mib >= min_mib {
-                    VramTier::Warn
-                } else {
-                    VramTier::BelowMin
-                }
-            }
-        };
-        let status = match tier {
-            VramTier::Ok => CheckStatus::Ok,
-            VramTier::Warn => CheckStatus::Warn,
-            VramTier::BelowMin => CheckStatus::Fail,
+    let inference_active = is_supervised_inference_active(&paths.runtime_json);
+    if let Some(gpu) = query_gpu_vram() {
+        let (status, detail) = if let Some(m) = &manifest {
+            let summary = classify_vram_status(&gpu, &m.inference, inference_active);
+            (
+                gpu_check_status(summary.status),
+                format!(
+                    "{}, {} MiB total, {} MiB free [{}] (warn>={}, min>={}), driver {}",
+                    gpu.name, gpu.total_mib, gpu.free_mib, summary.label, warn_mib, min_mib, gpu.driver_version
+                ),
+            )
+        } else {
+            let st = if inference_active || gpu.free_mib >= warn_mib {
+                CheckStatus::Ok
+            } else if gpu.free_mib >= min_mib {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Fail
+            };
+            (
+                st,
+                format!(
+                    "{}, {} MiB total, {} MiB free (warn>={}, min>={}), driver {}",
+                    gpu.name, gpu.total_mib, gpu.free_mib, warn_mib, min_mib, gpu.driver_version
+                ),
+            )
         };
         checks.push(CheckRow {
             area: "Hardware".to_owned(),
             item: "NVIDIA GPU".to_owned(),
             status,
-            detail: format!(
-                "{}, {} MiB total, {} MiB free (warn>={}, min>={}), driver {}",
-                gpu.name, gpu.total_mib, gpu.free_mib, warn_mib, min_mib, gpu.driver
-            ),
+            detail,
         });
     } else {
         checks.push(CheckRow {
@@ -441,4 +446,17 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
     }
 
     Ok(ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_check_status_treats_loaded_model_as_ok() {
+        assert_eq!(gpu_check_status(VramStatus::Loaded), CheckStatus::Ok);
+        assert_eq!(gpu_check_status(VramStatus::Ok), CheckStatus::Ok);
+        assert_eq!(gpu_check_status(VramStatus::Warn), CheckStatus::Warn);
+        assert_eq!(gpu_check_status(VramStatus::BelowMin), CheckStatus::Fail);
+    }
 }

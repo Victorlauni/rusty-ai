@@ -32,7 +32,7 @@ def assert_inference_stopped(host: str = "127.0.0.1", port: int = 8080) -> None:
     if is_port_open(host, port):
         raise RuntimeError(
             f"VRAM Guard: Inference server appears active on {host}:{port}. "
-            "Stop llama-server (python scripts/stop_inference.py) before training on the RTX 4070 Ti (12 GB VRAM)."
+            "Stop llama-server (rusty-ai stop) before training on the RTX 4070 Ti (12 GB VRAM)."
         )
 
 

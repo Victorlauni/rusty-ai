@@ -292,11 +292,15 @@ impl WorkspacePaths {
         }
     }
 
-    /// Apply optional path overrides from `EnvStore` (currently `MEMORY_REPO_PATH`).
+    /// Apply optional path overrides from `EnvStore` (`MEMORY_REPO_PATH`, `MEMORY_INDEX_DB`).
     pub fn with_env(mut self, env: &EnvStore) -> Self {
         if let Some(mem_raw) = env.get_prefixed("MEMORY_REPO_PATH") {
             let candidate = resolve_relative(&mem_raw, &self.agent_dir);
             self.memory_dir = candidate;
+        }
+        if let Some(idx_raw) = env.get_prefixed("MEMORY_INDEX_DB") {
+            let candidate = resolve_relative(&idx_raw, &self.agent_dir);
+            self.memory_index_db = candidate;
         }
         self
     }
@@ -528,5 +532,31 @@ mod tests {
             r"D:\Dev\suiai\agent"
         );
         assert_eq!(display_path(Path::new("/home/user/agent")), "/home/user/agent");
+    }
+
+    #[test]
+    fn with_env_overrides_memory_index_db_with_prefixed_fallback() {
+        let temp = TempDir::new().unwrap();
+        let ws = temp.path();
+        let agent = ws.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join("agent-release.yaml"), "").unwrap();
+
+        let base = WorkspacePaths::resolve_with_inputs(Some(ws), None, None, ws).unwrap();
+        let env_plain = EnvStore::from_str_content("MEMORY_INDEX_DB=logs/custom.db\n");
+        let applied_plain = base.clone().with_env(&env_plain);
+        assert_eq!(
+            strip_verbatim_prefix(&applied_plain.memory_index_db),
+            agent.join("logs").join("custom.db")
+        );
+
+        let env_prefixed = EnvStore::from_str_content(
+            "RUSTY_AI_MEMORY_INDEX_DB=data/preferred.db\nMEMORY_INDEX_DB=logs/custom.db\n",
+        );
+        let applied_prefixed = base.with_env(&env_prefixed);
+        assert_eq!(
+            strip_verbatim_prefix(&applied_prefixed.memory_index_db),
+            agent.join("data").join("preferred.db")
+        );
     }
 }

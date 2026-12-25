@@ -1015,3 +1015,154 @@ fn posix_pre_commit_hook_shim_blocks_main_and_secrets_and_passes_clean_commit() 
         String::from_utf8_lossy(&clean_commit.stderr)
     );
 }
+
+#[test]
+fn items_list_and_show_do_not_create_absent_state_db() {
+    let temp = TempDir::new().unwrap();
+    let absent_db = temp.path().join("nested").join("state.db");
+
+    let list_out = rusty_ai()
+        .args(["items", "--db", absent_db.to_str().unwrap(), "--json", "list"])
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "items list on absent db should succeed empty: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(parsed.as_array().unwrap().len(), 0);
+    assert!(!absent_db.exists());
+    assert!(!temp.path().join("nested").exists());
+
+    let show_out = rusty_ai()
+        .args(["items", "--db", absent_db.to_str().unwrap(), "show", "1"])
+        .output()
+        .unwrap();
+    assert!(!show_out.status.success());
+    assert!(!absent_db.exists());
+    assert!(!temp.path().join("nested").exists());
+}
+
+#[test]
+fn schedule_render_windows_writes_valid_utf8_xml_files() {
+    let out_dir = TempDir::new().unwrap();
+    let out = rusty_ai()
+        .args([
+            "schedule",
+            "render",
+            "--os",
+            "windows",
+            "--out-dir",
+            out_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    for name in ["RustyAI-Brief.xml", "RustyAI-Reflect.xml"] {
+        let content = fs::read_to_string(out_dir.path().join(name)).unwrap();
+        assert!(content.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assert!(!content.contains('\r'));
+    }
+}
+
+#[test]
+fn hook_pre_commit_blocks_master_and_renamed_env_files() {
+    // 1. master blocked (and override honored)
+    let master_repo = init_temp_repo("master");
+    fs::write(master_repo.path().join("README.md"), "hi\n").unwrap();
+    git_in(master_repo.path(), &["add", "README.md"]);
+    let blocked = rusty_ai()
+        .args(["hook", "pre-commit", "--repo"])
+        .arg(master_repo.path())
+        .env_remove("RUSTY_AI_HUMAN_MAIN_OVERRIDE")
+        .env_remove("SUIAI_HUMAN_MAIN_OVERRIDE")
+        .output()
+        .unwrap();
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Direct commits to 'master'"));
+
+    let overridden = rusty_ai()
+        .args(["hook", "pre-commit", "--repo"])
+        .arg(master_repo.path())
+        .env("RUSTY_AI_HUMAN_MAIN_OVERRIDE", "1")
+        .output()
+        .unwrap();
+    assert!(overridden.status.success());
+
+    // 2. git mv dummy.txt .env blocked via --diff-filter=ACMR
+    let feat_repo = init_temp_repo("feat/rename-check");
+    fs::write(feat_repo.path().join("dummy.txt"), "FOO=bar\n").unwrap();
+    git_in(feat_repo.path(), &["add", "dummy.txt"]);
+    git_in(feat_repo.path(), &["commit", "-m", "seed dummy"]);
+    git_in(feat_repo.path(), &["mv", "dummy.txt", ".env"]);
+    let rename_blocked = rusty_ai()
+        .args(["hook", "pre-commit", "--repo"])
+        .arg(feat_repo.path())
+        .output()
+        .unwrap();
+    assert!(!rename_blocked.status.success());
+    assert!(String::from_utf8_lossy(&rename_blocked.stderr).contains(".env"));
+}
+
+#[test]
+fn trace_tag_redacts_secrets_in_edited_response_and_note() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let trace_id = {
+        let mut db = rusty_ai_db::StateDb::open(&db_path).unwrap();
+        db.insert_trace(rusty_ai_db::InsertTraceRequest {
+            created_at_ms: Some(1_000),
+            session_id: Some("redact-tag-1".to_owned()),
+            source: "proxy".to_owned(),
+            model: Some("Qwen3.5-9B-Q5_K_M".to_owned()),
+            endpoint: Some("/v1/chat/completions".to_owned()),
+            request_json: Some(r#"{"messages":[{"role":"user","content":"hi"}]}"#.to_owned()),
+            response_text: Some("orig".to_owned()),
+            tool_calls_json: None,
+            prompt_tokens: Some(1),
+            completion_tokens: Some(1),
+            ttft_ms: Some(5),
+            total_ms: Some(10),
+            free_vram_mib: Some(9500),
+            truncated: false,
+            status: "ok".to_owned(),
+            error_text: None,
+        })
+        .unwrap()
+        .id
+    };
+
+    let fake_ed = ["sk", "-", "ant", "-", "editedSecretABCDEFGHIJKLMN"].concat();
+    let fake_note = ["hf", "_", "noteSecretabcdefghijklmnop1234"].concat();
+    let out = rusty_ai()
+        .args([
+            "trace",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+            "tag",
+            &trace_id.to_string(),
+            "edited",
+            "--edited-response",
+            &format!("Fixed: {fake_ed}"),
+            "--note",
+            &format!("See {fake_note}"),
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Redacted"));
+    assert!(!stderr.contains(&fake_ed));
+    assert!(!stderr.contains(&fake_note));
+
+    let db = rusty_ai_db::StateDb::open(&db_path).unwrap();
+    let detail = db.get_trace(trace_id).unwrap();
+    let ed = detail.tags[0].edited_response.as_deref().unwrap();
+    let note = detail.tags[0].note.as_deref().unwrap();
+    assert!(!ed.contains(&fake_ed));
+    assert!(ed.contains("[REDACTED:anthropic_api_key]"));
+    assert!(!note.contains(&fake_note));
+    assert!(note.contains("[REDACTED:huggingface_token]"));
+}

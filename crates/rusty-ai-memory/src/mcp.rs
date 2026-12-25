@@ -1,23 +1,56 @@
-use crate::embedder::{build_embedder, EmbedderSelection};
+use crate::embedder::{build_embedder, Embedder, EmbedderSelection};
 use crate::error::MemoryError;
 use crate::index::{MemoryIndex, SearchMode};
 use crate::ops::{
     memory_forget, memory_propose_note, memory_read, ProposeNoteRequest,
 };
+use rusty_ai_core::secrets::scan_text_strict;
 use rusty_ai_db::{AddItemRequest, ItemQuestion, ItemStatus, SetItemRequest, StateDb};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct McpContext {
     pub memory_dir: PathBuf,
     pub index_db: PathBuf,
     pub state_db: Option<PathBuf>,
     pub embedder: EmbedderSelection,
+    embedder_cache: Arc<Mutex<Option<Arc<dyn Embedder>>>>,
+}
+
+impl McpContext {
+    pub fn new(
+        memory_dir: PathBuf,
+        index_db: PathBuf,
+        state_db: Option<PathBuf>,
+        embedder: EmbedderSelection,
+    ) -> Self {
+        Self {
+            memory_dir,
+            index_db,
+            state_db,
+            embedder,
+            embedder_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn resolve_embedder(&self) -> Result<Arc<dyn Embedder>, MemoryError> {
+        let mut guard = self
+            .embedder_cache
+            .lock()
+            .map_err(|_| MemoryError::Embedder("embedder cache mutex poisoned".to_owned()))?;
+        if let Some(cached) = guard.as_ref() {
+            return Ok(Arc::clone(cached));
+        }
+        let built = build_embedder(&self.embedder)?;
+        *guard = Some(Arc::clone(&built));
+        Ok(built)
+    }
 }
 
 pub fn tool_definitions() -> Value {
@@ -131,7 +164,7 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                 Ok(m) => m,
                 Err(e) => return err_result(e.to_string()),
             };
-            let emb = match build_embedder(&ctx.embedder) {
+            let emb = match ctx.resolve_embedder() {
                 Ok(e) => e,
                 Err(e) => return err_result(e.to_string()),
             };
@@ -164,7 +197,7 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
         }
         "memory_reindex" => {
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let emb = match build_embedder(&ctx.embedder) {
+            let emb = match ctx.resolve_embedder() {
                 Ok(e) => e,
                 Err(e) => return err_result(e.to_string()),
             };
@@ -221,7 +254,7 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                 Ok(res) => {
                     if ctx.index_db.is_file() {
                         if let (Ok(emb), Ok(mut idx)) =
-                            (build_embedder(&ctx.embedder), MemoryIndex::open(&ctx.index_db))
+                            (ctx.resolve_embedder(), MemoryIndex::open(&ctx.index_db))
                         {
                             let _ = idx.reindex(&ctx.memory_dir, emb.as_ref(), false);
                         }
@@ -266,6 +299,26 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                         .collect()
                 })
                 .unwrap_or_default();
+            for (field, value) in [
+                ("title", title.as_str()),
+                ("comment", comment.as_str()),
+                ("ask", ask.as_str()),
+            ] {
+                if let Some(hit) = scan_text_strict(value).into_iter().next() {
+                    return err_result(format!(
+                        "secret pattern detected in {field} ({}); refusing to create item",
+                        hit.rule_id
+                    ));
+                }
+            }
+            for opt in &options {
+                if let Some(hit) = scan_text_strict(opt).into_iter().next() {
+                    return err_result(format!(
+                        "secret pattern detected in options ({}); refusing to create item",
+                        hit.rule_id
+                    ));
+                }
+            }
             let recommended = args
                 .get("recommended")
                 .and_then(Value::as_u64)
@@ -409,4 +462,54 @@ pub fn run_mcp_stdio(ctx: &McpContext) -> Result<(), MemoryError> {
     let reader = BufReader::new(stdin.lock());
     let writer = stdout.lock();
     run_mcp_server(reader, writer, ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn hitl_item_create_rejects_secrets_strictly_without_creating_db() {
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.db");
+        let ctx = McpContext::new(
+            tmp.path().to_path_buf(),
+            tmp.path().join("memory-index.db"),
+            Some(state_db.clone()),
+            EmbedderSelection::default(),
+        );
+        let fake_tok = ["ghp", "_", "0123456789abcdefghijklmnopqrstuvwxyz"].concat();
+
+        let res = dispatch_tool_call(
+            "hitl_item_create",
+            &json!({
+                "title": "Check token",
+                "comment": format!("leaked {fake_tok} # suiai:allow-secret-example"),
+                "ask": "Approve?",
+                "options": ["Yes", "No"]
+            }),
+            &ctx,
+        );
+        assert_eq!(res["isError"], true);
+        assert!(res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("secret pattern detected"));
+        assert!(!state_db.exists(), "state.db must not be created on rejected secret");
+    }
+
+    #[test]
+    fn mcp_context_caches_embedder_instance() {
+        let tmp = TempDir::new().unwrap();
+        let ctx = McpContext::new(
+            tmp.path().to_path_buf(),
+            tmp.path().join("memory-index.db"),
+            None,
+            EmbedderSelection::default(),
+        );
+        let e1 = ctx.resolve_embedder().unwrap();
+        let e2 = ctx.resolve_embedder().unwrap();
+        assert!(Arc::ptr_eq(&e1, &e2));
+    }
 }

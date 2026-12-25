@@ -41,7 +41,7 @@ skills:
   - path: "skills/safe-memory-curate/SKILL.md"
     sha256: "06d04df4d00b9c157c843ab8b29a6c2eee4520e82beadd40a70ef2b1f6fc2dc1"
   - path: "skills/hitl-feedback-triage/SKILL.md"
-    sha256: "1df74300115c0e68de39aa04c4aa4e6251f622d77d54bf1bb47eac67c0fe7b02"
+    sha256: "2b85320de73ab6ab3041945bb7f14d284df994d53965a741874a5ec678e1b79f"
 
 memory:
   repo_path: "../memory"

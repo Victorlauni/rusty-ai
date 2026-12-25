@@ -3,7 +3,7 @@ use crate::markdown::{
     current_utc_year_month, extract_transient_status_lines, protection_reason, sha256_hex,
     to_posix_rel, FenceState,
 };
-use rusty_ai_core::secrets::{scan_added_lines, AddedLine};
+use rusty_ai_core::secrets::scan_text_strict;
 use rusty_ai_db::{
     AddItemRequest, ItemQuestion, ItemStatus, LinkItemRequest, SetItemRequest, StateDb,
 };
@@ -131,6 +131,26 @@ pub fn resolve_existing_confined(memory_dir: &Path, rel_path: &str) -> Result<(S
     Ok((posix, canon_target))
 }
 
+fn reject_symlink_components(canon_root: &Path, rel_clean: &Path) -> Result<(), MemoryError> {
+    let mut cursor = canon_root.to_path_buf();
+    for comp in rel_clean.components() {
+        cursor.push(comp);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(MemoryError::PathViolation(format!(
+                        "symlink component blocked inside target path: '{}'",
+                        rel_clean.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+            Err(err) => return Err(MemoryError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
 pub fn resolve_propose_note_target(memory_dir: &Path, rel_path: &str) -> Result<(String, PathBuf), MemoryError> {
     let clean = validate_relative_components(rel_path)?;
     let posix = to_posix_rel(&clean);
@@ -146,17 +166,22 @@ pub fn resolve_propose_note_target(memory_dir: &Path, rel_path: &str) -> Result<
     }
 
     let canon_root = memory_dir.canonicalize()?;
+    reject_symlink_components(&canon_root, &clean)?;
+
     let notes_root = canon_root.join("notes");
-    if notes_root.exists() {
-        let canon_notes = notes_root.canonicalize()?;
-        if !canon_notes.starts_with(&canon_root) {
+    let canon_notes = if notes_root.exists() {
+        let cn = notes_root.canonicalize()?;
+        if !cn.starts_with(&canon_root) {
             return Err(MemoryError::PathViolation(
                 "notes/ symlink escapes memory directory".to_owned(),
             ));
         }
-    }
+        cn
+    } else {
+        notes_root
+    };
 
-    // Verify any existing ancestor directory inside memory_dir stays confined.
+    // Require every existing ancestor strictly under notes/ to canonicalize within canon_notes.
     let target = canon_root.join(&clean);
     for ancestor in target.ancestors() {
         if ancestor == canon_root {
@@ -164,9 +189,9 @@ pub fn resolve_propose_note_target(memory_dir: &Path, rel_path: &str) -> Result<
         }
         if ancestor.exists() {
             let canon_anc = ancestor.canonicalize()?;
-            if !canon_anc.starts_with(&canon_root) {
+            if !canon_anc.starts_with(&canon_notes) {
                 return Err(MemoryError::PathViolation(format!(
-                    "target escapes memory directory via symlink: '{rel_path}'"
+                    "target escapes notes/ directory via symlink: '{rel_path}'"
                 )));
             }
             break;
@@ -238,17 +263,8 @@ fn current_git_branch(repo_dir: &Path) -> Result<String, MemoryError> {
     Ok(branch)
 }
 
-fn scan_for_secrets(label: &str, text: &str) -> Result<(), MemoryError> {
-    let lines: Vec<AddedLine> = text
-        .lines()
-        .enumerate()
-        .map(|(i, line)| AddedLine {
-            file: Some(label.to_owned()),
-            line_number: i + 1,
-            content: line.to_owned(),
-        })
-        .collect();
-    if let Some(first) = scan_added_lines(&lines).into_iter().next() {
+fn scan_for_secrets(_label: &str, text: &str) -> Result<(), MemoryError> {
+    if let Some(first) = scan_text_strict(text).into_iter().next() {
         return Err(MemoryError::SecretDetected {
             rule_id: first.rule_id,
         });
@@ -414,6 +430,15 @@ pub fn memory_forget(
         ));
     }
     let needle_lower = needle.to_ascii_lowercase();
+
+    if memory_dir.join(".git").exists() {
+        let branch = current_git_branch(memory_dir)?;
+        if matches!(branch.as_str(), "main" | "master") {
+            return Err(MemoryError::GitBranchBlocked(format!(
+                "memory repo branch is '{branch}'; direct forgets on main/master are blocked"
+            )));
+        }
+    }
 
     let memory_path = memory_dir.join("MEMORY.md");
     if !memory_path.is_file() {
@@ -757,6 +782,25 @@ mod tests {
             ),
             Err(MemoryError::SecretDetected { .. })
         ));
+        // Opt-out markers MUST NOT bypass strict secret scan in memory_propose_note.
+        for marker in [
+            "# suiai:allow-secret-example",
+            "# rusty-ai:allow-secret-example",
+        ] {
+            assert!(matches!(
+                memory_propose_note(
+                    feat_repo.path(),
+                    Some(&state_db),
+                    ProposeNoteRequest {
+                        rel_path: "notes/bad-optout.md".to_owned(),
+                        content: format!("token={fake_tok} {marker}\n"),
+                        summary: "s".to_owned(),
+                        open_item: true,
+                    }
+                ),
+                Err(MemoryError::SecretDetected { .. })
+            ));
+        }
 
         // 4. Valid proposal succeeds with LF line endings and opens needs_you item in state.db
         let ok = memory_propose_note(
@@ -788,5 +832,79 @@ mod tests {
         assert_eq!(detail.links.len(), 2);
         assert!(detail.links.iter().any(|l| l.kind == "memory_note" && l.target_ref == "notes/proposal-one.md"));
         assert!(detail.links.iter().any(|l| l.kind == "git_branch" && l.target_ref == "memory/proposal-test"));
+    }
+
+    #[test]
+    fn memory_forget_blocks_main_and_master_git_repos() {
+        for protected_branch in ["main", "master"] {
+            let repo = init_temp_git(protected_branch);
+            fs::write(
+                repo.path().join("MEMORY.md"),
+                "# Memory\n- 2026-12-01 Removable line.\n",
+            )
+            .unwrap();
+            let err = memory_forget(repo.path(), "Removable line", false).unwrap_err();
+            assert!(
+                matches!(err, MemoryError::GitBranchBlocked(_)),
+                "expected GitBranchBlocked on {protected_branch}, got {err:?}"
+            );
+            assert!(!repo.path().join("archive.md").exists());
+        }
+
+        let feat = init_temp_git("memory/forget-ok");
+        fs::write(
+            feat.path().join("MEMORY.md"),
+            "# Memory\n- 2026-12-01 Removable line.\n",
+        )
+        .unwrap();
+        let ok = memory_forget(feat.path(), "Removable line", false).unwrap();
+        assert_eq!(ok.matched_count, 1);
+    }
+
+    #[test]
+    fn resolve_propose_note_target_rejects_symlink_escape_and_dangling_symlinks() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("notes")).unwrap();
+        fs::write(root.join("MEMORY.md"), "# Root\n").unwrap();
+
+        let escape_link = root.join("notes").join("to_root");
+        let dangling_link = root.join("notes").join("dangling.md");
+
+        #[cfg(unix)]
+        let made_escape = std::os::unix::fs::symlink(root, &escape_link).is_ok();
+        #[cfg(unix)]
+        let made_dangling =
+            std::os::unix::fs::symlink(root.join("notes").join("missing-target.md"), &dangling_link)
+                .is_ok();
+
+        #[cfg(windows)]
+        let made_escape = std::os::windows::fs::symlink_dir(root, &escape_link).is_ok();
+        #[cfg(windows)]
+        let made_dangling = std::os::windows::fs::symlink_file(
+            root.join("notes").join("missing-target.md"),
+            &dangling_link,
+        )
+        .is_ok();
+
+        if made_escape {
+            let err = resolve_propose_note_target(root, "notes/to_root/MEMORY.md").unwrap_err();
+            assert!(
+                matches!(err, MemoryError::PathViolation(_)),
+                "expected symlink escape rejection, got {err:?}"
+            );
+        }
+        if made_dangling {
+            let err = resolve_propose_note_target(root, "notes/dangling.md").unwrap_err();
+            assert!(
+                matches!(err, MemoryError::PathViolation(_)),
+                "expected dangling symlink rejection, got {err:?}"
+            );
+        }
+
+        // Normal path under notes/ still succeeds.
+        let (posix, target) = resolve_propose_note_target(root, "notes/safe.md").unwrap();
+        assert_eq!(posix, "notes/safe.md");
+        assert!(target.starts_with(root.canonicalize().unwrap().join("notes")));
     }
 }

@@ -68,9 +68,20 @@ fn secret_rules() -> &'static [SecretRule] {
                 filter_placeholders: false,
             },
             SecretRule {
+                id: "private_key_block",
+                regex: Regex::new(
+                    r"(?s)-----BEGIN (?:(?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY)-----.*?-----END (?:(?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY)-----",
+                )
+                .unwrap(),
+                secret_group: 0,
+                filter_placeholders: false,
+            },
+            SecretRule {
                 id: "private_key_header",
-                regex: Regex::new(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----")
-                    .unwrap(),
+                regex: Regex::new(
+                    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----",
+                )
+                .unwrap(),
                 secret_group: 0,
                 filter_placeholders: false,
             },
@@ -194,6 +205,7 @@ fn find_non_overlapping_matches(text: &str) -> Vec<MatchSpan> {
 }
 
 /// Scans added lines (e.g. from `git diff --cached --unified=0`) for secret patterns.
+/// Honors opt-out fixture markers strictly for git pre-commit hook checks.
 pub fn scan_added_lines(lines: &[AddedLine]) -> Vec<SecretFinding> {
     let mut findings = Vec::new();
     for line in lines {
@@ -211,6 +223,28 @@ pub fn scan_added_lines(lines: &[AddedLine]) -> Vec<SecretFinding> {
         }
     }
     findings
+}
+
+/// Strict full-text secret scan that NEVER honors opt-out fixture comments.
+/// Use on all untrusted LLM, MCP tool, and reflection write paths.
+pub fn scan_text_strict(text: &str) -> Vec<SecretFinding> {
+    find_non_overlapping_matches(text)
+        .into_iter()
+        .map(|span| {
+            let raw = &text[span.start..span.end];
+            let line_number = text.as_bytes()[..span.start]
+                .iter()
+                .filter(|&&b| b == b'\n')
+                .count()
+                + 1;
+            SecretFinding {
+                file: None,
+                line_number,
+                rule_id: span.rule_id.to_owned(),
+                masked_preview: mask_secret(raw),
+            }
+        })
+        .collect()
 }
 
 /// Redacts all detected secret-like substrings, returning the redacted text and counts.
@@ -363,5 +397,50 @@ mod tests {
         assert!(res.redacted_text.contains("[REDACTED:huggingface_token]"));
         assert!(res.redacted_text.contains("api_key = \"[REDACTED:generic_high_signal_secret]\""));
         assert!(res.redacted_text.contains("your_example_placeholder_value_12345"));
+    }
+
+    #[test]
+    fn scan_text_strict_ignores_opt_out_markers() {
+        let token = fake_openai();
+        let text = format!(
+            "line 1 ok\n{token} # suiai:allow-secret-example\n{token} # rusty-ai:allow-secret-example\n"
+        );
+        let findings = scan_text_strict(&text);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].line_number, 2);
+        assert_eq!(findings[0].rule_id, "openai_api_key");
+        assert_eq!(findings[1].line_number, 3);
+        assert_eq!(findings[1].rule_id, "openai_api_key");
+    }
+
+    #[test]
+    fn multiline_pem_blocks_are_fully_detected_and_redacted() {
+        let rsa_begin = ["-----BEGIN ", "RSA ", "PRIVATE KEY-----"].concat();
+        let rsa_end = ["-----END ", "RSA ", "PRIVATE KEY-----"].concat();
+        let enc_begin = ["-----BEGIN ", "ENCRYPTED ", "PRIVATE KEY-----"].concat();
+        let enc_end = ["-----END ", "ENCRYPTED ", "PRIVATE KEY-----"].concat();
+        let fake_b64_a = "MIIEowIBAAKCAQEAtestbase64bodylineONE";
+        let fake_b64_b = "MIIFDjBABgkqhkiG9w0BBQ0wMzAbtestTWO";
+        let payload = format!(
+            "before\n{rsa_begin}\n{fake_b64_a}\n{rsa_end}\nmiddle\n{enc_begin}\n{fake_b64_b}\n{enc_end}\nafter"
+        );
+
+        let strict = scan_text_strict(&payload);
+        assert_eq!(strict.len(), 2);
+        assert_eq!(strict[0].rule_id, "private_key_block");
+        assert_eq!(strict[0].line_number, 2);
+        assert_eq!(strict[1].rule_id, "private_key_block");
+        assert_eq!(strict[1].line_number, 6);
+
+        let red = redact_secret_like(&payload);
+        assert_eq!(red.redaction_count, 2);
+        assert!(!red.redacted_text.contains(fake_b64_a));
+        assert!(!red.redacted_text.contains(fake_b64_b));
+        assert!(!red.redacted_text.contains(&rsa_begin));
+        assert!(!red.redacted_text.contains(&enc_begin));
+        assert_eq!(
+            red.redacted_text,
+            "before\n[REDACTED:private_key_block]\nmiddle\n[REDACTED:private_key_block]\nafter"
+        );
     }
 }
