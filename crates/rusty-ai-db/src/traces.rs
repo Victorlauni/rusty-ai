@@ -511,6 +511,39 @@ impl StateDb {
         Ok(details)
     }
 
+    pub fn list_traces_in_range(
+        &self,
+        start_ms: i64,
+        end_ms_exclusive: i64,
+        limit: usize,
+    ) -> Result<Vec<TraceDetail>, DbError> {
+        let limit = limit.max(1) as i64;
+        let mut stmt = self.conn().prepare(
+            "SELECT id, created_at_ms, session_id, source, model, endpoint,
+                    request_json, response_text, tool_calls_json, prompt_tokens,
+                    completion_tokens, ttft_ms, total_ms, free_vram_mib,
+                    truncated, status, error_text
+             FROM traces
+             WHERE created_at_ms >= ?1 AND created_at_ms < ?2
+             ORDER BY created_at_ms ASC, id ASC
+             LIMIT ?3;",
+        )?;
+        let mut rows = stmt.query(params![start_ms, end_ms_exclusive, limit])?;
+        let mut traces = Vec::new();
+        while let Some(row) = rows.next()? {
+            traces.push(row_to_trace(row)?);
+        }
+        drop(rows);
+        drop(stmt);
+
+        let mut details = Vec::with_capacity(traces.len());
+        for trace in traces {
+            let tags = fetch_tags_for_trace(self, trace.id)?;
+            details.push(TraceDetail { trace, tags });
+        }
+        Ok(details)
+    }
+
     pub fn get_trace(&self, id: i64) -> Result<TraceDetail, DbError> {
         let mut stmt = self.conn().prepare(
             "SELECT id, created_at_ms, session_id, source, model, endpoint,
@@ -919,5 +952,30 @@ mod tests {
                 supported_version: 1
             }
         ));
+    }
+
+    #[test]
+    fn list_traces_in_range_filters_inclusively_and_excludes_upper_bound() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let t1 = db.insert_trace(sample_chat_trace("s1", "a", 1_000)).unwrap();
+        let t2 = db.insert_trace(sample_chat_trace("s2", "b", 2_000)).unwrap();
+        let _t3 = db.insert_trace(sample_chat_trace("s3", "c", 3_000)).unwrap();
+        db.tag_trace(TagTraceRequest {
+            trace_id: t2.id,
+            tag: TraceTagKind::Gold,
+            edited_response: None,
+            note: None,
+        })
+        .unwrap();
+
+        let ranged = db.list_traces_in_range(1_000, 3_000, 10).unwrap();
+        assert_eq!(ranged.len(), 2);
+        assert_eq!(ranged[0].trace.id, t1.id);
+        assert_eq!(ranged[1].trace.id, t2.id);
+        assert_eq!(ranged[1].tags.len(), 1);
+
+        let limited = db.list_traces_in_range(1_000, 3_000, 1).unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].trace.id, t1.id);
     }
 }

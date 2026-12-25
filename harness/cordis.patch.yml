@@ -1,6 +1,6 @@
 # Portable DeepSeek Harness (dsh) profile patch template (Windows 11 + Linux)
 # Render native paths for the currently booted OS with:
-#   python scripts/render_configs.py
+#   rusty-ai render-configs
 # Output: harness/.generated/cordis.patch.yml -> copy to ~/.dsh/profiles/web/cordis.patch.yml
 #
 # NOTE: In Cordis patches, targeting `- id: llm-pi-ai` performs a FULL-LINE
@@ -11,47 +11,40 @@
   config:
     providers:
       local-llama:
-        displayName: "Local llama-server (Qwen3.5-9B Q5_K_M)"
+        displayName: "rusty-ai proxy (Qwen3.5-9B-Q5_K_M)"
         api: openai-completions
-        baseURL: http://127.0.0.1:8080/v1
+        baseURL: http://127.0.0.1:8081/v1
         apiKeyEnv: LLAMA_API_KEY
         models:
           - id: Qwen3.5-9B-Q5_K_M
-            name: "Qwen3.5-9B Q5_K_M (16k q8_0 KV, 100% VRAM)"
+            name: "Qwen3.5-9B-Q5_K_M (16384 ctx, q8_0 KV, 100% VRAM)"
             input: [text]
     defaultModel:
       provider: local-llama
       model: Qwen3.5-9B-Q5_K_M
 
 - insert:
-    - id: mcp-basic-memory
+    - id: mcp-rusty-ai-memory
       name: "@deepseek-ai/dsh-mcp-client"
       config:
-        serverName: basic-memory
+        serverName: rusty-ai-memory
         transport: stdio
-        command: uvx
+        command: "${RUSTY_AI_BIN}"
         args:
-          - "basic-memory"
-          - "mcp"
-          - "--project"
-          - "suiai-memory"
-
-    - id: mcp-hybrid-memory
-      name: "@deepseek-ai/dsh-mcp-client"
-      config:
-        serverName: hybrid-memory
-        transport: stdio
-        command: "${PYTHON_BIN}"
-        args:
-          - "${AGENT_ROOT}/harness/memory_mcp_server.py"
+          - "mcp-memory"
+          - "--root"
+          - "${WORKSPACE_ROOT}"
+          - "--memory-dir"
+          - "${MEMORY_ROOT}"
+          - "--db"
+          - "${AGENT_ROOT}/data/state.db"
+          - "--index-db"
+          - "${AGENT_ROOT}/data/memory-index.db"
         env:
-          MEMORY_REPO_PATH: "${MEMORY_ROOT}"
-          MEMORY_INDEX_DB: "${AGENT_ROOT}/logs/memory-hybrid.db"
-          EMBED_MODEL_ID: "nomic-ai/nomic-embed-text-v1.5"
-          EMBED_DEVICE: "cpu"
           CUDA_VISIBLE_DEVICES: ""
+          EMBED_DEVICE: "cpu"
 
-    # Optional Tier 1 Sandboxed Web Automation (enable in Phase 3+ after installing browser-use):
+    # Optional Tier 1 Sandboxed Web Automation (enable after installing browser-use):
     # - id: mcp-browser-use
     #   name: "@deepseek-ai/dsh-mcp-client"
     #   config:
@@ -65,5 +58,5 @@
     #       - "--cli-mcp"
     #     env:
     #       OPENAI_API_KEY: "local-no-auth"
-    #       OPENAI_BASE_URL: "http://127.0.0.1:8080/v1"
+    #       OPENAI_BASE_URL: "http://127.0.0.1:8081/v1"
     #       OPENAI_MODEL_NAME: "Qwen3.5-9B-Q5_K_M"

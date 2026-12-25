@@ -37,4 +37,15 @@ pub enum MemoryError {
     NotFound(String),
     #[error("invalid argument: {0}")]
     InvalidArgument(String),
+    #[error("embedder error: {0}")]
+    Embedder(String),
+    #[error(
+        "memory index embedder mismatch: indexed with '{indexed_name}' (dim={indexed_dim:?}), active embedder is '{active_name}' (dim={active_dim}); run reindex to rebuild cleanly"
+    )]
+    EmbedderMismatch {
+        indexed_name: String,
+        indexed_dim: Option<usize>,
+        active_name: String,
+        active_dim: usize,
+    },
 }

@@ -2,8 +2,8 @@ use anyhow::Context;
 use clap::{Args, Subcommand};
 use rusty_ai_core::config::{EnvStore, WorkspacePaths};
 use rusty_ai_memory::{
-    memory_forget, memory_read, migrate_transient_status_lines, run_mcp_stdio, HashEmbedder,
-    McpContext, MemoryIndex, SearchMode,
+    build_embedder, memory_forget, memory_read, migrate_transient_status_lines,
+    resolve_embedder_selection, run_mcp_stdio, EmbedderKind, McpContext, MemoryIndex, SearchMode,
 };
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -22,6 +22,18 @@ pub struct McpMemoryArgs {
     /// Override path to memory-index.db.
     #[arg(long)]
     pub index_db: Option<PathBuf>,
+    /// Embedding backend: hash (default, offline) or onnx (CPU-only nomic-embed-text-v1.5).
+    #[arg(long)]
+    pub embedder: Option<String>,
+    /// Force offline pure-Rust HashEmbedder backend.
+    #[arg(long)]
+    pub offline: bool,
+    /// Directory containing ONNX model.onnx and tokenizer.json (when --embedder onnx).
+    #[arg(long)]
+    pub onnx_model_dir: Option<PathBuf>,
+    /// Explicit path to ONNX Runtime shared library (onnxruntime.dll / libonnxruntime.so).
+    #[arg(long)]
+    pub ort_dylib: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -35,6 +47,18 @@ pub struct MemoryArgs {
     /// Override path to memory-index.db.
     #[arg(long, global = true)]
     pub index_db: Option<PathBuf>,
+    /// Embedding backend: hash (default, offline) or onnx (CPU-only nomic-embed-text-v1.5).
+    #[arg(long, global = true)]
+    pub embedder: Option<String>,
+    /// Force offline pure-Rust HashEmbedder backend.
+    #[arg(long, global = true)]
+    pub offline: bool,
+    /// Directory containing ONNX model.onnx and tokenizer.json (when --embedder onnx).
+    #[arg(long, global = true)]
+    pub onnx_model_dir: Option<PathBuf>,
+    /// Explicit path to ONNX Runtime shared library (onnxruntime.dll / libonnxruntime.so).
+    #[arg(long, global = true)]
+    pub ort_dylib: Option<PathBuf>,
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
     pub json: bool,
@@ -103,21 +127,36 @@ pub struct MigrateStatusArgs {
     pub dry_run: bool,
 }
 
-fn resolve_paths_if_needed(
+fn resolve_paths_and_env(
     root: Option<&Path>,
     need_workspace: bool,
-) -> anyhow::Result<Option<WorkspacePaths>> {
+) -> anyhow::Result<(Option<WorkspacePaths>, EnvStore)> {
     if !need_workspace {
-        return Ok(None);
+        return Ok((None, EnvStore::default()));
     }
     let base = WorkspacePaths::resolve(root)?;
     let env = EnvStore::load(&base.env_file)?;
-    Ok(Some(base.with_env(&env)))
+    Ok((Some(base.with_env(&env)), env))
+}
+
+fn parse_cli_embedder(raw: Option<&str>) -> anyhow::Result<Option<EmbedderKind>> {
+    match raw {
+        Some(s) => Ok(Some(EmbedderKind::from_str(s)?)),
+        None => Ok(None),
+    }
 }
 
 pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
     let need_ws = args.memory_dir.is_none() || args.db.is_none() || args.index_db.is_none();
-    let ws = resolve_paths_if_needed(args.root.as_deref(), need_ws)?;
+    let (ws, env) = resolve_paths_and_env(args.root.as_deref(), need_ws)?;
+    let cli_emb = parse_cli_embedder(args.embedder.as_deref())?;
+    let embedder = resolve_embedder_selection(
+        cli_emb,
+        args.offline,
+        args.onnx_model_dir,
+        args.ort_dylib,
+        &env,
+    )?;
 
     let memory_dir = args
         .memory_dir
@@ -135,6 +174,7 @@ pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
         memory_dir,
         index_db,
         state_db,
+        embedder,
     };
     run_mcp_stdio(&ctx)?;
     Ok(())
@@ -147,7 +187,15 @@ pub fn run_memory(args: MemoryArgs) -> anyhow::Result<()> {
         MemoryCommands::Reindex(_) | MemoryCommands::Search(_)
     );
     let need_ws = args.memory_dir.is_none() || (needs_index_db && args.index_db.is_none());
-    let ws = resolve_paths_if_needed(args.root.as_deref(), need_ws)?;
+    let (ws, env) = resolve_paths_and_env(args.root.as_deref(), need_ws)?;
+    let cli_emb = parse_cli_embedder(args.embedder.as_deref())?;
+    let embedder_sel = resolve_embedder_selection(
+        cli_emb,
+        args.offline,
+        args.onnx_model_dir,
+        args.ort_dylib,
+        &env,
+    )?;
 
     let memory_dir = args
         .memory_dir
@@ -160,14 +208,14 @@ pub fn run_memory(args: MemoryArgs) -> anyhow::Result<()> {
     match args.command {
         MemoryCommands::Reindex(r) => {
             let index_db = index_db_opt.context("could not determine --index-db")?;
-            let emb = HashEmbedder::default();
+            let emb = build_embedder(&embedder_sel)?;
             let mut idx = MemoryIndex::open(&index_db)?;
-            let report = idx.reindex(&memory_dir, &emb, r.force)?;
+            let report = idx.reindex(&memory_dir, emb.as_ref(), r.force)?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Indexed {} files ({} unchanged, {} updated, {} removed; +{} -{} chunks) in {} ms [{}]",
+                    "Indexed {} files ({} unchanged, {} updated, {} removed; +{} -{} chunks) in {} ms [{} dim={}]",
                     report.files_scanned,
                     report.files_unchanged,
                     report.files_updated,
@@ -175,29 +223,29 @@ pub fn run_memory(args: MemoryArgs) -> anyhow::Result<()> {
                     report.chunks_updated,
                     report.chunks_removed,
                     report.elapsed_ms,
-                    report.embedder_name
+                    report.embedder_name,
+                    report.embedder_dim
                 );
             }
         }
         MemoryCommands::Search(s) => {
             let index_db = index_db_opt.context("could not determine --index-db")?;
             let mode = SearchMode::from_str(&s.mode)?;
-            let emb = HashEmbedder::default();
+            let emb = build_embedder(&embedder_sel)?;
             let mut idx = MemoryIndex::open(&index_db)?;
-            if !idx.has_indexed_files()? {
-                let _ = idx.reindex(&memory_dir, &emb, false)?;
-            }
-            let res = idx.search(&s.query, s.top_k, mode, &emb)?;
+            let _ = idx.ensure_indexed_for_embedder(&memory_dir, emb.as_ref())?;
+            let res = idx.search(&s.query, s.top_k, mode, emb.as_ref())?;
             if json_out {
                 println!("{}", serde_json::to_string_pretty(&res)?);
             } else if res.hits.is_empty() {
                 println!("No matches found for '{}'.", res.query);
             } else {
                 println!(
-                    "=== Memory Search ({}, {} hits, {}) ===",
+                    "=== Memory Search ({}, {} hits, {} dim={}) ===",
                     res.mode.as_str(),
                     res.hits.len(),
-                    res.embedder_name
+                    res.embedder_name,
+                    res.embedder_dim
                 );
                 for (i, hit) in res.hits.iter().enumerate() {
                     println!(

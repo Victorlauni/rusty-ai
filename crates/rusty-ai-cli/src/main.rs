@@ -2,6 +2,7 @@ mod doctor;
 mod hook;
 mod items_cmd;
 mod memory_cmd;
+mod proactive_cmd;
 mod proxy_cmd;
 mod release_cmd;
 mod render_cmd;
@@ -48,6 +49,12 @@ enum Commands {
     Memory(memory_cmd::MemoryArgs),
     /// Render gitignored dsh configs pointing to rusty-ai-proxy and rusty-ai mcp-memory only.
     RenderConfigs(render_cmd::RenderConfigsArgs),
+    /// Run tool-free nightly memory reflection onto a non-main branch (or --dry-run).
+    Reflect(proactive_cmd::ReflectArgs),
+    /// Run a read-only proactive daily brief with optional --precheck gate.
+    Brief(proactive_cmd::BriefArgs),
+    /// Generate-only OS scheduler templates (never auto-registers tasks).
+    Schedule(proactive_cmd::ScheduleArgs),
     /// Internal detached supervisor process entry point.
     #[command(hide = true)]
     Supervise(runtime_cmd::SuperviseArgs),
@@ -68,6 +75,9 @@ fn run() -> anyhow::Result<bool> {
         Commands::McpMemory(args) => memory_cmd::run_mcp(args).map(|()| true),
         Commands::Memory(args) => memory_cmd::run_memory(args).map(|()| true),
         Commands::RenderConfigs(args) => render_cmd::run(args).map(|()| true),
+        Commands::Reflect(args) => proactive_cmd::run_reflect_cmd(args).map(|()| true),
+        Commands::Brief(args) => proactive_cmd::run_brief_cmd(args).map(|()| true),
+        Commands::Schedule(args) => proactive_cmd::run_schedule_cmd(args).map(|()| true),
         Commands::Supervise(args) => runtime_cmd::run_supervise(args),
     }
 }

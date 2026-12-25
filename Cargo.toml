@@ -6,6 +6,7 @@ members = [
     "crates/rusty-ai-supervisor",
     "crates/rusty-ai-proxy",
     "crates/rusty-ai-memory",
+    "crates/rusty-ai-proactive",
     "crates/rusty-ai-cli",
 ]
 
@@ -23,6 +24,7 @@ futures-util = "0.3.31"
 hex = "0.4.3"
 http = "1.2.0"
 libc = "0.2.169"
+ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
 regex = "1.11.1"
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "stream", "charset", "http2"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
@@ -34,6 +36,7 @@ tempfile = "3.16.0"
 thiserror = "2.0.11"
 tokio = { version = "1.43.0", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util", "process"] }
 tokio-stream = "0.1.17"
+tokenizers = { version = "=0.21.2", default-features = false, features = ["fancy-regex"] }
 uuid = { version = "1.12.1", features = ["v4"] }
 which = "7.0.2"
 windows-sys = { version = "0.59.0", features = [

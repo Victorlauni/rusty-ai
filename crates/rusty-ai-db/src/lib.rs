@@ -1,6 +1,7 @@
 pub mod db;
 pub mod error;
 pub mod items;
+pub mod proactive;
 pub mod schema;
 pub mod traces;
 
@@ -9,6 +10,10 @@ pub use error::DbError;
 pub use items::{
     AddItemRequest, Item, ItemDetail, ItemEvent, ItemLink, ItemQuestion, ItemStatus,
     LinkItemRequest, ListItemsFilter, SetItemRequest,
+};
+pub use proactive::{
+    CatchUpDecision, CatchUpRequest, CreateProactiveRunRequest, ListProactiveRunsFilter,
+    ProactiveRun, ProactiveRunState, TransitionProactiveRunRequest, FUTURE_SLOT_SKEW_MS,
 };
 pub use schema::{SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY};
 pub use traces::{

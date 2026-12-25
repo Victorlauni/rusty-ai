@@ -1,63 +1,37 @@
 #!/bin/sh
-# SUIAI safety pre-commit hook (POSIX sh, LF line endings required)
-# Enforces:
-#   1. No direct commits to 'main' (unless SUIAI_HUMAN_MAIN_OVERRIDE=1).
-#   2. No secret/credential files staged.
-#   3. No secret patterns in staged added lines.
+# rusty-ai safety pre-commit hook shim (POSIX sh, LF line endings required).
+# Delegates branch protection, blocked filenames, and secret scanning to `rusty-ai hook pre-commit`.
 
 set -u
 
-BRANCH=$(git symbolic-ref --short HEAD 2>/dev/null || git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 
-if [ "$BRANCH" = "main" ] && [ "${SUIAI_HUMAN_MAIN_OVERRIDE:-0}" != "1" ]; then
-    echo "ERROR: Direct commits to 'main' are blocked by SUIAI safety policy." >&2
-    echo "       Create a feature/proposal branch and merge via human review." >&2
-    echo "       (Human override only: SUIAI_HUMAN_MAIN_OVERRIDE=1 git commit ...)" >&2
-    exit 1
-fi
-
-# 1. Reject secret/credential filenames
-STAGED_FILES=$(git diff --cached --name-only --diff-filter=ACM)
-if [ -n "$STAGED_FILES" ]; then
-    IFS='
-'
-    for file in $STAGED_FILES; do
-        base=$(basename "$file")
-        case "$base" in
-            .env)
-                echo "ERROR: Refusing to commit secret file '$file'." >&2
-                exit 1
-                ;;
-            .env.example)
-                # Explicit template placeholder file is allowed
-                ;;
-            .env.*)
-                echo "ERROR: Refusing to commit environment file '$file'." >&2
-                exit 1
-                ;;
-            *.pem|*.key|*.p12|*.pfx|id_rsa|id_ed25519)
-                echo "ERROR: Refusing to commit key/certificate file '$file'." >&2
-                exit 1
-                ;;
-        esac
+BIN=""
+if [ -n "${RUSTY_AI_BIN:-}" ] && [ -f "$RUSTY_AI_BIN" ] && [ -x "$RUSTY_AI_BIN" ]; then
+    BIN="$RUSTY_AI_BIN"
+elif command -v rusty-ai >/dev/null 2>&1; then
+    BIN=$(command -v rusty-ai)
+else
+    for candidate in \
+        "$REPO_ROOT/target/release/rusty-ai" \
+        "$REPO_ROOT/target/release/rusty-ai.exe" \
+        "$REPO_ROOT/target/debug/rusty-ai" \
+        "$REPO_ROOT/target/debug/rusty-ai.exe" \
+        "$REPO_ROOT/../agent/target/release/rusty-ai" \
+        "$REPO_ROOT/../agent/target/release/rusty-ai.exe" \
+        "$REPO_ROOT/../agent/target/debug/rusty-ai" \
+        "$REPO_ROOT/../agent/target/debug/rusty-ai.exe"; do
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            BIN="$candidate"
+            break
+        fi
     done
-    unset IFS
 fi
 
-# 2. Scan staged added lines for common secret token patterns
-SECRET_PATTERN='(sk-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{10,}|-----BEGIN (RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----)'
-
-ADDED_HITS=$(git diff --cached --unified=0 -- . ':!.githooks/pre-commit' \
-    | grep -E '^\+[^+]' \
-    | grep -v '# suiai:allow-secret-example' \
-    | grep -E "$SECRET_PATTERN" || true)
-
-if [ -n "$ADDED_HITS" ]; then
-    echo "ERROR: Potential secret detected in staged changes! Commit blocked." >&2
-    echo "       Remove the secret and store credentials in .env or a secret manager." >&2
-    echo "       If a line is a non-secret test fixture, add '# suiai:allow-secret-example'." >&2
-    echo "$ADDED_HITS" | head -n 5 | sed 's/^\+/  > /' >&2
+if [ -z "$BIN" ]; then
+    echo "ERROR: rusty-ai executable not found for pre-commit safety hook." >&2
+    echo "       Build with 'cargo build --workspace' in agent/, install rusty-ai on PATH, or set RUSTY_AI_BIN." >&2
     exit 1
 fi
 
-exit 0
+exec "$BIN" hook pre-commit --repo "$REPO_ROOT"

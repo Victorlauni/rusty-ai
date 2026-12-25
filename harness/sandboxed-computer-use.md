@@ -5,14 +5,14 @@ Choose the lowest-privilege tier that satisfies the task. Never grant unattended
 ## Tier 1: Web Automation (`Browser Use` MCP)
 
 - **Use for:** Reading JS-rendered docs, form drafts, web lookups, isolated browser sessions on **Windows or Linux**.
-- **Wiring:** Run `python scripts/render_configs.py`, then uncomment `mcp-browser-use` in `cordis.patch.yml` (or copy from `mcp-servers.json`), pointed at `http://127.0.0.1:8080/v1`.
+- **Wiring:** Run `rusty-ai render-configs`, then optionally enable `mcp-browser-use` pointed at the loopback trace proxy `http://127.0.0.1:8081/v1`.
 - **Safety:** Do not submit payments, change credentials, or bypass anti-bot/CAPTCHA checks. Require human confirmation before irreversible submissions.
 
 ## Tier 2: Light Native Desktop (`dsh` Built-in Computer Use)
 
 - **Use for:** Trusted local desktop apps where per-app approval is appropriate.
 - **Wiring:** Enable the **Computer use** built-in plugin inside DeepSeek Harness (`cua-mcp` profile).
-- **Mandatory Gate:** Keep `DSH_CUA_CONSENT=elicit` in `.env` and `harness/proactive_trigger.py` so every app interaction requires explicit human approval. Never set `DSH_CUA_CONSENT=allow` for general proactive runs.
+- **Mandatory Gate:** Keep `DSH_CUA_CONSENT=elicit` in `.env`, `rusty-ai brief --backend dsh`, and generated templates from `rusty-ai schedule render` so every app interaction requires explicit human approval. Never set `DSH_CUA_CONSENT=allow` for general proactive runs.
 
 ## Tier 3: Untrusted / Isolated Execution (`NVIDIA NOCA` + Multipass VM)
 

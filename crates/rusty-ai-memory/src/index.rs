@@ -113,6 +113,7 @@ pub struct ReindexReport {
     pub chunks_removed: usize,
     pub elapsed_ms: u64,
     pub embedder_name: String,
+    pub embedder_dim: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +133,7 @@ pub struct SearchResponse {
     pub query: String,
     pub mode: SearchMode,
     pub embedder_name: String,
+    pub embedder_dim: usize,
     pub hits: Vec<SearchHit>,
 }
 
@@ -200,6 +202,45 @@ impl MemoryIndex {
         Ok(count > 0)
     }
 
+    pub fn stored_embedder_meta(&self) -> Result<(Option<String>, Option<usize>), MemoryError> {
+        let name: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'embedder_name';",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let dim_raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'embedder_dim';",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let dim = dim_raw.and_then(|s| s.trim().parse::<usize>().ok());
+        Ok((name, dim))
+    }
+
+    pub fn needs_embedder_reindex(&self, embedder: &dyn Embedder) -> Result<bool, MemoryError> {
+        let (name, dim) = self.stored_embedder_meta()?;
+        Ok(name.as_deref() != Some(embedder.name()) || dim != Some(embedder.dim()))
+    }
+
+    pub fn ensure_indexed_for_embedder(
+        &mut self,
+        memory_dir: &Path,
+        embedder: &dyn Embedder,
+    ) -> Result<Option<ReindexReport>, MemoryError> {
+        if !self.has_indexed_files()? || self.needs_embedder_reindex(embedder)? {
+            let report = self.reindex(memory_dir, embedder, false)?;
+            Ok(Some(report))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn reindex(
         &mut self,
         memory_dir: &Path,
@@ -210,6 +251,7 @@ impl MemoryIndex {
         let files = collect_memory_markdown_files(memory_dir, DEFAULT_MAX_WALK_DEPTH)?;
         let files_scanned = files.len();
         let embedder_name = embedder.name().to_owned();
+        let embedder_dim = embedder.dim();
 
         let tx = self
             .conn
@@ -222,7 +264,17 @@ impl MemoryIndex {
                 |r| r.get(0),
             )
             .optional()?;
-        let force_all = force || prev_embedder.as_deref() != Some(embedder_name.as_str());
+        let prev_dim: Option<usize> = tx
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'embedder_dim';",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .and_then(|s: String| s.trim().parse::<usize>().ok());
+        let backend_changed =
+            prev_embedder.as_deref() != Some(embedder_name.as_str()) || prev_dim != Some(embedder_dim);
+        let force_all = force || backend_changed;
 
         let mut existing: HashMap<String, String> = HashMap::new();
         {
@@ -239,6 +291,15 @@ impl MemoryIndex {
         let mut files_updated = 0usize;
         let mut chunks_updated = 0usize;
         let mut chunks_removed = 0usize;
+
+        if backend_changed {
+            // Drop any chunks created under a different embedder/dimension so FTS5 and vectors stay uniform.
+            let stale_chunks = tx.execute(
+                "DELETE FROM memory_chunks WHERE embedder_name != ?1;",
+                params![embedder_name],
+            )?;
+            chunks_removed += stale_chunks;
+        }
 
         for (rel_path, full_path) in &files {
             seen_paths.insert(rel_path.clone());
@@ -282,10 +343,10 @@ impl MemoryIndex {
                     .iter()
                     .map(|c| format!("{}\n{}", c.heading, c.content))
                     .collect();
-                let embeddings = embedder.embed_batch(&inputs)?;
+                let embeddings = embedder.embed_documents(&inputs)?;
                 if embeddings.len() != chunks.len() {
                     return Err(MemoryError::InvalidArgument(
-                        "embed_batch returned mismatched vector count".to_owned(),
+                        "embed_documents returned mismatched vector count".to_owned(),
                     ));
                 }
                 let mut ins = tx.prepare(
@@ -332,6 +393,11 @@ impl MemoryIndex {
              ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
             params![embedder_name],
         )?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('embedder_dim', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![embedder_dim.to_string()],
+        )?;
         tx.commit()?;
 
         if let Some(p) = &self.path {
@@ -347,6 +413,7 @@ impl MemoryIndex {
             chunks_removed,
             elapsed_ms: started.elapsed().as_millis() as u64,
             embedder_name,
+            embedder_dim,
         })
     }
 
@@ -387,7 +454,20 @@ impl MemoryIndex {
 
         let mut vec_ranks: HashMap<i64, usize> = HashMap::new();
         if matches!(mode, SearchMode::Hybrid | SearchMode::Vec) {
-            let query_vec = embedder.embed_one(trimmed)?;
+            if self.has_indexed_files()? {
+                let (indexed_name, indexed_dim) = self.stored_embedder_meta()?;
+                if indexed_name.as_deref() != Some(embedder.name())
+                    || indexed_dim != Some(embedder.dim())
+                {
+                    return Err(MemoryError::EmbedderMismatch {
+                        indexed_name: indexed_name.unwrap_or_else(|| "unknown".to_owned()),
+                        indexed_dim,
+                        active_name: embedder.name().to_owned(),
+                        active_dim: embedder.dim(),
+                    });
+                }
+            }
+            let query_vec = embedder.embed_query(trimmed)?;
             let mut stmt = self
                 .conn
                 .prepare("SELECT id, embedding_blob FROM memory_chunks WHERE embedder_name = ?1;")?;
@@ -398,6 +478,9 @@ impl MemoryIndex {
             for row in rows {
                 let (id, blob) = row?;
                 let emb = decode_f32_le(&blob);
+                if emb.len() != query_vec.len() {
+                    continue;
+                }
                 let sim = cosine_similarity(&query_vec, &emb);
                 if sim > 0.0 {
                     scored.push((id, sim));
@@ -451,6 +534,7 @@ impl MemoryIndex {
             query: trimmed.to_owned(),
             mode,
             embedder_name: embedder.name().to_owned(),
+            embedder_dim: embedder.dim(),
             hits,
         })
     }
@@ -705,5 +789,89 @@ mod tests {
                 supported_version: 1
             }
         ));
+    }
+
+    #[test]
+    fn switching_embedder_backend_or_dimension_rejects_mismatch_and_cleanly_reindexes() {
+        struct AltEmbedder {
+            name: &'static str,
+            dim: usize,
+        }
+        impl Embedder for AltEmbedder {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn dim(&self) -> usize {
+                self.dim
+            }
+            fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemoryError> {
+                Ok(texts
+                    .iter()
+                    .map(|t| {
+                        let mut v = vec![0.0f32; self.dim];
+                        v[0] = (t.len().max(1)) as f32;
+                        v[self.dim - 1] = 1.0;
+                        v
+                    })
+                    .collect())
+            }
+        }
+
+        let mem = TempDir::new().unwrap();
+        fs::write(mem.path().join("MEMORY.md"), "# Memory\n\nGPU VRAM budget notes.\n").unwrap();
+
+        let hash_emb = HashEmbedder::new(256);
+        let alt_emb = AltEmbedder {
+            name: "mock-alt-embed",
+            dim: 128,
+        };
+
+        let mut idx = MemoryIndex::open_in_memory().unwrap();
+        let r1 = idx.reindex(mem.path(), &hash_emb, false).unwrap();
+        assert_eq!(r1.embedder_name, "hash-ngram-v1");
+        assert_eq!(r1.embedder_dim, 256);
+        assert_eq!(
+            idx.stored_embedder_meta().unwrap(),
+            (Some("hash-ngram-v1".to_owned()), Some(256))
+        );
+        assert!(!idx.needs_embedder_reindex(&hash_emb).unwrap());
+        assert!(idx.needs_embedder_reindex(&alt_emb).unwrap());
+
+        // Searching with mismatched active embedder must fail instead of mixing dimensions.
+        let mismatch = idx.search("VRAM", 5, SearchMode::Hybrid, &alt_emb).unwrap_err();
+        assert!(matches!(
+            mismatch,
+            MemoryError::EmbedderMismatch {
+                indexed_dim: Some(256),
+                active_dim: 128,
+                ..
+            }
+        ));
+
+        // ensure_indexed_for_embedder cleanly rebuilds all chunks with the new backend/dim.
+        let r2 = idx
+            .ensure_indexed_for_embedder(mem.path(), &alt_emb)
+            .unwrap()
+            .expect("must trigger reindex on backend change");
+        assert_eq!(r2.embedder_name, "mock-alt-embed");
+        assert_eq!(r2.embedder_dim, 128);
+        assert_eq!(r2.files_updated, 1);
+        assert_eq!(
+            idx.stored_embedder_meta().unwrap(),
+            (Some("mock-alt-embed".to_owned()), Some(128))
+        );
+        let remaining_old: i64 = idx
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_chunks WHERE embedder_name != 'mock-alt-embed';",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining_old, 0);
+
+        let search_ok = idx.search("VRAM", 5, SearchMode::Vec, &alt_emb).unwrap();
+        assert_eq!(search_ok.embedder_dim, 128);
+        assert_eq!(search_ok.hits.len(), 1);
     }
 }

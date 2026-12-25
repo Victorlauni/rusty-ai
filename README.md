@@ -1,42 +1,64 @@
-# SUIAI — Local Proactive HITL-Evolving AI Partner (Dual-Boot Windows 11 + Linux)
+# `rusty-ai` — Local Proactive HITL-Evolving AI Partner
 
-Scaffold, guardrails, configs, and **cross-platform Python 3** operational scripts for a local-first, human-in-the-loop (HITL) evolving AI partner running identically on **Windows 11 and native Linux** (RTX 4070 Ti 12 GB VRAM / 32 GB RAM).
+Cross-platform Rust control plane (**7-crate Cargo workspace**, `edition = "2021"`, MSRV `1.84`) for a local-first, human-in-the-loop (HITL) evolving AI partner running identically on **Windows 11 and Linux** (RTX 4070 Ti 12 GB VRAM / 32 GB RAM).
 
 Two separate Git repositories (**SHA-256 object format**, `--object-format=sha256`) live side by side (`./agent` and `./memory`):
 
-- `agent/` — Inference configs, `dsh` harness templates, prompts, skills, evals, training pipeline, cross-platform Python scripts (`scripts/suiai.py`), Docker Compose MLflow stack, and `agent-release.yaml`.
-- `memory/` (`../memory`) — Human-readable Markdown memory (`MEMORY.md` and `notes/`), exposed via MCP and indexed on CPU only.
+- `agent/` — 7-crate Rust control plane (`rusty-ai`), `dsh` harness templates, prompts, skills, evals, Phase 6 training scripts (`training/`), Docker Compose MLflow stack, and `agent-release.yaml`.
+- `memory/` (`../memory`) — Human-readable Markdown memory (`MEMORY.md`, `notes/`, `journal/`, `memory/`, `archive.md`), exposed via `rusty-ai mcp-memory` and indexed on CPU only.
+
+## Workspace Crates
+
+| Crate | Purpose |
+|-------|---------|
+| `rusty-ai-core` | Path/env config (`RUSTY_AI_*` -> `SUIAI_*`), release manifest + streaming SHA-256, read-only command allowlist, secret scanner/redactor, quiet `NO_REPLY` + untrusted fencing |
+| `rusty-ai-db` | Single WAL SQLite `state.db` with `write_floor` protection: `traces`, `trace_tags`, event-sourced HITL `items`, and `proactive_runs` with single-slot catch-up |
+| `rusty-ai-supervisor` | Two-tier VRAM preflight gate, crash-loop brake, Win32 Job Object / Unix process-group containment, PID + start-time identity, clean stop + reclaimed VRAM reporting |
+| `rusty-ai-proxy` | Loopback OpenAI-compatible trace & safety proxy (`127.0.0.1:8081/v1`) with SSE pass-through, secret redaction, and non-blocking `state.db` trace capture |
+| `rusty-ai-memory` | CPU-only hybrid retrieval (`SQLite FTS5` + vector RRF `k=60`), deterministic status-line migration, owner-rule immunity, `rusty-ai mcp-memory` stdio JSON-RPC 2.0 server, default `HashEmbedder` + optional `--features onnx-embed` CPU-only `nomic-embed-text-v1.5` backend |
+| `rusty-ai-proactive` | Zero-LLM `--precheck` gate, single-slot crash/sleep catch-up, tool-free `reflect` with exact line-hash & <=25% loss validation onto `agent/memory-YYYY-MM-DD`, read-only `brief` with `NO_REPLY` handling, and generate-only `schedule render` |
+| `rusty-ai-cli` | Unified `rusty-ai` binary exposing all control-plane, hook, memory, proxy, trace, items, and proactive subcommands |
 
 ## Hard Constraints
 
-1. **VRAM Rule:** Active LLM (`Qwen3.5-9B` `Q5_K_M`, 16k `q8_0` KV cache, Flash Attention on) stays **100% in VRAM** (`--n-gpu-layers 999`, `--no-mmap`). Embeddings, vector indexes, and MLflow run strictly on CPU/RAM.
-2. **Safety Rule:** Never commit directly to `main` (enforced by `.githooks/pre-commit`), never execute unapproved host shell commands, never store secrets in Git or Markdown memory, keep `DSH_CUA_CONSENT=elicit`.
-3. **Human Gate:** No multi-GB model downloads, package-manager/admin installs without explicit confirmation. Complete and verify each phase in order.
+1. **VRAM Rule:** Active LLM (`Qwen3.5-9B` `Q5_K_M`, 16k `q8_0` KV cache, Flash Attention on) stays **100% in VRAM** (`--n-gpu-layers 999`, `--no-mmap`). Embeddings (default `HashEmbedder` or optional CPU-only `onnx-embed`), vector indexes, and MLflow run strictly on CPU/RAM (0 GB VRAM).
+2. **Safety Rule:** Never commit directly to `main` (enforced by thin POSIX `.githooks/pre-commit` shims calling `rusty-ai hook pre-commit`), never execute unapproved host shell commands, never store secrets in Git/memory/traces, keep `DSH_CUA_CONSENT=elicit`.
+3. **Human Gate:** No silent multi-GB downloads, package/admin installs, or auto-registered OS scheduled tasks (`rusty-ai schedule render` is generate-only).
 
-## Unified Cross-Platform CLI
-
-Use the exact same commands on **Windows** and **Linux**:
+## Quick Start
 
 ```sh
-# Direct (works identically on both OSes):
-python scripts/suiai.py verify-phase1
-python scripts/suiai.py check-prereqs
-python scripts/suiai.py render-configs
+# Build (default offline pure-Rust HashEmbedder; 0 downloads)
+cargo build --workspace
 
-# Convenience shims:
-./scripts/suiai.sh check-prereqs       # Linux
-.\scripts\suiai.ps1 check-prereqs      # Windows
+# Optional CPU-only ONNX embedding backend (requires local model.onnx, tokenizer.json, and ORT dylib)
+cargo check --workspace --features onnx-embed
+
+# Read-only health check & config rendering
+rusty-ai doctor --skip-hash
+rusty-ai render-configs
+
+# Runtime supervisor + loopback trace proxy (:8081 -> llama-server :8080)
+rusty-ai start --skip-hash
+rusty-ai status
+rusty-ai trace list
+rusty-ai stop
+
+# HITL items & CPU-only hybrid memory
+rusty-ai items list
+rusty-ai memory reindex
+rusty-ai memory search "VRAM budget" --mode hybrid
+rusty-ai mcp-memory
+
+# Proactive automation (generate-only scheduler templates; proposal-only reflection)
+rusty-ai reflect --dry-run
+rusty-ai brief --precheck "git status --short"
+rusty-ai schedule render --os windows   # or linux | macos
 ```
 
-`scripts/render_configs.py` materializes native absolute paths for whichever OS you are currently booted into inside `harness/.generated/` (gitignored), keeping tracked templates 100% portable.
+## Milestone Status
 
-## Phased Rollout
-
-| Phase | Scope | Status |
-|-------|-------|--------|
-| **Phase 1** | Dual-boot repo layout, POSIX Git safety hooks, memory repo, portable templates, prompts, skills, evals, CPU hybrid index & MCP server, training scripts, cross-platform Python ops scripts, automated verification | Ready for verification |
-| **Phase 2** | Install native CUDA `llama-server`, DeepSeek Harness (`dsh`), `uv` venvs (`dvc`, `basic-memory`, `sqlite-vec`, `sentence-transformers`, `mlflow`), `promptfoo`; download `Qwen3.5-9B-Q5_K_M.gguf` + `nomic-embed-text-v1.5` | Awaiting confirmation |
-| **Phase 3** | Boot `llama-server` + verify 100% VRAM residency, render & install `dsh` profile patch, wire `Basic Memory` + CPU hybrid MCP server, run initial `promptfoo` baseline | Pending |
-| **Phase 4** | Start Docker MLflow stack (`docker-compose.yml`), initialize DVC local remote, verify end-to-end trace logging & HITL tagging | Pending |
-| **Phase 5** | Register proactive triggers (`harness/proactive_trigger.py`) via Task Scheduler (Windows) or `cron`/`systemd` (Linux) in proposal-only mode | Pending |
-| **Phase 6** | Execute first Unsloth/TRL QLoRA/DPO evolution cycle (native Linux or WSL2/Windows, with `llama-server` stopped), convert adapter to GGUF, gate with `promptfoo`, promote via `scripts/promote_release.py` | Pending |
+| Milestone | Scope | Status |
+|-----------|-------|--------|
+| **M1 — Slices 1–4** | 7-crate Rust control plane (`core`, `db`, `supervisor`, `proxy`, `memory`, `proactive`, `cli`), optional CPU `onnx-embed` feature, thin POSIX `.githooks/pre-commit` shim, legacy Python control-plane retirement | Implemented on `feat/m1-rust-control-plane` |
+| **M2+** | Live evolution cycle (`training/` QLoRA/DPO with `llama-server` stopped), GGUF conversion, `promptfoo` eval gate, release promotion (`scripts/promote_release.py`) | Planned |

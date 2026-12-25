@@ -6,8 +6,12 @@ pub mod mcp;
 pub mod ops;
 
 pub use embedder::{
-    cosine_similarity, decode_f32_le, encode_f32_le, Embedder, HashEmbedder, DEFAULT_HASH_DIM,
+    build_embedder, cosine_similarity, decode_f32_le, encode_f32_le, is_onnx_embed_compiled,
+    resolve_embedder_selection, Embedder, EmbedderKind, EmbedderSelection, HashEmbedder,
+    OnnxEmbedderConfig, DEFAULT_HASH_DIM, DEFAULT_ONNX_DIM, ONNX_EMBEDDER_NAME,
 };
+#[cfg(feature = "onnx-embed")]
+pub use embedder::OnnxEmbedder;
 pub use error::MemoryError;
 pub use index::{
     MemoryIndex, ReindexReport, SearchHit, SearchMode, SearchResponse, RRF_K,

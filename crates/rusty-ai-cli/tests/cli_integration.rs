@@ -802,3 +802,216 @@ fn render_configs_wires_proxy_and_rusty_ai_memory_only() {
     assert!(!cordis.contains(":8080"));
     assert!(!mcp.contains('\\'));
 }
+
+#[test]
+fn schedule_render_generates_templates_for_all_os_targets() {
+    for (os_flag, expected_file, expected_needle) in [
+        ("linux", "rusty-ai-brief.service", "DSH_CUA_CONSENT=elicit"),
+        ("windows", "RustyAI-Brief.xml", "<StartWhenAvailable>true</StartWhenAvailable>"),
+        ("macos", "com.rusty-ai.brief.plist", "StartCalendarInterval"),
+    ] {
+        let out = rusty_ai()
+            .args(["schedule", "render", "--os", os_flag, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "schedule render --os {os_flag} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["generate_only"], true);
+        assert_eq!(parsed["os"], os_flag);
+        let files = parsed["files"].as_array().unwrap();
+        let target = files
+            .iter()
+            .find(|f| f["filename"] == expected_file)
+            .unwrap_or_else(|| panic!("missing {expected_file} for {os_flag}"));
+        assert!(target["content"].as_str().unwrap().contains(expected_needle));
+    }
+}
+
+#[test]
+fn brief_cli_precheck_enforces_allowlist_and_records_skipped_precheck() {
+    let mem = init_temp_repo("bootstrap/cli-brief");
+    fs::write(mem.path().join("MEMORY.md"), "# Memory\n").unwrap();
+    let non_git = TempDir::new().unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let state_db = db_dir.path().join("state.db");
+
+    // Disallowed command must fail before spawning.
+    let bad = rusty_ai()
+        .args([
+            "brief",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--db",
+            state_db.to_str().unwrap(),
+            "--precheck",
+            "sh -c true",
+        ])
+        .current_dir(non_git.path())
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("allowlist"));
+
+    // Allowed read-only command exiting non-zero records skipped_precheck without contacting proxy.
+    let skipped = rusty_ai()
+        .args([
+            "brief",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--db",
+            state_db.to_str().unwrap(),
+            "--precheck",
+            "git rev-parse --verify definitely-missing-ref",
+            "--proxy-url",
+            "http://127.0.0.1:9/v1/chat/completions",
+            "--json",
+        ])
+        .current_dir(non_git.path())
+        .output()
+        .unwrap();
+    assert!(
+        skipped.status.success(),
+        "expected skipped_precheck to exit 0: {}",
+        String::from_utf8_lossy(&skipped.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&skipped.stdout).unwrap();
+    assert_eq!(rep["skipped_precheck"], true);
+    assert_eq!(rep["quiet"], true);
+    let run_id = rep["run_id"].as_i64().unwrap();
+    let db = rusty_ai_db::StateDb::open(&state_db).unwrap();
+    let run = db.get_proactive_run(run_id).unwrap();
+    assert_eq!(run.state, rusty_ai_db::ProactiveRunState::SkippedPrecheck);
+}
+
+#[test]
+fn reflect_cli_dry_run_against_mock_http_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let mem = init_temp_repo("bootstrap/cli-reflect");
+    fs::write(
+        mem.path().join("MEMORY.md"),
+        "# Memory\n- Rule: Keep LLM in VRAM.\n- 2026-12-01 PR #11 commit 1a2b3c4 CI green waiting\n",
+    )
+    .unwrap();
+    let db_dir = TempDir::new().unwrap();
+    let state_db = db_dir.path().join("state.db");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let body = r#"{"id":"m1","choices":[{"index":0,"message":{"role":"assistant","content":"{\"summary\":\"No ops needed\",\"ops\":[]}"},"finish_reason":"stop"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let out = rusty_ai()
+        .args([
+            "reflect",
+            "--dry-run",
+            "--date",
+            "2026-12-24",
+            "--memory-dir",
+            mem.path().to_str().unwrap(),
+            "--db",
+            state_db.to_str().unwrap(),
+            "--proxy-url",
+            &format!("http://{addr}/v1/chat/completions"),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "reflect --dry-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rep["dry_run"], true);
+    assert_eq!(rep["migrated_status_lines"].as_array().unwrap().len(), 1);
+    assert_eq!(rep["validated_ops"], 0);
+    assert!(!mem.path().join("journal").exists());
+}
+
+#[test]
+fn posix_pre_commit_hook_shim_blocks_main_and_secrets_and_passes_clean_commit() {
+    let hook_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.githooks/pre-commit");
+    let hook_bytes = fs::read(&hook_src).unwrap();
+    assert!(!hook_bytes.contains(&b'\r'), ".githooks/pre-commit must use LF only");
+
+    let repo = init_temp_repo("main");
+    fs::create_dir_all(repo.path().join(".githooks")).unwrap();
+    fs::write(repo.path().join(".githooks/pre-commit"), &hook_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(repo.path().join(".githooks/pre-commit"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(repo.path().join(".githooks/pre-commit"), perms).unwrap();
+    }
+    git_in(repo.path(), &["config", "core.hooksPath", ".githooks"]);
+    let bin = env!("CARGO_BIN_EXE_rusty-ai").replace('\\', "/");
+
+    // 1. Blocked on main
+    fs::write(repo.path().join("ok.txt"), "hello\n").unwrap();
+    git_in(repo.path(), &["add", "ok.txt"]);
+    let main_commit = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["commit", "-m", "blocked main"])
+        .env("RUSTY_AI_BIN", &bin)
+        .env_remove("RUSTY_AI_HUMAN_MAIN_OVERRIDE")
+        .env_remove("SUIAI_HUMAN_MAIN_OVERRIDE")
+        .output()
+        .unwrap();
+    assert!(!main_commit.status.success());
+    assert!(String::from_utf8_lossy(&main_commit.stderr).contains("Direct commits to 'main'"));
+
+    // 2. Switch to feature branch; secret commit blocked
+    git_in(repo.path(), &["checkout", "-b", "feat/hook-check"]);
+    let fake_tok = ["sk", "-", "ant", "-", "shimtestABCDEFGHIJKLMNOPQRST"].concat();
+    fs::write(repo.path().join("bad.txt"), format!("k={fake_tok}\n")).unwrap();
+    git_in(repo.path(), &["add", "bad.txt"]);
+    let secret_commit = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["commit", "-m", "blocked secret"])
+        .env("RUSTY_AI_BIN", &bin)
+        .output()
+        .unwrap();
+    assert!(!secret_commit.status.success());
+    assert!(String::from_utf8_lossy(&secret_commit.stderr).contains("Potential secret detected"));
+    git_in(repo.path(), &["reset", "HEAD", "--", "bad.txt"]);
+    let _ = fs::remove_file(repo.path().join("bad.txt"));
+
+    // 3. Clean commit passes
+    let clean_commit = Command::new("git")
+        .arg("-C")
+        .arg(repo.path())
+        .args(["commit", "-m", "clean feature commit"])
+        .env("RUSTY_AI_BIN", &bin)
+        .output()
+        .unwrap();
+    assert!(
+        clean_commit.status.success(),
+        "expected clean commit via POSIX shim to pass: stderr={}",
+        String::from_utf8_lossy(&clean_commit.stderr)
+    );
+}

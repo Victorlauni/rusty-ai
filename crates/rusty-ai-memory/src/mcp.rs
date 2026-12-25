@@ -1,4 +1,4 @@
-use crate::embedder::HashEmbedder;
+use crate::embedder::{build_embedder, EmbedderSelection};
 use crate::error::MemoryError;
 use crate::index::{MemoryIndex, SearchMode};
 use crate::ops::{
@@ -17,6 +17,7 @@ pub struct McpContext {
     pub memory_dir: PathBuf,
     pub index_db: PathBuf,
     pub state_db: Option<PathBuf>,
+    pub embedder: EmbedderSelection,
 }
 
 pub fn tool_definitions() -> Value {
@@ -130,17 +131,18 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                 Ok(m) => m,
                 Err(e) => return err_result(e.to_string()),
             };
-            let emb = HashEmbedder::default();
+            let emb = match build_embedder(&ctx.embedder) {
+                Ok(e) => e,
+                Err(e) => return err_result(e.to_string()),
+            };
             let mut idx = match MemoryIndex::open(&ctx.index_db) {
                 Ok(i) => i,
                 Err(e) => return err_result(e.to_string()),
             };
-            if !idx.has_indexed_files().unwrap_or(false) {
-                if let Err(e) = idx.reindex(&ctx.memory_dir, &emb, false) {
-                    return err_result(e.to_string());
-                }
+            if let Err(e) = idx.ensure_indexed_for_embedder(&ctx.memory_dir, emb.as_ref()) {
+                return err_result(e.to_string());
             }
-            match idx.search(query, top_k, mode, &emb) {
+            match idx.search(query, top_k, mode, emb.as_ref()) {
                 Ok(res) => text_result(serde_json::to_value(res).unwrap_or(Value::Null), false),
                 Err(e) => err_result(e.to_string()),
             }
@@ -162,12 +164,15 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
         }
         "memory_reindex" => {
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let emb = HashEmbedder::default();
+            let emb = match build_embedder(&ctx.embedder) {
+                Ok(e) => e,
+                Err(e) => return err_result(e.to_string()),
+            };
             let mut idx = match MemoryIndex::open(&ctx.index_db) {
                 Ok(i) => i,
                 Err(e) => return err_result(e.to_string()),
             };
-            match idx.reindex(&ctx.memory_dir, &emb, force) {
+            match idx.reindex(&ctx.memory_dir, emb.as_ref(), force) {
                 Ok(res) => text_result(serde_json::to_value(res).unwrap_or(Value::Null), false),
                 Err(e) => err_result(e.to_string()),
             }
@@ -215,8 +220,10 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
             match memory_forget(&ctx.memory_dir, fact, force) {
                 Ok(res) => {
                     if ctx.index_db.is_file() {
-                        if let Ok(mut idx) = MemoryIndex::open(&ctx.index_db) {
-                            let _ = idx.reindex(&ctx.memory_dir, &HashEmbedder::default(), false);
+                        if let (Ok(emb), Ok(mut idx)) =
+                            (build_embedder(&ctx.embedder), MemoryIndex::open(&ctx.index_db))
+                        {
+                            let _ = idx.reindex(&ctx.memory_dir, emb.as_ref(), false);
                         }
                     }
                     text_result(serde_json::to_value(res).unwrap_or(Value::Null), false)

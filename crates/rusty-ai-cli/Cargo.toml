@@ -8,10 +8,15 @@ rust-version = "1.84"
 name = "rusty-ai"
 path = "src/main.rs"
 
+[features]
+default = []
+onnx-embed = ["rusty-ai-memory/onnx-embed"]
+
 [dependencies]
 rusty-ai-core = { path = "../rusty-ai-core" }
 rusty-ai-db = { path = "../rusty-ai-db" }
 rusty-ai-memory = { path = "../rusty-ai-memory" }
+rusty-ai-proactive = { path = "../rusty-ai-proactive" }
 rusty-ai-proxy = { path = "../rusty-ai-proxy" }
 rusty-ai-supervisor = { path = "../rusty-ai-supervisor" }
 anyhow = { workspace = true }

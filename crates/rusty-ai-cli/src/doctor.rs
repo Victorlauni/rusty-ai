@@ -278,17 +278,27 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
     checks.push(check_git_repo("agent repo", &paths.agent_dir));
     checks.push(check_git_repo("memory repo", &paths.memory_dir));
 
-    // Pre-commit hook file check
+    // Pre-commit hook file check (verify LF-only thin shim delegating to rusty-ai hook pre-commit)
     let agent_hooks_cfg =
         run_git_capture(&paths.agent_dir, &["config", "--get", "core.hooksPath"]).unwrap_or_default();
     if paths.pre_commit_hook.is_file() && agent_hooks_cfg == ".githooks" {
+        let hook_bytes = std::fs::read(&paths.pre_commit_hook).unwrap_or_default();
+        let has_crlf = hook_bytes.contains(&b'\r');
+        let hook_text = String::from_utf8_lossy(&hook_bytes);
+        let delegates_to_rust = hook_text.contains("hook pre-commit");
+        let status = if has_crlf || !delegates_to_rust {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        };
         checks.push(CheckRow {
             area: "Safety".to_owned(),
             item: "pre-commit hook".to_owned(),
-            status: CheckStatus::Ok,
+            status,
             detail: format!(
-                "{} (core.hooksPath={agent_hooks_cfg})",
-                display_path(&paths.pre_commit_hook)
+                "{} (core.hooksPath={agent_hooks_cfg}, lf_only={}, rust_shim={delegates_to_rust})",
+                display_path(&paths.pre_commit_hook),
+                !has_crlf
             ),
         });
     } else {
@@ -303,6 +313,25 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             ),
         });
     }
+
+    // Embedding backend check (CPU-only, 0 GB VRAM)
+    let configured_embedder = env
+        .get_prefixed("EMBEDDER")
+        .unwrap_or_else(|| "hash".to_owned());
+    let onnx_compiled = rusty_ai_memory::is_onnx_embed_compiled();
+    let emb_status = if configured_embedder.eq_ignore_ascii_case("onnx") && !onnx_compiled {
+        CheckStatus::Warn
+    } else {
+        CheckStatus::Ok
+    };
+    checks.push(CheckRow {
+        area: "Memory".to_owned(),
+        item: "Embedder".to_owned(),
+        status: emb_status,
+        detail: format!(
+            "configured={configured_embedder} onnx_embed_feature={onnx_compiled} device=cpu"
+        ),
+    });
 
     // Base GGUF (and optional adapter) existence / SHA-256 check
     if let Some(m) = &manifest {

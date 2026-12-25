@@ -1,12 +1,20 @@
 use crate::error::MemoryError;
+use rusty_ai_core::config::EnvStore;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+#[cfg(feature = "onnx-embed")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
 
 pub const DEFAULT_HASH_DIM: usize = 256;
+pub const DEFAULT_ONNX_DIM: usize = 768;
+pub const DEFAULT_ONNX_MAX_LENGTH: usize = 512;
+pub const ONNX_EMBEDDER_NAME: &str = "onnx-nomic-embed-text-v1.5";
+pub const HASH_EMBEDDER_NAME: &str = "hash-ngram-v1";
 
 /// Strictly CPU-only embedding interface (0 GB VRAM).
-///
-/// The trait is intentionally simple so an optional local CPU ONNX backend
-/// (e.g., `nomic-embed-text-v1.5`) can be plugged in behind a Cargo feature
-/// without affecting offline `rustc 1.84.1` default builds.
 pub trait Embedder: Send + Sync {
     fn name(&self) -> &str;
     fn dim(&self) -> usize;
@@ -18,6 +26,226 @@ pub trait Embedder: Send + Sync {
             .pop()
             .ok_or_else(|| MemoryError::InvalidArgument("embed_batch returned empty result".to_owned()))
     }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemoryError> {
+        self.embed_batch(texts)
+    }
+
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
+        self.embed_one(text)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmbedderKind {
+    #[default]
+    Hash,
+    Onnx,
+}
+
+impl EmbedderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hash => "hash",
+            Self::Onnx => "onnx",
+        }
+    }
+}
+
+impl fmt::Display for EmbedderKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EmbedderKind {
+    type Err = MemoryError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hash" | "hash-ngram" | "hash-ngram-v1" | "offline" => Ok(Self::Hash),
+            "onnx" | "nomic" | "nomic-embed-text-v1.5" | "onnx-nomic-embed-text-v1.5" => {
+                Ok(Self::Onnx)
+            }
+            other => Err(MemoryError::InvalidArgument(format!(
+                "invalid embedder backend '{other}' (expected 'hash' or 'onnx')"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnnxEmbedderConfig {
+    pub model_dir: Option<PathBuf>,
+    pub model_path: Option<PathBuf>,
+    pub tokenizer_path: Option<PathBuf>,
+    pub ort_dylib_path: Option<PathBuf>,
+    pub max_length: usize,
+    pub target_dim: Option<usize>,
+}
+
+impl Default for OnnxEmbedderConfig {
+    fn default() -> Self {
+        Self {
+            model_dir: None,
+            model_path: None,
+            tokenizer_path: None,
+            ort_dylib_path: None,
+            max_length: DEFAULT_ONNX_MAX_LENGTH,
+            target_dim: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EmbedderSelection {
+    pub kind: EmbedderKind,
+    pub offline: bool,
+    pub onnx: OnnxEmbedderConfig,
+}
+
+pub fn is_onnx_embed_compiled() -> bool {
+    cfg!(feature = "onnx-embed")
+}
+
+/// Resolve embedder configuration from CLI flags and `EnvStore`.
+/// `--offline` always forces the pure-Rust zero-download `HashEmbedder`.
+pub fn resolve_embedder_selection(
+    cli_embedder: Option<EmbedderKind>,
+    offline: bool,
+    onnx_model_dir: Option<PathBuf>,
+    ort_dylib: Option<PathBuf>,
+    env: &EnvStore,
+) -> Result<EmbedderSelection, MemoryError> {
+    let kind = if offline {
+        EmbedderKind::Hash
+    } else if let Some(k) = cli_embedder {
+        k
+    } else if let Some(raw) = env.get_prefixed("EMBEDDER") {
+        EmbedderKind::from_str(&raw)?
+    } else {
+        EmbedderKind::Hash
+    };
+
+    let model_dir = onnx_model_dir
+        .or_else(|| env.get_prefixed("ONNX_MODEL_DIR").map(PathBuf::from));
+    let model_path = env.get_prefixed("ONNX_MODEL_PATH").map(PathBuf::from);
+    let tokenizer_path = env.get_prefixed("ONNX_TOKENIZER_PATH").map(PathBuf::from);
+    let ort_dylib_path = ort_dylib
+        .or_else(|| env.get_prefixed("ORT_DYLIB_PATH").map(PathBuf::from))
+        .or_else(|| env.get_raw("ORT_DYLIB_PATH").map(PathBuf::from));
+    let max_length = env
+        .get_prefixed("ONNX_MAX_LENGTH")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_ONNX_MAX_LENGTH);
+    let target_dim = env
+        .get_prefixed("ONNX_DIM")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| v > 0);
+
+    Ok(EmbedderSelection {
+        kind,
+        offline,
+        onnx: OnnxEmbedderConfig {
+            model_dir,
+            model_path,
+            tokenizer_path,
+            ort_dylib_path,
+            max_length,
+            target_dim,
+        },
+    })
+}
+
+pub fn build_embedder(selection: &EmbedderSelection) -> Result<Arc<dyn Embedder>, MemoryError> {
+    if selection.offline || selection.kind == EmbedderKind::Hash {
+        return Ok(Arc::new(HashEmbedder::default()));
+    }
+    #[cfg(feature = "onnx-embed")]
+    {
+        Ok(Arc::new(OnnxEmbedder::load(&selection.onnx)?))
+    }
+    #[cfg(not(feature = "onnx-embed"))]
+    {
+        Err(MemoryError::Embedder(
+            "onnx-embed Cargo feature is not enabled; rebuild with --features onnx-embed or select --embedder hash".to_owned(),
+        ))
+    }
+}
+
+/// Apply nomic-embed-text-v1.5 task prefix if not already present.
+pub fn apply_nomic_prefix(text: &str, prefix: &str) -> String {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("search_document:") || trimmed.starts_with("search_query:") {
+        text.to_owned()
+    } else {
+        format!("{prefix}{text}")
+    }
+}
+
+/// Attention-masked mean pooling over `[batch, seq_len, hidden]` row-major logits
+/// followed by optional Matryoshka dimension slicing and L2 normalization.
+pub fn mean_pool_and_normalize(
+    logits: &[f32],
+    batch: usize,
+    seq_len: usize,
+    hidden: usize,
+    attention_mask: &[i64],
+    target_dim: Option<usize>,
+) -> Result<Vec<Vec<f32>>, MemoryError> {
+    let expected = batch
+        .checked_mul(seq_len)
+        .and_then(|n| n.checked_mul(hidden))
+        .ok_or_else(|| MemoryError::Embedder("embedding tensor shape overflow".to_owned()))?;
+    if logits.len() != expected {
+        return Err(MemoryError::Embedder(format!(
+            "embedding tensor length mismatch: got {}, expected {} for [{batch}, {seq_len}, {hidden}]",
+            logits.len(),
+            expected
+        )));
+    }
+    let mask_expected = batch * seq_len;
+    if attention_mask.len() != mask_expected {
+        return Err(MemoryError::Embedder(format!(
+            "attention mask length mismatch: got {}, expected {mask_expected}",
+            attention_mask.len()
+        )));
+    }
+    let out_dim = target_dim.unwrap_or(hidden).min(hidden);
+    if out_dim == 0 {
+        return Err(MemoryError::Embedder(
+            "target embedding dimension must be > 0".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let mut pooled = vec![0.0f32; out_dim];
+        let mut weight_sum = 0.0f64;
+        for t in 0..seq_len {
+            let m = attention_mask[b * seq_len + t];
+            if m <= 0 {
+                continue;
+            }
+            let w = m as f64;
+            weight_sum += w;
+            let offset = (b * seq_len + t) * hidden;
+            for d in 0..out_dim {
+                pooled[d] += (logits[offset + d] as f64 * w) as f32;
+            }
+        }
+        if weight_sum > 0.0 {
+            let inv = (1.0 / weight_sum) as f32;
+            for v in &mut pooled {
+                *v *= inv;
+            }
+        }
+        l2_normalize(&mut pooled);
+        out.push(pooled);
+    }
+    Ok(out)
 }
 
 /// Fast, pure-Rust, zero-download deterministic semantic-hash / n-gram embedder.
@@ -70,7 +298,7 @@ impl HashEmbedder {
 
 impl Embedder for HashEmbedder {
     fn name(&self) -> &str {
-        "hash-ngram-v1"
+        HASH_EMBEDDER_NAME
     }
 
     fn dim(&self) -> usize {
@@ -80,6 +308,344 @@ impl Embedder for HashEmbedder {
     fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemoryError> {
         Ok(texts.iter().map(|t| self.embed_text(t)).collect())
     }
+}
+
+/// Optional CPU-only ONNX `nomic-embed-text-v1.5` backend (0 GB VRAM).
+///
+/// Uses `ort` with `load-dynamic` (no build-time binary downloads) and strictly
+/// registers `CPUExecutionProvider` with zero GPU features enabled.
+#[cfg(feature = "onnx-embed")]
+pub struct OnnxEmbedder {
+    session: std::sync::Mutex<ort::session::Session>,
+    tokenizer: tokenizers::Tokenizer,
+    has_token_type_ids: bool,
+    dim: usize,
+    target_dim: Option<usize>,
+    max_length: usize,
+}
+
+#[cfg(feature = "onnx-embed")]
+impl OnnxEmbedder {
+    pub fn resolve_files(cfg: &OnnxEmbedderConfig) -> Result<(PathBuf, PathBuf, PathBuf), MemoryError> {
+        let model_path = cfg
+            .model_path
+            .clone()
+            .or_else(|| {
+                cfg.model_dir.as_ref().and_then(|dir| {
+                    [
+                        dir.join("onnx").join("model.onnx"),
+                        dir.join("model.onnx"),
+                        dir.join("onnx").join("model_quantized.onnx"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file())
+                })
+            })
+            .ok_or_else(|| {
+                MemoryError::Embedder(
+                    "ONNX model file not found; set RUSTY_AI_ONNX_MODEL_PATH or --onnx-model-dir containing model.onnx (no weights are auto-downloaded)".to_owned(),
+                )
+            })?;
+        if !model_path.is_file() {
+            return Err(MemoryError::Embedder(format!(
+                "ONNX model file does not exist: {}",
+                model_path.display()
+            )));
+        }
+
+        let tokenizer_path = cfg
+            .tokenizer_path
+            .clone()
+            .or_else(|| {
+                cfg.model_dir
+                    .as_ref()
+                    .map(|dir| dir.join("tokenizer.json"))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                model_path
+                    .parent()
+                    .map(|p| p.join("tokenizer.json"))
+                    .filter(|p| p.is_file())
+            })
+            .or_else(|| {
+                model_path
+                    .parent()
+                    .and_then(Path::parent)
+                    .map(|p| p.join("tokenizer.json"))
+                    .filter(|p| p.is_file())
+            })
+            .ok_or_else(|| {
+                MemoryError::Embedder(
+                    "tokenizer.json not found; set RUSTY_AI_ONNX_TOKENIZER_PATH or place tokenizer.json in --onnx-model-dir".to_owned(),
+                )
+            })?;
+        if !tokenizer_path.is_file() {
+            return Err(MemoryError::Embedder(format!(
+                "tokenizer.json does not exist: {}",
+                tokenizer_path.display()
+            )));
+        }
+
+        let dylib_path = resolve_ort_dylib(cfg.ort_dylib_path.as_deref()).ok_or_else(|| {
+            let expected = ort_dylib_filename();
+            MemoryError::Embedder(format!(
+                "ONNX Runtime shared library '{expected}' not found; set --ort-dylib or ORT_DYLIB_PATH (or use --embedder hash / --offline)"
+            ))
+        })?;
+
+        Ok((model_path, tokenizer_path, dylib_path))
+    }
+
+    pub fn load(cfg: &OnnxEmbedderConfig) -> Result<Self, MemoryError> {
+        use ort::execution_providers::CPUExecutionProvider;
+        use ort::session::Session;
+        use tokenizers::{PaddingParams, PaddingStrategy, Tokenizer, TruncationParams};
+
+        // Pre-validate every file BEFORE touching ort::init_from / ort::api() so
+        // missing dylibs return a clean error instead of panicking inside ort.
+        let (model_path, tokenizer_path, dylib_path) = Self::resolve_files(cfg)?;
+
+        let mut tokenizer = Tokenizer::from_file(&tokenizer_path).map_err(|e| {
+            MemoryError::Embedder(format!(
+                "failed to load tokenizer '{}': {e}",
+                tokenizer_path.display()
+            ))
+        })?;
+        let max_length = cfg.max_length.max(8);
+        tokenizer
+            .with_truncation(Some(TruncationParams {
+                max_length,
+                ..Default::default()
+            }))
+            .map_err(|e| MemoryError::Embedder(format!("failed to configure truncation: {e}")))?;
+        tokenizer.with_padding(Some(PaddingParams {
+            strategy: PaddingStrategy::BatchLongest,
+            ..Default::default()
+        }));
+
+        let dylib_str = dylib_path
+            .to_str()
+            .ok_or_else(|| {
+                MemoryError::Embedder(format!(
+                    "non-UTF-8 ORT dylib path: {}",
+                    dylib_path.display()
+                ))
+            })?
+            .to_owned();
+
+        let _ = ort::init_from(dylib_str)
+            .with_execution_providers([CPUExecutionProvider::default().build()])
+            .commit()
+            .map_err(|e| MemoryError::Embedder(format!("failed to initialize CPU ORT env: {e}")))?;
+
+        let session = Session::builder()
+            .map_err(|e| MemoryError::Embedder(format!("ORT session builder error: {e}")))?
+            .with_no_environment_execution_providers()
+            .map_err(|e| MemoryError::Embedder(format!("ORT EP reset error: {e}")))?
+            .with_execution_providers([CPUExecutionProvider::default().build()])
+            .map_err(|e| MemoryError::Embedder(format!("ORT CPU EP error: {e}")))?
+            .commit_from_file(&model_path)
+            .map_err(|e| {
+                MemoryError::Embedder(format!(
+                    "failed to load ONNX model '{}': {e}",
+                    model_path.display()
+                ))
+            })?;
+
+        let has_token_type_ids = session
+            .inputs
+            .iter()
+            .any(|inp| inp.name == "token_type_ids");
+        let dim = cfg.target_dim.unwrap_or(DEFAULT_ONNX_DIM);
+        if dim == 0 {
+            return Err(MemoryError::Embedder(
+                "target embedding dimension must be > 0".to_owned(),
+            ));
+        }
+
+        Ok(Self {
+            session: std::sync::Mutex::new(session),
+            tokenizer,
+            has_token_type_ids,
+            dim,
+            target_dim: cfg.target_dim,
+            max_length,
+        })
+    }
+
+    fn run_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemoryError> {
+        use ort::session::SessionInputValue;
+        use ort::value::Tensor;
+        use std::borrow::Cow;
+
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let inputs_ref: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let encodings = self
+            .tokenizer
+            .encode_batch(inputs_ref, true)
+            .map_err(|e| MemoryError::Embedder(format!("tokenization failed: {e}")))?;
+
+        let batch = encodings.len();
+        let seq_len = encodings.iter().map(|e| e.get_ids().len()).max().unwrap_or(0);
+        if seq_len == 0 {
+            return Ok(vec![vec![0.0f32; self.dim]; batch]);
+        }
+        let seq_len = seq_len.min(self.max_length);
+
+        let mut input_ids = Vec::with_capacity(batch * seq_len);
+        let mut attention_mask = Vec::with_capacity(batch * seq_len);
+        let mut token_type_ids = Vec::with_capacity(batch * seq_len);
+
+        for enc in &encodings {
+            let ids = enc.get_ids();
+            let mask = enc.get_attention_mask();
+            let types = enc.get_type_ids();
+            for i in 0..seq_len {
+                input_ids.push(ids.get(i).copied().unwrap_or(0) as i64);
+                attention_mask.push(mask.get(i).copied().unwrap_or(0) as i64);
+                token_type_ids.push(types.get(i).copied().unwrap_or(0) as i64);
+            }
+        }
+
+        let ids_tensor = Tensor::<i64>::from_array(([batch, seq_len], input_ids))
+            .map_err(|e| MemoryError::Embedder(format!("input_ids tensor error: {e}")))?;
+        let mask_tensor = Tensor::<i64>::from_array(([batch, seq_len], attention_mask.clone()))
+            .map_err(|e| MemoryError::Embedder(format!("attention_mask tensor error: {e}")))?;
+
+        let mut feed: Vec<(Cow<'_, str>, SessionInputValue<'_>)> = Vec::with_capacity(3);
+        feed.push((Cow::Borrowed("input_ids"), SessionInputValue::from(ids_tensor)));
+        feed.push((Cow::Borrowed("attention_mask"), SessionInputValue::from(mask_tensor)));
+        if self.has_token_type_ids {
+            let type_tensor = Tensor::<i64>::from_array(([batch, seq_len], token_type_ids))
+                .map_err(|e| MemoryError::Embedder(format!("token_type_ids tensor error: {e}")))?;
+            feed.push((Cow::Borrowed("token_type_ids"), SessionInputValue::from(type_tensor)));
+        }
+
+        let mut guard = self
+            .session
+            .lock()
+            .map_err(|_| MemoryError::Embedder("ONNX session mutex poisoned".to_owned()))?;
+        let outputs = guard
+            .run(feed)
+            .map_err(|e| MemoryError::Embedder(format!("ONNX inference failed: {e}")))?;
+        if outputs.len() == 0 {
+            return Err(MemoryError::Embedder(
+                "ONNX session produced zero outputs".to_owned(),
+            ));
+        }
+
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| MemoryError::Embedder(format!("ONNX output extraction failed: {e}")))?;
+        let dims: Vec<i64> = shape.iter().copied().collect();
+
+        match dims.as_slice() {
+            [b, s, h] if *b >= 0 && *s >= 0 && *h > 0 => {
+                mean_pool_and_normalize(
+                    data,
+                    *b as usize,
+                    *s as usize,
+                    *h as usize,
+                    &attention_mask,
+                    self.target_dim,
+                )
+            }
+            [b, h] if *b >= 0 && *h > 0 => {
+                let b_usize = *b as usize;
+                let h_usize = *h as usize;
+                let out_dim = self.target_dim.unwrap_or(h_usize).min(h_usize);
+                let mut result = Vec::with_capacity(b_usize);
+                for row in 0..b_usize {
+                    let start = row * h_usize;
+                    let mut v = data[start..start + out_dim].to_vec();
+                    l2_normalize(&mut v);
+                    result.push(v);
+                }
+                Ok(result)
+            }
+            other => Err(MemoryError::Embedder(format!(
+                "unsupported ONNX output rank/shape: {other:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(feature = "onnx-embed")]
+impl Embedder for OnnxEmbedder {
+    fn name(&self) -> &str {
+        ONNX_EMBEDDER_NAME
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+
+    fn embed_batch(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemoryError> {
+        self.run_batch(texts)
+    }
+
+    fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, MemoryError> {
+        let prefixed: Vec<String> = texts
+            .iter()
+            .map(|t| apply_nomic_prefix(t, "search_document: "))
+            .collect();
+        self.run_batch(&prefixed)
+    }
+
+    fn embed_query(&self, text: &str) -> Result<Vec<f32>, MemoryError> {
+        let prefixed = apply_nomic_prefix(text, "search_query: ");
+        let mut out = self.run_batch(&[prefixed])?;
+        out.pop()
+            .ok_or_else(|| MemoryError::Embedder("ONNX embed_query returned empty batch".to_owned()))
+    }
+}
+
+#[cfg(feature = "onnx-embed")]
+fn ort_dylib_filename() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "onnxruntime.dll"
+    } else if cfg!(target_os = "macos") {
+        "libonnxruntime.dylib"
+    } else {
+        "libonnxruntime.so"
+    }
+}
+
+#[cfg(feature = "onnx-embed")]
+fn resolve_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
+    let fname = ort_dylib_filename();
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        return None;
+    }
+    if let Ok(env_path) = std::env::var("ORT_DYLIB_PATH") {
+        let p = PathBuf::from(env_path.trim());
+        if !env_path.trim().is_empty() && p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let beside = parent.join(fname);
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(fname);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
 }
 
 fn tokenize_ascii_and_unicode(text: &str) -> Vec<String> {
@@ -120,7 +686,7 @@ fn add_feature(vec: &mut [f32], prefix: &str, feature: &str, weight: f32) {
     vec[idx] += sign * weight;
 }
 
-fn l2_normalize(vec: &mut [f32]) {
+pub(crate) fn l2_normalize(vec: &mut [f32]) {
     let norm_sq: f64 = vec.iter().map(|&v| (v as f64) * (v as f64)).sum();
     let norm = norm_sq.sqrt();
     if norm > 0.0 {
@@ -173,7 +739,7 @@ mod tests {
     #[test]
     fn hash_embedder_is_deterministic_normalized_and_semantically_sensitive() {
         let emb = HashEmbedder::default();
-        assert_eq!(emb.name(), "hash-ngram-v1");
+        assert_eq!(emb.name(), HASH_EMBEDDER_NAME);
         assert_eq!(emb.dim(), DEFAULT_HASH_DIM);
 
         let v1 = emb.embed_one("RTX 4070 Ti VRAM budget").unwrap();
@@ -199,5 +765,94 @@ mod tests {
         let encoded = encode_f32_le(&orig);
         let decoded = decode_f32_le(&encoded);
         assert_eq!(orig, decoded);
+    }
+
+    #[test]
+    fn resolve_selection_honors_offline_and_env() {
+        let env = EnvStore::from_str_content("RUSTY_AI_EMBEDDER=onnx\nRUSTY_AI_ONNX_DIM=512\n");
+        let sel_env = resolve_embedder_selection(None, false, None, None, &env).unwrap();
+        assert_eq!(sel_env.kind, EmbedderKind::Onnx);
+        assert_eq!(sel_env.onnx.target_dim, Some(512));
+
+        let sel_offline = resolve_embedder_selection(Some(EmbedderKind::Onnx), true, None, None, &env).unwrap();
+        assert_eq!(sel_offline.kind, EmbedderKind::Hash);
+        let emb = build_embedder(&sel_offline).unwrap();
+        assert_eq!(emb.name(), HASH_EMBEDDER_NAME);
+    }
+
+    #[test]
+    fn nomic_prefix_and_mean_pool_math() {
+        assert_eq!(
+            apply_nomic_prefix("VRAM budget", "search_document: "),
+            "search_document: VRAM budget"
+        );
+        assert_eq!(
+            apply_nomic_prefix("search_query: already prefixed", "search_document: "),
+            "search_query: already prefixed"
+        );
+
+        // Batch=1, seq=2, hidden=4, second token masked out.
+        let logits = vec![3.0, 4.0, 0.0, 9.0, 100.0, 100.0, 100.0, 100.0];
+        let mask = vec![1i64, 0i64];
+        let pooled = mean_pool_and_normalize(&logits, 1, 2, 4, &mask, Some(2)).unwrap();
+        assert_eq!(pooled.len(), 1);
+        assert_eq!(pooled[0].len(), 2);
+        assert!((pooled[0][0] - 0.6).abs() < 1e-5);
+        assert!((pooled[0][1] - 0.8).abs() < 1e-5);
+    }
+
+    #[cfg(not(feature = "onnx-embed"))]
+    #[test]
+    fn onnx_request_without_feature_returns_clear_error() {
+        assert!(!is_onnx_embed_compiled());
+        let sel = EmbedderSelection {
+            kind: EmbedderKind::Onnx,
+            offline: false,
+            onnx: OnnxEmbedderConfig::default(),
+        };
+        let err = build_embedder(&sel).err().expect("must fail without feature");
+        assert!(err.to_string().contains("onnx-embed"));
+    }
+
+    #[cfg(feature = "onnx-embed")]
+    #[test]
+    fn onnx_embed_missing_files_return_error_without_panicking() {
+        use tempfile::TempDir;
+        assert!(is_onnx_embed_compiled());
+        let tmp = TempDir::new().unwrap();
+        let sel = EmbedderSelection {
+            kind: EmbedderKind::Onnx,
+            offline: false,
+            onnx: OnnxEmbedderConfig {
+                model_dir: Some(tmp.path().to_path_buf()),
+                model_path: None,
+                tokenizer_path: None,
+                ort_dylib_path: Some(tmp.path().join("missing-ort.dll")),
+                max_length: 128,
+                target_dim: None,
+            },
+        };
+        let err = build_embedder(&sel).err().expect("missing model must return Err");
+        assert!(matches!(err, MemoryError::Embedder(_)));
+
+        // Even with stub model + tokenizer present, missing dylib returns Err cleanly (no panic).
+        let model = tmp.path().join("model.onnx");
+        let tok = tmp.path().join("tokenizer.json");
+        std::fs::write(&model, b"not-a-model").unwrap();
+        std::fs::write(&tok, b"{}").unwrap();
+        let sel2 = EmbedderSelection {
+            kind: EmbedderKind::Onnx,
+            offline: false,
+            onnx: OnnxEmbedderConfig {
+                model_dir: Some(tmp.path().to_path_buf()),
+                model_path: Some(model),
+                tokenizer_path: Some(tok),
+                ort_dylib_path: Some(tmp.path().join("missing-ort.dll")),
+                max_length: 128,
+                target_dim: None,
+            },
+        };
+        let err2 = build_embedder(&sel2).err().expect("missing dylib must return Err");
+        assert!(err2.to_string().contains("onnxruntime") || err2.to_string().contains("not found"));
     }
 }
