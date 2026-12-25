@@ -2,6 +2,7 @@ pub mod bwrap;
 pub mod check;
 pub mod egress;
 pub mod policy;
+pub mod tar_stage;
 
 pub use bwrap::{build_bwrap_args, run_sandboxed, SandboxResult};
 pub use check::{run_check, CheckReport};

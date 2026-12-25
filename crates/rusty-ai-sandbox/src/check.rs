@@ -1,5 +1,7 @@
 use crate::bwrap::run_sandboxed;
-use crate::policy::{SandboxConfig, SandboxProfile};
+use crate::policy::{
+    validate_proxy_helper_bin, validate_wsl_distro, SandboxConfig, SandboxProfile,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::process::Command;
@@ -87,6 +89,55 @@ pub async fn run_check(cfg: &SandboxConfig) -> CheckReport {
     } else {
         "unsupported".to_owned()
     };
+
+    if let Err(e) = validate_wsl_distro(&cfg.wsl_distro) {
+        errors.push(e.to_string());
+        return CheckReport {
+            backend,
+            wsl_distro: if cfg!(windows) {
+                Some(cfg.wsl_distro.clone())
+            } else {
+                None
+            },
+            bwrap_version: None,
+            socat_version: None,
+            max_user_namespaces: None,
+            mnt_c_absent: false,
+            wsl_run_absent: false,
+            work_writable: false,
+            usr_readonly: false,
+            network_unreachable: false,
+            offline_ready: false,
+            egress_ready: false,
+            egress_note: "invalid wsl_distro".to_owned(),
+            errors,
+        };
+    }
+    if let Some(bin) = &cfg.proxy_helper_bin {
+        if let Err(e) = validate_proxy_helper_bin(bin) {
+            errors.push(e.to_string());
+            return CheckReport {
+                backend,
+                wsl_distro: if cfg!(windows) {
+                    Some(cfg.wsl_distro.clone())
+                } else {
+                    None
+                },
+                bwrap_version: None,
+                socat_version: None,
+                max_user_namespaces: None,
+                mnt_c_absent: false,
+                wsl_run_absent: false,
+                work_writable: false,
+                usr_readonly: false,
+                network_unreachable: false,
+                offline_ready: false,
+                egress_ready: false,
+                egress_note: "invalid proxy_helper_bin".to_owned(),
+                errors,
+            };
+        }
+    }
 
     let bwrap_version = run_host_cmd(&cfg.wsl_distro, "bwrap", &["--version"])
         .await

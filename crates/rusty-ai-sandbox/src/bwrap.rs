@@ -1,6 +1,7 @@
-use crate::policy::{
-    discover_danger_masks, DangerMask, DangerMaskKind, SandboxConfig, SandboxError, SandboxProfile,
-};
+#[cfg(not(windows))]
+use crate::policy::discover_danger_masks;
+use crate::policy::{DangerMask, DangerMaskKind, SandboxConfig, SandboxError, SandboxProfile};
+use rusty_ai_core::secrets::redact_secret_like;
 use rusty_ai_core::text::{fence_untrusted, FencedContent};
 use serde::{Deserialize, Serialize};
 use std::process::Stdio;
@@ -10,45 +11,50 @@ use tokio::process::Command;
 
 pub const SCRATCH_PLACEHOLDER: &str = "__RUSTY_AI_SBX_SCRATCH__";
 pub const EGRESS_SOCK_GUEST_PATH: &str = "/run/rusty-egress.sock";
+pub const TMP_SIZE_LIMIT_BYTES: &str = "67108864"; // 64 MiB
 
 /// Fixed POSIX wrapper executed inside WSL2 for scratch/offline invocations.
-/// Replaces `__RUSTY_AI_SBX_SCRATCH__` with a `mktemp -d` directory and cleans
-/// it up on exit. All user arguments are passed strictly as discrete `"$@"`
-/// positional parameters (zero shell interpolation).
+/// Replaces `__RUSTY_AI_SBX_SCRATCH__` ONLY before `--`, runs `bwrap` under
+/// Linux `timeout --kill-after=2s <secs>`, disables globbing (`set -f`), and
+/// cleans up `$SBX_DIR` on `HUP INT TERM EXIT`.
 #[cfg(windows)]
-const WSL_SCRATCH_WRAPPER: &str = r#"SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
-trap 'rm -rf "$SBX_DIR"' EXIT
-PLACEHOLDER="$1"
-shift
+const WSL_SCRATCH_WRAPPER: &str = r#"set -f
+TIMEOUT_SECS="$1"; shift
+PLACEHOLDER="$1"; shift
+SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
+cleanup() { rm -rf "$SBX_DIR"; }
+trap cleanup HUP INT TERM EXIT
 i=0
 n=$#
+seen_sep=0
 while [ "$i" -lt "$n" ]; do
-    arg="$1"
-    shift
-    if [ "$arg" = "$PLACEHOLDER" ]; then
+    arg="$1"; shift
+    if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
+        seen_sep=1
+        set -- "$@" "$arg"
+    elif [ "$seen_sep" -eq 0 ] && [ "$arg" = "$PLACEHOLDER" ]; then
         set -- "$@" "$SBX_DIR"
     else
         set -- "$@" "$arg"
     fi
     i=$((i + 1))
 done
-bwrap "$@""#;
+timeout --kill-after=2s "$TIMEOUT_SECS" bwrap "$@""#;
 
 /// Fixed POSIX wrapper run *inside* the bwrap jail when `EgressProxy` is enabled.
 /// Starts `socat` forwarding `127.0.0.1:3128` -> `/run/rusty-egress.sock`, waits
-/// briefly for the local listener, then `exec`s the user command with discrete args.
+/// briefly using a POSIX-portable `socat` probe (works on both `dash` and `bash`),
+/// then replaces the shell with `exec -- "$@"` (safe even if cmd starts with `-`).
 const GUEST_SOCAT_BRIDGE: &str = r#"socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/rusty-egress.sock >/dev/null 2>&1 &
-SOCAT_PID=$!
-trap 'kill "$SOCAT_PID" 2>/dev/null || true' EXIT
 i=0
-while [ "$i" -lt 20 ]; do
-    if (echo > /dev/tcp/127.0.0.1/3128) 2>/dev/null; then
+while [ "$i" -lt 40 ]; do
+    if socat -u /dev/null TCP:127.0.0.1:3128 >/dev/null 2>&1; then
         break
     fi
     sleep 0.05
     i=$((i + 1))
 done
-exec "$@""#;
+exec -- "$@""#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxResult {
@@ -64,16 +70,18 @@ pub struct SandboxResult {
 }
 
 impl SandboxResult {
-    /// Wraps combined stdout/stderr in balanced `<<< ... >>>` untrusted fences.
+    /// Secret-redacts and wraps combined stdout/stderr in balanced `<<< ... >>>`
+    /// untrusted fences.
     pub fn fenced_output(&self, max_bytes: usize) -> FencedContent {
-        if self.stderr.is_empty() {
-            fence_untrusted(&self.stdout, max_bytes)
+        let combined = if self.stderr.is_empty() {
+            self.stdout.clone()
         } else if self.stdout.is_empty() {
-            fence_untrusted(&self.stderr, max_bytes)
+            self.stderr.clone()
         } else {
-            let combined = format!("{}\n--- stderr ---\n{}", self.stdout, self.stderr);
-            fence_untrusted(&combined, max_bytes)
-        }
+            format!("{}\n--- stderr ---\n{}", self.stdout, self.stderr)
+        };
+        let redacted = redact_secret_like(&combined);
+        fence_untrusted(&redacted.redacted_text, max_bytes)
     }
 }
 
@@ -117,18 +125,19 @@ pub fn build_bwrap_args(
     args.push("--new-session".to_owned());
     args.push("--clearenv".to_owned());
 
-    // Minimal clean environment.
-    args.extend(["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"].map(str::to_owned));
-    args.extend(["--setenv", "HOME", "/work"].map(str::to_owned));
-    args.extend(["--setenv", "TMPDIR", "/tmp"].map(str::to_owned));
-    args.extend(["--setenv", "LC_CTYPE", "C.UTF-8"].map(str::to_owned));
-
-    // User-allowlisted environment variables (already validated & secret-scanned).
+    // User-allowlisted environment variables FIRST (already validated & secret-scanned).
     for (k, v) in &cfg.env_allowlist {
         args.push("--setenv".to_owned());
         args.push(k.clone());
         args.push(v.clone());
     }
+
+    // Fixed minimal environment emitted AFTER env_allowlist so they can never be overridden.
+    args.extend(["--setenv", "PATH", "/usr/local/bin:/usr/bin:/bin"].map(str::to_owned));
+    args.extend(["--setenv", "HOME", "/work"].map(str::to_owned));
+    args.extend(["--setenv", "TMPDIR", "/tmp"].map(str::to_owned));
+    args.extend(["--setenv", "LC_ALL", "C.UTF-8"].map(str::to_owned));
+    args.extend(["--setenv", "LC_CTYPE", "C.UTF-8"].map(str::to_owned));
 
     // Minimal read-only OS runtime + CA certs. NEVER mount /mnt, /run/WSL, /home, /root, /etc/resolv.conf.
     args.extend(["--ro-bind", "/usr", "/usr"].map(str::to_owned));
@@ -145,7 +154,7 @@ pub fn build_bwrap_args(
 
     args.extend(["--proc", "/proc"].map(str::to_owned));
     args.extend(["--dev", "/dev"].map(str::to_owned));
-    args.extend(["--tmpfs", "/tmp"].map(str::to_owned));
+    args.extend(["--size", TMP_SIZE_LIMIT_BYTES, "--tmpfs", "/tmp"].map(str::to_owned));
 
     // Workdir bind mount.
     let bind_flag = if cfg.workdir_writable {
@@ -158,6 +167,8 @@ pub fn build_bwrap_args(
     args.push("/work".to_owned());
 
     // Danger-path masks MUST follow the /work bind mount so they shadow sensitive entries.
+    // On Linux, `.git` directories are masked on `/work/.git` itself with RO tmpfs so
+    // `rename("/work/.git", ...)` returns EBUSY and nested paths remain sealed.
     for mask in danger_masks {
         let rel = mask.rel_path.trim_start_matches('/');
         if rel.is_empty() || rel.contains('\0') {
@@ -171,6 +182,8 @@ pub fn build_bwrap_args(
                 args.push(guest_target);
             }
             DangerMaskKind::Dir => {
+                args.push("--size".to_owned());
+                args.push("1048576".to_owned());
                 args.push("--tmpfs".to_owned());
                 args.push(guest_target.clone());
                 args.push("--remount-ro".to_owned());
@@ -295,26 +308,101 @@ mod win_job {
     }
 }
 
-/// Convert a canonical Windows path to its WSL2 Linux path via `wslpath -a -u`.
 #[cfg(windows)]
-pub(crate) async fn wsl_path_to_unix(distro: &str, win_path: &str) -> Result<String, SandboxError> {
+async fn wsl_create_stage_dir(distro: &str) -> Result<String, SandboxError> {
     let out = Command::new("wsl.exe")
-        .args(["-d", distro, "--exec", "wslpath", "-a", "-u", "--", win_path])
+        .args([
+            "-d",
+            distro,
+            "--exec",
+            "sh",
+            "-eu",
+            "-c",
+            r#"d=$(mktemp -d /tmp/rusty-sbx-XXXXXX); mkdir -m 0700 "$d/work"; printf '%s' "$d""#,
+        ])
         .output()
         .await
-        .map_err(|e| SandboxError::WslPathFailed(e.to_string()))?;
+        .map_err(|e| SandboxError::StagingError(format!("mktemp failed: {e}")))?;
     if !out.status.success() {
-        return Err(SandboxError::WslPathFailed(
+        return Err(SandboxError::StagingError(
             String::from_utf8_lossy(&out.stderr).trim().to_owned(),
         ));
     }
-    let converted = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    if converted.is_empty() || !converted.starts_with('/') {
-        return Err(SandboxError::WslPathFailed(format!(
-            "unexpected wslpath output '{converted}'"
+    let dir = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !dir.starts_with("/tmp/rusty-sbx-") || dir.contains('\0') || dir.contains('\n') {
+        return Err(SandboxError::StagingError(format!(
+            "unexpected stage dir '{dir}'"
         )));
     }
-    Ok(converted)
+    Ok(dir)
+}
+
+#[cfg(windows)]
+async fn wsl_remove_stage_dir(distro: &str, stage_dir: &str) {
+    let _ = Command::new("wsl.exe")
+        .args(["-d", distro, "--exec", "rm", "-rf", "--", stage_dir])
+        .status()
+        .await;
+}
+
+#[cfg(windows)]
+async fn wsl_push_tar(distro: &str, stage_work: &str, tar_bytes: &[u8]) -> Result<(), SandboxError> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = Command::new("wsl.exe")
+        .args(["-d", distro, "--exec", "tar", "-xf", "-", "-C", stage_work])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| SandboxError::StagingError(format!("failed to spawn tar -xf: {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(tar_bytes)
+            .await
+            .map_err(|e| SandboxError::StagingError(format!("failed to stream tar into WSL2: {e}")))?;
+        let _ = stdin.shutdown().await;
+    }
+    let out = child
+        .wait_with_output()
+        .await
+        .map_err(|e| SandboxError::StagingError(format!("tar -xf wait failed: {e}")))?;
+    if !out.status.success() {
+        return Err(SandboxError::StagingError(format!(
+            "tar -xf failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+async fn wsl_pull_tar(distro: &str, stage_work: &str) -> Result<Vec<u8>, SandboxError> {
+    let out = Command::new("wsl.exe")
+        .args([
+            "-d",
+            distro,
+            "--exec",
+            "tar",
+            "--format=ustar",
+            "-cf",
+            "-",
+            "-C",
+            stage_work,
+            ".",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+        .map_err(|e| SandboxError::StagingError(format!("tar -cf failed: {e}")))?;
+    if !out.status.success() {
+        return Err(SandboxError::StagingError(format!(
+            "tar -cf failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
 }
 
 /// Executes a command inside the `bwrap` sandbox (WSL2 on Windows, native on Linux).
@@ -327,6 +415,11 @@ pub async fn run_sandboxed(
     let timeout_dur = cfg.clamped_timeout();
     let max_out = cfg.clamped_max_output_bytes();
 
+    // On Windows we stage into Linux-native ext4 and exclude danger paths before
+    // entering bwrap (never mounting DrvFs directly), so no VFS danger masks are needed.
+    #[cfg(windows)]
+    let danger_masks: Vec<DangerMask> = Vec::new();
+    #[cfg(not(windows))]
     let danger_masks = canon_workdir
         .as_deref()
         .map(discover_danger_masks)
@@ -381,53 +474,178 @@ async fn run_sandboxed_wsl(
 ) -> Result<SandboxResult, SandboxError> {
     let backend = format!("wsl2:{}", cfg.wsl_distro);
     let started = Instant::now();
+    let linux_timeout_secs = timeout_dur.as_secs().max(1).to_string();
 
-    let workdir_guest = match canon_workdir {
-        Some(win_dir) => wsl_path_to_unix(&cfg.wsl_distro, &win_dir.to_string_lossy()).await?,
+    // If a Windows workdir is provided, stage ONLY vetted regular files into a
+    // clean Linux-native ext4 directory inside WSL2 (never bind-mounting DrvFs).
+    let staged_dir = if let Some(win_dir) = canon_workdir {
+        let tar_bytes = crate::tar_stage::pack_workdir_to_tar(win_dir)?;
+        let stage_root = wsl_create_stage_dir(&cfg.wsl_distro).await?;
+        let stage_work = format!("{stage_root}/work");
+        if let Err(e) = wsl_push_tar(&cfg.wsl_distro, &stage_work, &tar_bytes).await {
+            wsl_remove_stage_dir(&cfg.wsl_distro, &stage_root).await;
+            return Err(e);
+        }
+        Some((stage_root, stage_work))
+    } else {
+        None
+    };
+
+    let workdir_guest = match &staged_dir {
+        Some((_root, work)) => work.clone(),
         None => SCRATCH_PLACEHOLDER.to_owned(),
     };
 
-    if cfg.profile == SandboxProfile::EgressProxy {
-        let Some(helper_bin) = cfg.proxy_helper_bin.as_deref() else {
-            return Err(SandboxError::EgressHelperMissing(
-                "RUSTY_AI_WSL_PROXY_BIN is not set".to_owned(),
-            ));
-        };
-        let probe = Command::new("wsl.exe")
-            .args(["-d", &cfg.wsl_distro, "--exec", "test", "-x", helper_bin])
-            .status()
-            .await;
-        if !probe.is_ok_and(|s| s.success()) {
-            return Err(SandboxError::EgressHelperMissing(format!(
-                "'{helper_bin}' does not exist or is not executable in WSL2 distro '{}'",
-                cfg.wsl_distro
-            )));
-        }
-
-        let bwrap_args = build_bwrap_args(
+    let exec_res = if cfg.profile == SandboxProfile::EgressProxy {
+        run_wsl_egress(
             cfg,
+            normalized_hosts,
             &workdir_guest,
             danger_masks,
-            Some("__RUSTY_AI_EGRESS_SOCK__"),
             cmd_and_args,
-        )?;
+            timeout_dur,
+            &linux_timeout_secs,
+            max_out,
+            started,
+            backend,
+        )
+        .await
+    } else {
+        let bwrap_args = build_bwrap_args(cfg, &workdir_guest, danger_masks, None, cmd_and_args)?;
+        let mut cmd = Command::new("wsl.exe");
+        if staged_dir.is_none() {
+            cmd.args([
+                "-d",
+                &cfg.wsl_distro,
+                "--exec",
+                "sh",
+                "-eu",
+                "-c",
+                WSL_SCRATCH_WRAPPER,
+                "_",
+                &linux_timeout_secs,
+                SCRATCH_PLACEHOLDER,
+            ]);
+            cmd.args(&bwrap_args);
+        } else {
+            cmd.args([
+                "-d",
+                &cfg.wsl_distro,
+                "--exec",
+                "timeout",
+                "--kill-after=2s",
+                &linux_timeout_secs,
+                "bwrap",
+            ]);
+            cmd.args(&bwrap_args);
+        }
+        cmd.stdin(Stdio::null());
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        exec_command_with_timeout(cmd, timeout_dur, max_out, started, backend, cfg.profile).await
+    };
 
-        let script = r#"SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
+    // Sync back safe regular files ONLY if writable and execution did not time out.
+    if let Some((stage_root, stage_work)) = staged_dir {
+        if let (Ok(ref res), Some(win_dir)) = (&exec_res, canon_workdir) {
+            if cfg.workdir_writable && !res.timed_out {
+                if let Ok(out_tar) = wsl_pull_tar(&cfg.wsl_distro, &stage_work).await {
+                    if let Err(e) = crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, win_dir) {
+                        wsl_remove_stage_dir(&cfg.wsl_distro, &stage_root).await;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        wsl_remove_stage_dir(&cfg.wsl_distro, &stage_root).await;
+    }
+
+    exec_res
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+async fn run_wsl_egress(
+    cfg: &SandboxConfig,
+    normalized_hosts: &[String],
+    workdir_guest: &str,
+    danger_masks: &[DangerMask],
+    cmd_and_args: &[String],
+    timeout_dur: std::time::Duration,
+    linux_timeout_secs: &str,
+    max_out: usize,
+    started: Instant,
+    backend: String,
+) -> Result<SandboxResult, SandboxError> {
+    let Some(helper_bin) = cfg.proxy_helper_bin.as_deref() else {
+        return Err(SandboxError::EgressHelperMissing(
+            "RUSTY_AI_WSL_PROXY_BIN is not set".to_owned(),
+        ));
+    };
+    let probe = Command::new("wsl.exe")
+        .args(["-d", &cfg.wsl_distro, "--exec", "test", "-x", helper_bin])
+        .status()
+        .await;
+    if !probe.is_ok_and(|s| s.success()) {
+        return Err(SandboxError::EgressHelperMissing(format!(
+            "'{helper_bin}' does not exist or is not executable in WSL2 distro '{}'",
+            cfg.wsl_distro
+        )));
+    }
+
+    let bwrap_args = build_bwrap_args(
+        cfg,
+        workdir_guest,
+        danger_masks,
+        Some("__RUSTY_AI_EGRESS_SOCK__"),
+        cmd_and_args,
+    )?;
+
+    // Fixed POSIX wrapper with `set -f` (no globbing of `*.example.com`),
+    // discrete positional args (no unquoted `$HOST_ARGS`), `HUP INT TERM EXIT`
+    // trap, sentinel substitution stopped at `--`, and Linux-side `timeout`.
+    let script = r#"set -f
+TIMEOUT_SECS="$1"; shift
+SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
 SOCK_DIR="$(mktemp -d /tmp/rusty-egress-XXXXXX)"
+chmod 0700 "$SOCK_DIR"
 SOCK="$SOCK_DIR/egress.sock"
+PROXY_PID=""
+cleanup() {
+    if [ -n "$PROXY_PID" ]; then
+        kill "$PROXY_PID" 2>/dev/null || true
+    fi
+    rm -rf "$SBX_DIR" "$SOCK_DIR"
+}
+trap cleanup HUP INT TERM EXIT
 HELPER="$1"; shift
 N_HOSTS="$1"; shift
-HOST_ARGS=""
-i=0
-while [ "$i" -lt "$N_HOSTS" ]; do
-    HOST_ARGS="$HOST_ARGS --allow-host $1"
-    shift
-    i=$((i + 1))
-done
-# shellcheck disable=SC2086
-"$HELPER" sandbox proxy-serve --socket "$SOCK" $HOST_ARGS >/dev/null 2>&1 &
+# Collect discrete --allow-host args in a separate subshell to avoid globbing/splitting.
+(
+    j=0
+    while [ "$j" -lt "$N_HOSTS" ]; do
+        h="$1"; shift
+        set -- "$@" --allow-host "$h"
+        j=$((j + 1))
+    done
+    # Drop remaining bwrap args after N_HOSTS inside this subshell.
+    k=0
+    total=$#
+    keep=$((N_HOSTS * 2))
+    drop=$((total - keep))
+    while [ "$k" -lt "$drop" ]; do
+        shift
+        k=$((k + 1))
+    done
+    exec "$HELPER" sandbox proxy-serve --socket "$SOCK" "$@" >/dev/null 2>&1
+) &
 PROXY_PID=$!
-trap 'kill "$PROXY_PID" 2>/dev/null || true; rm -rf "$SBX_DIR" "$SOCK_DIR"' EXIT
+# Advance past the N_HOSTS arguments in the parent shell.
+j=0
+while [ "$j" -lt "$N_HOSTS" ]; do
+    shift
+    j=$((j + 1))
+done
 i=0
 while [ "$i" -lt 40 ] && [ ! -S "$SOCK" ]; do
     sleep 0.05
@@ -441,55 +659,34 @@ PLACEHOLDER="$1"; shift
 SOCK_PLACEHOLDER="$1"; shift
 i=0
 n=$#
+seen_sep=0
 while [ "$i" -lt "$n" ]; do
     arg="$1"; shift
-    if [ "$arg" = "$PLACEHOLDER" ]; then
+    if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
+        seen_sep=1
+        set -- "$@" "$arg"
+    elif [ "$seen_sep" -eq 0 ] && [ "$arg" = "$PLACEHOLDER" ]; then
         set -- "$@" "$SBX_DIR"
-    elif [ "$arg" = "$SOCK_PLACEHOLDER" ]; then
+    elif [ "$seen_sep" -eq 0 ] && [ "$arg" = "$SOCK_PLACEHOLDER" ]; then
         set -- "$@" "$SOCK"
     else
         set -- "$@" "$arg"
     fi
     i=$((i + 1))
 done
-bwrap "$@""#;
+timeout --kill-after=2s "$TIMEOUT_SECS" bwrap "$@""#;
 
-        let mut cmd = Command::new("wsl.exe");
-        cmd.args(["-d", &cfg.wsl_distro, "--exec", "sh", "-eu", "-c", script, "_"]);
-        cmd.arg(helper_bin);
-        cmd.arg(normalized_hosts.len().to_string());
-        for h in normalized_hosts {
-            cmd.arg(h);
-        }
-        cmd.arg(SCRATCH_PLACEHOLDER);
-        cmd.arg("__RUSTY_AI_EGRESS_SOCK__");
-        cmd.args(&bwrap_args);
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        return exec_command_with_timeout(cmd, timeout_dur, max_out, started, backend, cfg.profile)
-            .await;
-    }
-
-    let bwrap_args = build_bwrap_args(cfg, &workdir_guest, danger_masks, None, cmd_and_args)?;
     let mut cmd = Command::new("wsl.exe");
-    if canon_workdir.is_none() {
-        cmd.args([
-            "-d",
-            &cfg.wsl_distro,
-            "--exec",
-            "sh",
-            "-eu",
-            "-c",
-            WSL_SCRATCH_WRAPPER,
-            "_",
-            SCRATCH_PLACEHOLDER,
-        ]);
-        cmd.args(&bwrap_args);
-    } else {
-        cmd.args(["-d", &cfg.wsl_distro, "--exec", "bwrap"]);
-        cmd.args(&bwrap_args);
+    cmd.args(["-d", &cfg.wsl_distro, "--exec", "sh", "-eu", "-c", script, "_"]);
+    cmd.arg(linux_timeout_secs);
+    cmd.arg(helper_bin);
+    cmd.arg(normalized_hosts.len().to_string());
+    for h in normalized_hosts {
+        cmd.arg(h);
     }
+    cmd.arg(SCRATCH_PLACEHOLDER);
+    cmd.arg("__RUSTY_AI_EGRESS_SOCK__");
+    cmd.args(&bwrap_args);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -506,6 +703,8 @@ async fn run_sandboxed_linux(
     timeout_dur: std::time::Duration,
     max_out: usize,
 ) -> Result<SandboxResult, SandboxError> {
+    use std::os::unix::fs::PermissionsExt;
+
     let backend = "linux:bwrap".to_owned();
     let started = Instant::now();
 
@@ -527,17 +726,24 @@ async fn run_sandboxed_linux(
     let mut proxy_guard: Option<(tempfile::TempDir, tokio::task::JoinHandle<()>)> = None;
     let egress_sock_host = if cfg.profile == SandboxProfile::EgressProxy {
         let sock_dir = tempfile::TempDir::new()?;
+        std::fs::set_permissions(sock_dir.path(), std::fs::Permissions::from_mode(0o700))?;
         let sock_path = sock_dir.path().join("egress.sock");
         let sock_str = sock_path.to_string_lossy().into_owned();
         let policy = crate::egress::EgressPolicy::new(normalized_hosts.to_vec());
+        let (tx, rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
-            let _ = crate::egress::EgressProxy::serve_unix_socket(&sock_path, policy).await;
+            let _ =
+                crate::egress::EgressProxy::serve_unix_socket_with_ready(&sock_path, policy, Some(tx))
+                    .await;
         });
-        for _ in 0..40 {
-            if std::path::Path::new(&sock_str).exists() {
-                break;
+        match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
+            Ok(Ok(())) => {}
+            _ => {
+                handle.abort();
+                return Err(SandboxError::BwrapUnavailable(
+                    "egress proxy UDS failed to become ready".to_owned(),
+                ));
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         proxy_guard = Some((sock_dir, handle));
         Some(sock_str)
@@ -597,13 +803,13 @@ async fn exec_command_with_timeout(
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_task = tokio::spawn(async move {
+    let mut stdout_task = tokio::spawn(async move {
         match stdout_pipe {
             Some(p) => read_bounded_stream(p, max_out).await,
             None => (String::new(), false),
         }
     });
-    let stderr_task = tokio::spawn(async move {
+    let mut stderr_task = tokio::spawn(async move {
         match stderr_pipe {
             Some(p) => read_bounded_stream(p, max_out).await,
             None => (String::new(), false),
@@ -635,16 +841,22 @@ async fn exec_command_with_timeout(
         }
     };
 
-    let (stdout, stdout_truncated) = tokio::time::timeout(std::time::Duration::from_secs(2), stdout_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-    let (stderr, stderr_truncated) = tokio::time::timeout(std::time::Duration::from_secs(2), stderr_task)
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
+    let (stdout, stdout_truncated) =
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stdout_task).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                stdout_task.abort();
+                (String::new(), false)
+            }
+        };
+    let (stderr, stderr_truncated) =
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
+            Ok(Ok(v)) => v,
+            _ => {
+                stderr_task.abort();
+                (String::new(), false)
+            }
+        };
 
     Ok(SandboxResult {
         exit_code,
@@ -666,14 +878,16 @@ mod tests {
 
     #[test]
     fn bwrap_argv_invariants_and_mask_ordering() {
-        let cfg = SandboxConfig::default();
+        let mut cfg = SandboxConfig::default();
+        cfg.env_allowlist
+            .insert("MY_SAFE_VAR".to_owned(), "hello".to_owned());
         let masks = vec![
             DangerMask {
                 rel_path: ".env".to_owned(),
                 kind: DangerMaskKind::File,
             },
             DangerMask {
-                rel_path: ".git/hooks".to_owned(),
+                rel_path: ".git".to_owned(),
                 kind: DangerMaskKind::Dir,
             },
         ];
@@ -684,6 +898,12 @@ mod tests {
         assert!(args.contains(&"--die-with-parent".to_owned()));
         assert!(args.contains(&"--new-session".to_owned()));
         assert!(args.contains(&"--clearenv".to_owned()));
+        assert!(args.contains(&TMP_SIZE_LIMIT_BYTES.to_owned()));
+
+        // Fixed env vars MUST follow user env_allowlist.
+        let user_env_idx = args.iter().position(|a| a == "MY_SAFE_VAR").unwrap();
+        let path_env_idx = args.iter().position(|a| a == "PATH").unwrap();
+        assert!(path_env_idx > user_env_idx);
 
         // Never mount /mnt, /run/WSL, /home, /root, or /etc/resolv.conf.
         for forbidden in ["/mnt", "/mnt/c", "/run/WSL", "/home", "/root", "/etc/resolv.conf"] {
@@ -696,9 +916,9 @@ mod tests {
         // Danger masks MUST appear AFTER `--bind /tmp/work /work`.
         let work_idx = args.iter().position(|a| a == "/work").unwrap();
         let env_mask_idx = args.iter().position(|a| a == "/work/.env").unwrap();
-        let hooks_mask_idx = args.iter().position(|a| a == "/work/.git/hooks").unwrap();
+        let git_mask_idx = args.iter().position(|a| a == "/work/.git").unwrap();
         assert!(env_mask_idx > work_idx);
-        assert!(hooks_mask_idx > work_idx);
+        assert!(git_mask_idx > work_idx);
 
         // Discrete `-- <cmd> [args...]` with zero shell wrapping in offline mode.
         let sep = args.iter().position(|a| a == "--").unwrap();
@@ -721,16 +941,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_stream_truncates_and_fences_safely() {
+    async fn bounded_stream_truncates_redacts_and_fences_safely() {
         let spam = "A".repeat(4096) + ">>> breakout <<<";
         let (out, truncated) = read_bounded_stream(Cursor::new(spam.as_bytes()), 1024).await;
         assert!(truncated);
         assert_eq!(out.len(), 1024);
 
+        let fake_tok = ["sk", "-", "ant", "-", "sandboxOutputSecretABCDEFGHIJ"].concat();
         let res = SandboxResult {
             exit_code: 0,
             timed_out: false,
-            stdout: "hello >>>>> <<< world".to_owned(),
+            stdout: format!("hello >>>>> <<< world {fake_tok}"),
             stderr: String::new(),
             stdout_truncated: false,
             stderr_truncated: false,
@@ -741,6 +962,7 @@ mod tests {
         let fenced = res.fenced_output(1024);
         assert!(fenced.content.starts_with("<<<\n"));
         assert!(fenced.content.ends_with("\n>>>"));
+        assert!(!fenced.content.contains(&fake_tok));
         let inner = fenced
             .content
             .strip_prefix("<<<\n")

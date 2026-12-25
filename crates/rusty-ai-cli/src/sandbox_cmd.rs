@@ -172,6 +172,18 @@ async fn run_exec_cmd(args: ExecArgs) -> anyhow::Result<bool> {
 
 #[cfg(unix)]
 async fn run_proxy_serve_cmd(args: ProxyServeArgs) -> anyhow::Result<()> {
+    // On Linux, ensure proxy-serve dies immediately if its parent wrapper exits.
+    #[cfg(target_os = "linux")]
+    {
+        extern "C" {
+            fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+        }
+        const PR_SET_PDEATHSIG: i32 = 1;
+        const SIGKILL: usize = 9;
+        unsafe {
+            let _ = prctl(PR_SET_PDEATHSIG, SIGKILL, 0, 0, 0);
+        }
+    }
     let mut normalized = Vec::with_capacity(args.allow_hosts.len());
     for h in &args.allow_hosts {
         normalized.push(rusty_ai_sandbox::validate_allow_host(h)?);

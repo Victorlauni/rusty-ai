@@ -1,5 +1,5 @@
 use rusty_ai_core::net_policy::is_blocked_host_suffix;
-use rusty_ai_core::secrets::scan_text_strict;
+use rusty_ai_core::secrets::{is_blocked_filename, scan_text_strict};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -20,7 +20,7 @@ pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 64 * 1024;
 pub const MIN_OUTPUT_BYTES: usize = 1024;
 pub const MAX_OUTPUT_BYTES: usize = 1_048_576;
 
-pub const MAX_DANGER_WALK_DEPTH: usize = 4;
+pub const MAX_DANGER_WALK_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -141,6 +141,8 @@ pub enum SandboxError {
     BwrapUnavailable(String),
     #[error("failed to convert path for WSL2: {0}")]
     WslPathFailed(String),
+    #[error("workdir staging failed: {0}")]
+    StagingError(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -266,12 +268,28 @@ pub fn validate_allow_host(raw: &str) -> Result<String, SandboxError> {
     }
 
     let labels: Vec<&str> = domain.split('.').collect();
-    if is_wildcard && labels.len() < 2 {
+    if labels.len() < 2 {
         return Err(SandboxError::InvalidHost {
             host: raw.to_owned(),
-            reason: "wildcard suffix must include at least two labels (e.g. '*.example.com')"
-                .to_owned(),
+            reason: if is_wildcard {
+                "wildcard suffix must include at least two labels (e.g. '*.example.com')"
+                    .to_owned()
+            } else {
+                "hostname must include at least two labels (e.g. 'example.com')".to_owned()
+            },
         });
+    }
+    if let Some(last) = labels.last() {
+        let all_digits = last.bytes().all(|b| b.is_ascii_digit());
+        let hex_prefix = last.starts_with("0x")
+            && last.len() > 2
+            && last[2..].bytes().all(|b| b.is_ascii_hexdigit());
+        if all_digits || hex_prefix {
+            return Err(SandboxError::InvalidHost {
+                host: raw.to_owned(),
+                reason: "numeric or hexadecimal top-level label is forbidden".to_owned(),
+            });
+        }
     }
     for label in &labels {
         if label.is_empty() || label.len() > 63 {
@@ -300,8 +318,26 @@ pub fn validate_allow_host(raw: &str) -> Result<String, SandboxError> {
     Ok(lower)
 }
 
+fn is_secret_like_env_key(upper: &str) -> bool {
+    const MARKERS: [&str; 6] = [
+        "SECRET",
+        "TOKEN",
+        "API_KEY",
+        "PASSWORD",
+        "PASSWD",
+        "PRIVATE_KEY",
+    ];
+    MARKERS.iter().any(|m| {
+        upper == *m
+            || upper.ends_with(&format!("_{m}"))
+            || upper.starts_with(&format!("{m}_"))
+            || upper.contains(&format!("_{m}_"))
+    })
+}
+
 /// Validates env vars passed into the sandbox: rejects dangerous/reserved keys,
-/// control/NUL characters, and values flagged by `scan_text_strict`.
+/// control/NUL characters, secret-like key names, and values (or `KEY=VALUE`)
+/// flagged by `scan_text_strict`.
 pub fn validate_env_allowlist(env: &BTreeMap<String, String>) -> Result<(), SandboxError> {
     for (k, v) in env {
         if k.is_empty() || k.chars().any(|c| c == '\0' || c.is_control() || c == '=') {
@@ -321,15 +357,54 @@ pub fn validate_env_allowlist(env: &BTreeMap<String, String>) -> Result<(), Sand
         let upper = k.to_ascii_uppercase();
         let forbidden = matches!(
             upper.as_str(),
-            "PATH" | "HOME" | "TMPDIR" | "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY"
+            "PATH"
+                | "HOME"
+                | "TMPDIR"
+                | "HTTP_PROXY"
+                | "HTTPS_PROXY"
+                | "ALL_PROXY"
+                | "NO_PROXY"
+                | "FTP_PROXY"
+                | "GOPROXY"
+                | "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "SHELLOPTS"
+                | "PS4"
+                | "CDPATH"
+                | "PROMPT_COMMAND"
+                | "PYTHONSTARTUP"
+                | "PYTHONPATH"
+                | "PYTHONHOME"
+                | "NODE_OPTIONS"
+                | "NODE_PATH"
+                | "NODE_EXTRA_CA_CERTS"
+                | "PERL5OPT"
+                | "PERL5LIB"
+                | "RUBYOPT"
+                | "RUBYLIB"
+                | "JAVA_TOOL_OPTIONS"
+                | "_JAVA_OPTIONS"
+                | "GCONV_PATH"
+                | "HOSTALIASES"
+                | "SSL_CERT_FILE"
+                | "SSL_CERT_DIR"
+                | "REQUESTS_CA_BUNDLE"
+                | "CURL_CA_BUNDLE"
         ) || upper.starts_with("LD_")
             || upper.starts_with("DYLD_")
-            || upper.starts_with("WSL_");
+            || upper.starts_with("WSL_")
+            || upper.starts_with("LC_")
+            || upper.starts_with("PYTHON")
+            || upper.starts_with("GIT_");
         if forbidden {
             return Err(SandboxError::InvalidEnv {
                 key: k.clone(),
                 reason: "reserved or dangerous environment variable key".to_owned(),
             });
+        }
+        if is_secret_like_env_key(&upper) {
+            return Err(SandboxError::SecretInEnv { key: k.clone() });
         }
         if v.chars().any(|c| c == '\0' || c.is_control()) {
             return Err(SandboxError::InvalidEnv {
@@ -337,7 +412,7 @@ pub fn validate_env_allowlist(env: &BTreeMap<String, String>) -> Result<(), Sand
                 reason: "value contains NUL or control characters".to_owned(),
             });
         }
-        if !scan_text_strict(v).is_empty() {
+        if !scan_text_strict(v).is_empty() || !scan_text_strict(&format!("{k}={v}")).is_empty() {
             return Err(SandboxError::SecretInEnv { key: k.clone() });
         }
     }
@@ -411,11 +486,14 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
 
     let cmp = normalize_cmp(&clean);
 
-    // Check $HOME / $USERPROFILE exact match.
+    // Check $HOME / $USERPROFILE exact match (canonicalized when possible).
     for var in ["HOME", "USERPROFILE"] {
         if let Ok(home_raw) = std::env::var(var) {
             if !home_raw.trim().is_empty() {
-                let home_cmp = normalize_cmp(Path::new(&home_raw));
+                let home_path = Path::new(&home_raw);
+                let home_canon = std::fs::canonicalize(home_path)
+                    .unwrap_or_else(|_| home_path.to_path_buf());
+                let home_cmp = normalize_cmp(&home_canon);
                 if !home_cmp.is_empty() && cmp == home_cmp {
                     return Err(SandboxError::InvalidWorkdir {
                         path: clean.display().to_string(),
@@ -426,13 +504,13 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
         }
     }
 
-    // Refuse Windows user profile root like C:/Users/<user>
+    // Refuse Windows user profile root (C:/Users or C:/Users/<user>), AppData, and system dirs.
     if cfg!(windows) {
         let parts: Vec<&str> = cmp.split('/').collect();
-        if parts.len() == 3 && parts[1] == "users" {
+        if parts.len() >= 2 && parts.len() <= 3 && parts[1] == "users" {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
-                reason: "mounting Windows user profile root is forbidden".to_owned(),
+                reason: "mounting Windows Users or user profile root is forbidden".to_owned(),
             });
         }
         if parts.len() >= 2
@@ -446,8 +524,26 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
                 reason: "mounting Windows system directory is forbidden".to_owned(),
             });
         }
+        if let Some(pos) = parts.iter().position(|p| *p == "appdata") {
+            let temp_canon = std::fs::canonicalize(std::env::temp_dir())
+                .unwrap_or_else(|_| std::env::temp_dir());
+            let temp_cmp = normalize_cmp(&temp_canon);
+            let is_temp_subdir = !temp_cmp.is_empty() && cmp.starts_with(&format!("{temp_cmp}/"));
+            let is_local_temp_subdir = parts.get(pos + 1) == Some(&"local")
+                && parts.get(pos + 2) == Some(&"temp")
+                && parts.len() >= pos + 4;
+            if !is_temp_subdir && !is_local_temp_subdir {
+                return Err(SandboxError::InvalidWorkdir {
+                    path: clean.display().to_string(),
+                    reason: "mounting Windows AppData directory is forbidden".to_owned(),
+                });
+            }
+        }
     } else {
-        for sys_root in ["/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev", "/root", "/boot"] {
+        for sys_root in [
+            "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev",
+            "/root", "/boot", "/mnt", "/run", "/media", "/opt",
+        ] {
             if cmp == sys_root || cmp.starts_with(&format!("{sys_root}/")) {
                 return Err(SandboxError::InvalidWorkdir {
                     path: clean.display().to_string(),
@@ -455,17 +551,22 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
                 });
             }
         }
-        if cmp == "/home" {
+        let parts: Vec<&str> = cmp.split('/').collect();
+        if parts.len() >= 2 && parts.len() <= 3 && parts[1] == "home" {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
-                reason: "mounting /home is forbidden".to_owned(),
+                reason: "mounting /home or a user home directory is forbidden".to_owned(),
             });
         }
     }
 
-    // Refuse any path inside .ssh or .orca directories.
+    // Refuse any path inside sensitive credential/runtime directories on all platforms.
     for seg in cmp.split('/') {
-        if seg == ".ssh" || seg == ".orca" {
+        let seg_lower = seg.to_ascii_lowercase();
+        if matches!(
+            seg_lower.as_str(),
+            ".ssh" | ".orca" | ".gnupg" | ".aws" | ".kube" | ".docker"
+        ) {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
                 reason: format!("mounting sensitive directory '{seg}' is forbidden"),
@@ -476,25 +577,36 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(clean)
 }
 
-/// Bounded walk (max depth 4, never following symlinks) discovering files and
+/// Returns `true` if `name` is a case-insensitive danger filename that must
+/// be masked on Linux or excluded during Windows->WSL2 staging/sync-back.
+pub fn is_danger_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == ".git"
+        || lower == ".env"
+        || lower.starts_with(".env.")
+        || lower == "soul.md"
+        || lower == "values.md"
+        || is_blocked_filename(&lower).is_some()
+}
+
+/// Returns `true` if `name` is a directory skipped during Windows->WSL2 staging
+/// (case-insensitive `.git`, `target`, `node_modules`).
+pub fn is_staging_excluded_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+        || name.eq_ignore_ascii_case("target")
+        || name.eq_ignore_ascii_case("node_modules")
+}
+
+/// Bounded walk (max depth 32, never following symlinks) discovering files and
 /// directories inside `workdir` that must be masked read-only inside the jail:
-/// - `.git` (if regular file → mask as `File`)
-/// - `.git/hooks` (`Dir`) and `.git/config` (`File`) whenever `.git` directory exists
-/// - `.env`, `.env.*` (`File`)
-/// - `SOUL.md`, `VALUES.md` (`File`)
+/// - `.git` (case-insensitive; if regular file → mask as `File`, if dir → mask
+///   the `.git` directory itself as `Dir` with RO tmpfs so `rename` returns EBUSY
+///   and nested `hooks`/`config`/`config.worktree`/`modules/*` are all sealed)
+/// - `.env`, `.env.*`, `SOUL.md`, `VALUES.md`, and `secrets::is_blocked_filename` (`File`)
 pub fn discover_danger_masks(workdir: &Path) -> Vec<DangerMask> {
     let mut masks = BTreeSet::new();
     walk_danger_masks(workdir, "", 0, &mut masks);
     masks.into_iter().collect()
-}
-
-fn is_env_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == ".env" || lower.starts_with(".env.")
-}
-
-fn is_identity_file(name: &str) -> bool {
-    name.eq_ignore_ascii_case("SOUL.md") || name.eq_ignore_ascii_case("VALUES.md")
 }
 
 fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTreeSet<DangerMask>) {
@@ -525,7 +637,7 @@ fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTre
         if ft.is_symlink() {
             continue;
         }
-        if name == ".git" {
+        if name.eq_ignore_ascii_case(".git") {
             if ft.is_file() {
                 out.insert(DangerMask {
                     rel_path: rel,
@@ -533,17 +645,13 @@ fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTre
                 });
             } else if ft.is_dir() {
                 out.insert(DangerMask {
-                    rel_path: format!("{rel}/hooks"),
+                    rel_path: rel,
                     kind: DangerMaskKind::Dir,
-                });
-                out.insert(DangerMask {
-                    rel_path: format!("{rel}/config"),
-                    kind: DangerMaskKind::File,
                 });
             }
             continue;
         }
-        if ft.is_file() && (is_env_file(&name) || is_identity_file(&name)) {
+        if ft.is_file() && is_danger_filename(&name) {
             out.insert(DangerMask {
                 rel_path: rel,
                 kind: DangerMaskKind::File,
@@ -599,6 +707,11 @@ mod tests {
             "a.*.example.com",
             "-bad.example.com",
             "bad-.example.com",
+            "intranet",
+            "16843009",
+            "1.1",
+            "0x01010101",
+            "1.0x01",
         ] {
             assert!(validate_allow_host(bad).is_err(), "expected '{bad}' rejected");
         }
@@ -617,10 +730,47 @@ mod tests {
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "WSL_INTEROP",
+            "LC_ALL",
+            "LC_CTYPE",
             "HTTP_PROXY",
             "https_proxy",
             "ALL_PROXY",
             "NO_PROXY",
+            "FTP_PROXY",
+            "GOPROXY",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "SHELLOPTS",
+            "PS4",
+            "CDPATH",
+            "PROMPT_COMMAND",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONWARNINGS",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "NODE_EXTRA_CA_CERTS",
+            "PERL5OPT",
+            "PERL5LIB",
+            "RUBYOPT",
+            "RUBYLIB",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_COUNT",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "GCONV_PATH",
+            "HOSTALIASES",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+            "REQUESTS_CA_BUNDLE",
+            "CURL_CA_BUNDLE",
+            "MY_SECRET",
+            "GITHUB_TOKEN",
+            "API_KEY",
+            "DB_PASSWORD",
+            "PRIVATE_KEY_DATA",
         ] {
             let mut m = BTreeMap::new();
             m.insert(bad_key.to_owned(), "val".to_owned());
@@ -637,6 +787,14 @@ mod tests {
             validate_env_allowlist(&secret),
             Err(SandboxError::SecretInEnv { .. })
         ));
+
+        let mut kv_secret = BTreeMap::new();
+        let fake_kv = ["api", "_key=", "abcdefghijklmnopqrstuvwxyz123456"].concat();
+        kv_secret.insert("AUTH_VALUE".to_owned(), fake_kv);
+        assert!(matches!(
+            validate_env_allowlist(&kv_secret),
+            Err(SandboxError::SecretInEnv { .. })
+        ));
     }
 
     #[test]
@@ -644,6 +802,7 @@ mod tests {
         if cfg!(windows) {
             assert!(validate_workdir(Path::new(r"C:\")).is_err());
             assert!(validate_workdir(Path::new(r"D:\")).is_err());
+            assert!(validate_workdir(Path::new(r"C:\Users")).is_err());
             if let Ok(up) = std::env::var("USERPROFILE") {
                 assert!(validate_workdir(Path::new(&up)).is_err());
             }
@@ -651,12 +810,19 @@ mod tests {
             assert!(validate_workdir(Path::new("/")).is_err());
             assert!(validate_workdir(Path::new("/etc")).is_err());
             assert!(validate_workdir(Path::new("/usr")).is_err());
+            assert!(validate_workdir(Path::new("/mnt")).is_err());
+            assert!(validate_workdir(Path::new("/run")).is_err());
         }
         let tmp = TempDir::new().unwrap();
         assert!(validate_workdir(tmp.path()).is_ok());
-        let ssh = tmp.path().join(".ssh");
-        fs::create_dir_all(&ssh).unwrap();
-        assert!(validate_workdir(&ssh).is_err());
+        for sensitive in [".ssh", ".orca", ".gnupg", ".aws", ".kube", ".docker"] {
+            let dir = tmp.path().join(sensitive);
+            fs::create_dir_all(&dir).unwrap();
+            assert!(
+                validate_workdir(&dir).is_err(),
+                "expected {sensitive} rejected"
+            );
+        }
     }
 
     #[test]
@@ -669,9 +835,12 @@ mod tests {
         fs::write(root.join(".env.local"), "BAZ=qux\n").unwrap();
         fs::write(root.join("SOUL.md"), "identity\n").unwrap();
         fs::write(root.join("VALUES.md"), "values\n").unwrap();
-        fs::create_dir_all(root.join("sub")).unwrap();
-        fs::write(root.join("sub/.git"), "gitdir: ../elsewhere\n").unwrap();
+        fs::write(root.join("server.pem"), "key\n").unwrap();
+        fs::write(root.join("id_ed25519"), "sshkey\n").unwrap();
+        fs::create_dir_all(root.join("sub/.GIT/hooks")).unwrap();
         fs::write(root.join("sub/.env.prod"), "PROD=1\n").unwrap();
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join("nested/.git"), "gitdir: ../elsewhere\n").unwrap();
 
         let outside = TempDir::new().unwrap();
         fs::write(outside.path().join(".env"), "OUTSIDE=1\n").unwrap();
@@ -685,13 +854,15 @@ mod tests {
                 "missing mask {path} ({kind:?}) in {masks:?}"
             );
         };
-        expect(".git/hooks", DangerMaskKind::Dir);
-        expect(".git/config", DangerMaskKind::File);
+        expect(".git", DangerMaskKind::Dir);
+        expect("sub/.GIT", DangerMaskKind::Dir);
+        expect("nested/.git", DangerMaskKind::File);
         expect(".env", DangerMaskKind::File);
         expect(".env.local", DangerMaskKind::File);
         expect("SOUL.md", DangerMaskKind::File);
         expect("VALUES.md", DangerMaskKind::File);
-        expect("sub/.git", DangerMaskKind::File);
+        expect("server.pem", DangerMaskKind::File);
+        expect("id_ed25519", DangerMaskKind::File);
         expect("sub/.env.prod", DangerMaskKind::File);
         assert!(!masks.iter().any(|m| m.rel_path == ".env.link"));
     }

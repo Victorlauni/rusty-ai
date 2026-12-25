@@ -1,17 +1,21 @@
 use rusty_ai_core::net_policy::{is_blocked_host_suffix, is_blocked_ip};
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::sync::oneshot;
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 
 pub const DEFAULT_ALLOWED_PORTS: [u16; 2] = [80, 443];
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 16;
 pub const DEFAULT_MAX_BYTES_PER_CONN: usize = 2 * 1024 * 1024;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
+const BUSY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
@@ -96,8 +100,14 @@ impl EgressProxy {
         loop {
             let (stream, _) = listener.accept().await?;
             let Ok(permit) = sem.clone().try_acquire_owned() else {
-                let mut s = stream;
-                let _ = write_error_response(&mut s, 503, "egress proxy busy").await;
+                tokio::spawn(async move {
+                    let mut s = stream;
+                    let _ = timeout(
+                        BUSY_RESPONSE_TIMEOUT,
+                        write_error_response(&mut s, 503, "egress proxy busy"),
+                    )
+                    .await;
+                });
                 continue;
             };
             let pol = Arc::clone(&policy);
@@ -109,25 +119,54 @@ impl EgressProxy {
     }
 
     /// Serve the SSRF-hardened egress proxy over a Unix domain socket created
-    /// with mode `0600`.
+    /// with mode `0600`, unlinking the socket on exit.
     #[cfg(unix)]
     pub async fn serve_unix_socket(
         socket_path: &std::path::Path,
         policy: EgressPolicy,
     ) -> std::io::Result<()> {
+        Self::serve_unix_socket_with_ready(socket_path, policy, None).await
+    }
+
+    /// Same as `serve_unix_socket`, optionally firing `ready` only after the
+    /// socket is bound and `chmod 0600` has succeeded.
+    #[cfg(unix)]
+    pub async fn serve_unix_socket_with_ready(
+        socket_path: &std::path::Path,
+        policy: EgressPolicy,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
+
+        struct SocketCleanup(std::path::PathBuf);
+        impl Drop for SocketCleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         if socket_path.exists() {
             let _ = std::fs::remove_file(socket_path);
         }
         let listener = tokio::net::UnixListener::bind(socket_path)?;
+        let _cleanup = SocketCleanup(socket_path.to_path_buf());
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+        if let Some(tx) = ready {
+            let _ = tx.send(());
+        }
         let policy = Arc::new(policy);
         let sem = Arc::new(Semaphore::new(policy.max_concurrent_conns.max(1)));
         loop {
             let (stream, _) = listener.accept().await?;
             let Ok(permit) = sem.clone().try_acquire_owned() else {
-                let mut s = stream;
-                let _ = write_error_response(&mut s, 503, "egress proxy busy").await;
+                tokio::spawn(async move {
+                    let mut s = stream;
+                    let _ = timeout(
+                        BUSY_RESPONSE_TIMEOUT,
+                        write_error_response(&mut s, 503, "egress proxy busy"),
+                    )
+                    .await;
+                });
                 continue;
             };
             let pol = Arc::clone(&policy);
@@ -148,6 +187,7 @@ async fn write_error_response<W: AsyncWrite + Unpin>(
         400 => "Bad Request",
         403 => "Forbidden",
         405 => "Method Not Allowed",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -162,10 +202,21 @@ async fn write_error_response<W: AsyncWrite + Unpin>(
     stream.flush().await
 }
 
+async fn send_error_bounded<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    write_timeout: Duration,
+) {
+    let _ = timeout(write_timeout, write_error_response(stream, status, reason)).await;
+}
+
+/// Reads request headers with a strict TOTAL deadline (preventing Slowloris stalls).
 async fn read_request_head<R: AsyncRead + Unpin>(
     stream: &mut R,
-    idle_timeout: Duration,
+    total_timeout: Duration,
 ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     loop {
@@ -177,10 +228,10 @@ async fn read_request_head<R: AsyncRead + Unpin>(
         if buf.len() >= MAX_REQUEST_HEADER_BYTES {
             return Err("request headers too large");
         }
-        let n = match timeout(idle_timeout, stream.read(&mut tmp)).await {
+        let n = match timeout_at(deadline, stream.read(&mut tmp)).await {
             Ok(Ok(n)) => n,
             Ok(Err(_)) => return Err("read error"),
-            Err(_) => return Err("idle timeout reading request"),
+            Err(_) => return Err("header deadline exceeded"),
         };
         if n == 0 {
             return Err("client closed before headers completed");
@@ -195,10 +246,63 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
         .map(|p| p + 4)
 }
 
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_header_value(val: &str) -> bool {
+    !val.bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
+fn parse_request_line(req_line: &str) -> Result<(&str, &str, &str), &'static str> {
+    if req_line
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err("invalid control character in request line");
+    }
+    let parts: Vec<&str> = req_line.split(' ').collect();
+    if parts.len() != 3 {
+        return Err("request line must have exactly 3 space-separated tokens");
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if method.is_empty() || target.is_empty() {
+        return Err("empty method or target");
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err("unsupported HTTP version");
+    }
+    Ok((method, target, version))
+}
+
 fn parse_authority(authority: &str, default_port: u16) -> Result<(String, u16), &'static str> {
     let a = authority.trim();
     if a.is_empty() || a.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("invalid authority");
+    }
+    if a.contains('@') {
+        return Err("userinfo in authority is forbidden");
     }
     if let Some(rest) = a.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
@@ -227,7 +331,6 @@ async fn resolve_and_pin(
     port: u16,
     policy: &EgressPolicy,
 ) -> Result<Vec<SocketAddr>, (u16, String)> {
-    // Reject IP literals directly if blocked (and allowlist already blocks IPs).
     if let Ok(ip) = host.parse::<IpAddr>() {
         if let Err(reason) = policy.ip_allowed(ip) {
             return Err((403, format!("blocked IP {ip}: {reason}")));
@@ -290,72 +393,134 @@ where
     let (head_bytes, leftover) = match read_request_head(&mut client, policy.idle_timeout).await {
         Ok(v) => v,
         Err(msg) => {
-            let _ = write_error_response(&mut client, 400, msg).await;
+            send_error_bounded(&mut client, 400, msg, policy.idle_timeout).await;
             return Ok(());
         }
     };
 
-    let head_str = match std::str::from_utf8(&head_bytes) {
+    // Strip only the trailing \r\n\r\n terminator before splitting header lines.
+    let head_trimmed = head_bytes
+        .strip_suffix(b"\r\n\r\n")
+        .unwrap_or(&head_bytes);
+
+    let head_str = match std::str::from_utf8(head_trimmed) {
         Ok(s) => s,
         Err(_) => {
-            let _ = write_error_response(&mut client, 400, "non-UTF8 request headers").await;
+            send_error_bounded(&mut client, 400, "non-UTF8 request headers", policy.idle_timeout)
+                .await;
             return Ok(());
         }
     };
 
     let mut lines = head_str.split("\r\n");
     let Some(req_line) = lines.next() else {
-        let _ = write_error_response(&mut client, 400, "missing request line").await;
+        send_error_bounded(&mut client, 400, "missing request line", policy.idle_timeout).await;
         return Ok(());
     };
-    let mut parts = req_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        let _ = write_error_response(&mut client, 400, "malformed request line").await;
-        return Ok(());
+    let (method, target, _version) = match parse_request_line(req_line) {
+        Ok(v) => v,
+        Err(msg) => {
+            send_error_bounded(&mut client, 400, msg, policy.idle_timeout).await;
+            return Ok(());
+        }
     };
-    if !version.starts_with("HTTP/1.") {
-        let _ = write_error_response(&mut client, 400, "unsupported HTTP version").await;
-        return Ok(());
+
+    // Validate all header lines strictly against bare CR/LF/NUL injection.
+    let mut parsed_headers: Vec<(&str, &str)> = Vec::new();
+    for line in lines {
+        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            send_error_bounded(
+                &mut client,
+                400,
+                "invalid CR/LF/NUL in header line",
+                policy.idle_timeout,
+            )
+            .await;
+            return Ok(());
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            send_error_bounded(
+                &mut client,
+                400,
+                "malformed header line",
+                policy.idle_timeout,
+            )
+            .await;
+            return Ok(());
+        };
+        if !is_valid_header_name(name) || !is_valid_header_value(val.trim()) {
+            send_error_bounded(
+                &mut client,
+                400,
+                "invalid header name or value",
+                policy.idle_timeout,
+            )
+            .await;
+            return Ok(());
+        }
+        parsed_headers.push((name, val.trim()));
     }
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = match parse_authority(target, 443) {
             Ok(v) => v,
             Err(msg) => {
-                let _ = write_error_response(&mut client, 400, msg).await;
+                send_error_bounded(&mut client, 400, msg, policy.idle_timeout).await;
                 return Ok(());
             }
         };
         if let Err((code, msg)) = check_target_policy(&host, port, &policy) {
-            let _ = write_error_response(&mut client, code, &msg).await;
+            send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
             return Ok(());
         }
         let addrs = match resolve_and_pin(&host, port, &policy).await {
             Ok(a) => a,
             Err((code, msg)) => {
-                let _ = write_error_response(&mut client, code, &msg).await;
+                send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
                 return Ok(());
             }
         };
         let mut upstream = match connect_pinned(&addrs, policy.idle_timeout).await {
             Ok(u) => u,
             Err(msg) => {
-                let _ = write_error_response(&mut client, 502, &msg).await;
+                send_error_bounded(&mut client, 502, &msg, policy.idle_timeout).await;
                 return Ok(());
             }
         };
-        client
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        client.flush().await?;
-        if !leftover.is_empty() {
-            upstream.write_all(&leftover).await?;
+        if timeout(
+            policy.idle_timeout,
+            async {
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                client.flush().await
+            },
+        )
+        .await
+        .is_err()
+        {
+            return Ok(());
         }
+
+        let mut remaining_budget = policy.max_bytes_per_conn;
+        if !leftover.is_empty() {
+            let keep = leftover.len().min(remaining_budget);
+            if timeout(policy.idle_timeout, upstream.write_all(&leftover[..keep]))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            remaining_budget -= keep;
+            if keep < leftover.len() {
+                return Ok(());
+            }
+        }
+
         let _ = relay_bounded(
             &mut client,
             &mut upstream,
-            policy.max_bytes_per_conn,
+            remaining_budget,
             policy.idle_timeout,
         )
         .await;
@@ -365,18 +530,24 @@ where
     // Plain HTTP absolute-URI proxy request: http://host[:port]/path
     let method_upper = method.to_ascii_uppercase();
     if !matches!(method_upper.as_str(), "GET" | "HEAD" | "POST") {
-        let _ = write_error_response(&mut client, 405, "only CONNECT, GET, HEAD, POST allowed")
-            .await;
+        send_error_bounded(
+            &mut client,
+            405,
+            "only CONNECT, GET, HEAD, POST allowed",
+            policy.idle_timeout,
+        )
+        .await;
         return Ok(());
     }
     let Some(after_scheme) = target
         .strip_prefix("http://")
         .or_else(|| target.strip_prefix("HTTP://"))
     else {
-        let _ = write_error_response(
+        send_error_bounded(
             &mut client,
             400,
             "plain HTTP proxy requires http:// absolute URI",
+            policy.idle_timeout,
         )
         .await;
         return Ok(());
@@ -385,71 +556,266 @@ where
         Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
         None => (after_scheme, "/"),
     };
+    if path
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '#')
+    {
+        send_error_bounded(
+            &mut client,
+            400,
+            "invalid characters in request target path",
+            policy.idle_timeout,
+        )
+        .await;
+        return Ok(());
+    }
     let (host, port) = match parse_authority(authority, 80) {
         Ok(v) => v,
         Err(msg) => {
-            let _ = write_error_response(&mut client, 400, msg).await;
+            send_error_bounded(&mut client, 400, msg, policy.idle_timeout).await;
             return Ok(());
         }
     };
     if let Err((code, msg)) = check_target_policy(&host, port, &policy) {
-        let _ = write_error_response(&mut client, code, &msg).await;
+        send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
         return Ok(());
     }
+
+    // Inspect Host, Upgrade, Connection, Transfer-Encoding, Content-Length.
+    let mut host_header_count = 0usize;
+    let mut has_te = false;
+    let mut has_cl = false;
+    let mut content_length: usize = 0;
+    let mut connection_tokens: HashSet<String> = HashSet::new();
+
+    for (name, val) in &parsed_headers {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "host" => {
+                host_header_count += 1;
+                if host_header_count > 1 {
+                    send_error_bounded(
+                        &mut client,
+                        400,
+                        "duplicate Host header",
+                        policy.idle_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                let Ok((hdr_host, hdr_port)) = parse_authority(val, 80) else {
+                    send_error_bounded(
+                        &mut client,
+                        400,
+                        "malformed Host header",
+                        policy.idle_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                if hdr_host != host || hdr_port != port {
+                    send_error_bounded(
+                        &mut client,
+                        403,
+                        "Host header does not match request URI",
+                        policy.idle_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+            "upgrade" => {
+                send_error_bounded(
+                    &mut client,
+                    400,
+                    "Upgrade header is forbidden",
+                    policy.idle_timeout,
+                )
+                .await;
+                return Ok(());
+            }
+            "transfer-encoding" => {
+                has_te = true;
+            }
+            "content-length" => {
+                if has_cl {
+                    send_error_bounded(
+                        &mut client,
+                        400,
+                        "duplicate Content-Length header",
+                        policy.idle_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                let Ok(cl) = val.parse::<usize>() else {
+                    send_error_bounded(
+                        &mut client,
+                        400,
+                        "invalid Content-Length header",
+                        policy.idle_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                };
+                has_cl = true;
+                content_length = cl;
+            }
+            "connection" => {
+                for tok in val.split(',') {
+                    let t = tok.trim().to_ascii_lowercase();
+                    if !t.is_empty() {
+                        connection_tokens.insert(t);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if host_header_count == 0 {
+        send_error_bounded(&mut client, 400, "missing Host header", policy.idle_timeout).await;
+        return Ok(());
+    }
+    if has_te && has_cl {
+        send_error_bounded(
+            &mut client,
+            400,
+            "conflicting Transfer-Encoding and Content-Length headers",
+            policy.idle_timeout,
+        )
+        .await;
+        return Ok(());
+    }
+    if has_te {
+        send_error_bounded(
+            &mut client,
+            501,
+            "chunked Transfer-Encoding request bodies are not supported",
+            policy.idle_timeout,
+        )
+        .await;
+        return Ok(());
+    }
+    if content_length > policy.max_bytes_per_conn {
+        send_error_bounded(
+            &mut client,
+            400,
+            "request body exceeds egress byte cap",
+            policy.idle_timeout,
+        )
+        .await;
+        return Ok(());
+    }
+
     let addrs = match resolve_and_pin(&host, port, &policy).await {
         Ok(a) => a,
         Err((code, msg)) => {
-            let _ = write_error_response(&mut client, code, &msg).await;
+            send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
             return Ok(());
         }
     };
     let mut upstream = match connect_pinned(&addrs, policy.idle_timeout).await {
         Ok(u) => u,
         Err(msg) => {
-            let _ = write_error_response(&mut client, 502, &msg).await;
+            send_error_bounded(&mut client, 502, &msg, policy.idle_timeout).await;
             return Ok(());
         }
     };
 
-    // Rebuild origin-form request, stripping Proxy-* and Connection headers.
+    // Rebuild origin-form request with canonical Host and hop-by-hop headers stripped.
     let mut forward = format!("{method_upper} {path} HTTP/1.1\r\n");
-    let mut has_host = false;
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("proxy-") || lower.starts_with("connection:") {
-            continue;
-        }
-        if lower.starts_with("host:") {
-            has_host = true;
-        }
-        forward.push_str(line);
-        forward.push_str("\r\n");
+    if port == 80 {
+        forward.push_str(&format!("Host: {host}\r\n"));
+    } else {
+        forward.push_str(&format!("Host: {host}:{port}\r\n"));
     }
-    if !has_host {
-        if port == 80 {
-            forward.push_str(&format!("Host: {host}\r\n"));
-        } else {
-            forward.push_str(&format!("Host: {host}:{port}\r\n"));
+    for (name, val) in parsed_headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "host"
+            || lower == "connection"
+            || lower == "keep-alive"
+            || lower == "te"
+            || lower == "trailer"
+            || lower == "upgrade"
+            || lower.starts_with("proxy-")
+            || connection_tokens.contains(&lower)
+        {
+            continue;
         }
+        forward.push_str(name);
+        forward.push_str(": ");
+        forward.push_str(val);
+        forward.push_str("\r\n");
     }
     forward.push_str("Connection: close\r\n\r\n");
 
-    upstream.write_all(forward.as_bytes()).await?;
-    if !leftover.is_empty() {
-        upstream.write_all(&leftover).await?;
-    }
-    upstream.flush().await?;
-
-    let _ = relay_bounded(
-        &mut client,
-        &mut upstream,
-        policy.max_bytes_per_conn,
+    if timeout(
         policy.idle_timeout,
+        async {
+            upstream.write_all(forward.as_bytes()).await?;
+            Ok::<(), std::io::Error>(())
+        },
     )
-    .await;
+    .await
+    .is_err()
+    {
+        return Ok(());
+    }
+
+    // Forward ONLY the declared Content-Length body, then half-close upstream.
+    let mut budget = policy.max_bytes_per_conn;
+    if content_length > 0 {
+        let mut remaining_body = content_length;
+        if !leftover.is_empty() {
+            let take = leftover.len().min(remaining_body).min(budget);
+            if timeout(policy.idle_timeout, upstream.write_all(&leftover[..take]))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            remaining_body -= take;
+            budget -= take;
+        }
+        let mut buf = [0u8; 8192];
+        while remaining_body > 0 && budget > 0 {
+            let want = buf.len().min(remaining_body).min(budget);
+            let n = match timeout(policy.idle_timeout, client.read(&mut buf[..want])).await {
+                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                Ok(Ok(n)) => n,
+            };
+            if timeout(policy.idle_timeout, upstream.write_all(&buf[..n]))
+                .await
+                .is_err()
+            {
+                return Ok(());
+            }
+            remaining_body -= n;
+            budget -= n;
+        }
+    }
+    let _ = timeout(policy.idle_timeout, upstream.flush()).await;
+    let _ = timeout(policy.idle_timeout, upstream.shutdown()).await;
+
+    // One-way bounded response copy (prevents pipelining / Upgrade smuggling).
+    let mut resp_buf = [0u8; 8192];
+    while budget > 0 {
+        let want = resp_buf.len().min(budget);
+        let n = match timeout(policy.idle_timeout, upstream.read(&mut resp_buf[..want])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => n,
+        };
+        if timeout(policy.idle_timeout, client.write_all(&resp_buf[..n]))
+            .await
+            .is_err()
+        {
+            break;
+        }
+        budget -= n;
+    }
+    let _ = timeout(policy.idle_timeout, client.flush()).await;
+    let _ = timeout(policy.idle_timeout, client.shutdown()).await;
     Ok(())
 }
 
@@ -490,7 +856,7 @@ where
                 break;
             }
         }
-        let _ = u_w.shutdown().await;
+        let _ = timeout(idle_timeout, u_w.shutdown()).await;
     };
 
     let t2 = Arc::clone(&total);
@@ -516,7 +882,7 @@ where
                 break;
             }
         }
-        let _ = c_w.shutdown().await;
+        let _ = timeout(idle_timeout, c_w.shutdown()).await;
     };
 
     tokio::join!(c_to_u, u_to_c);
@@ -580,6 +946,63 @@ mod tests {
             assert!(
                 resp.starts_with("HTTP/1.1 403 "),
                 "expected 403 for {req:?}, got {resp:?}"
+            );
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_blocks_host_spoofing_smuggling_and_userinfo() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let policy = EgressPolicy::new(vec!["example.com".to_owned()]);
+        let task = tokio::spawn(async move {
+            let _ = EgressProxy::serve_listener(listener, policy).await;
+        });
+
+        let cases = [
+            // Host spoofing / domain fronting
+            ("GET http://example.com/ HTTP/1.1\r\nHost: evil.org\r\n\r\n", "403"),
+            // Duplicate Host
+            (
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nHost: evil.org\r\n\r\n",
+                "400",
+            ),
+            // Missing Host
+            ("GET http://example.com/ HTTP/1.1\r\n\r\n", "400"),
+            // Bare-LF injection
+            (
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\nX-Evil: 1\r\n\r\n",
+                "400",
+            ),
+            // @ userinfo bypass
+            ("GET http://evil.org@example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n", "400"),
+            ("CONNECT evil.org@example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", "400"),
+            // Upgrade rejection
+            (
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\n\r\n",
+                "400",
+            ),
+            // Dual Transfer-Encoding + Content-Length
+            (
+                "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+                "400",
+            ),
+            // Chunked request body rejected
+            (
+                "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n",
+                "501",
+            ),
+            // Extra token on request line
+            ("GET http://example.com/ HTTP/1.1 EXTRA\r\nHost: example.com\r\n\r\n", "400"),
+        ];
+
+        for (req, expected_code) in cases {
+            let resp = send_raw_request(proxy_addr, req).await;
+            let prefix = format!("HTTP/1.1 {expected_code} ");
+            assert!(
+                resp.starts_with(&prefix),
+                "expected {expected_code} for {req:?}, got {resp:?}"
             );
         }
         task.abort();

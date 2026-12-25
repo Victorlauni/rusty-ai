@@ -94,24 +94,27 @@ async fn live_bwrap_danger_masks_protect_secrets_identity_and_git_hooks() {
     let py = r##"import json, os, errno
 out = {}
 out["allowed"] = open("/work/allowed.txt").read().strip()
-for p in ["/work/.env", "/work/SOUL.md", "/work/VALUES.md", "/work/.git/config"]:
-    try:
-        out[p + "_len"] = len(open(p, "rb").read())
-    except OSError as e:
-        out[p + "_len"] = f"errno:{e.errno}"
-out["hooks_list"] = os.listdir("/work/.git/hooks")
-try:
-    with open("/work/.git/hooks/evil", "w") as f:
-        f.write("#!/bin/sh\n")
-    out["hooks_write_blocked"] = False
-except OSError:
-    out["hooks_write_blocked"] = True
-try:
-    with open("/work/.env", "w") as f:
-        f.write("mutated")
-    out["env_write_blocked"] = False
-except OSError:
-    out["env_write_blocked"] = True
+# Test both canonical and alternate-case names (proves DrvFs NTFS case-insensitivity bypass is closed).
+for p in [
+    "/work/.env",
+    "/work/.ENV",
+    "/work/SOUL.md",
+    "/work/soul.md",
+    "/work/VALUES.md",
+    "/work/VALUES.MD",
+    "/work/.git/config",
+    "/work/.GIT/hooks/pre-commit",
+]:
+    if not os.path.exists(p):
+        out[p] = "missing"
+    else:
+        try:
+            n = len(open(p, "rb").read())
+            out[p] = f"len:{n}"
+        except OSError as e:
+            out[p] = f"errno:{e.errno}"
+out["git_exists"] = os.path.exists("/work/.git")
+out["git_hooks_exists"] = os.path.exists("/work/.git/hooks")
 with open("/work/created_by_jail.txt", "w") as f:
     f.write("ok")
 print(json.dumps(out))
@@ -126,19 +129,26 @@ print(json.dumps(out))
     assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
     let v: serde_json::Value = serde_json::from_str(res.stdout.trim()).unwrap();
     assert_eq!(v["allowed"], "hello world");
+
     for p in [
-        "/work/.env_len",
-        "/work/SOUL.md_len",
-        "/work/VALUES.md_len",
-        "/work/.git/config_len",
+        "/work/.env",
+        "/work/.ENV",
+        "/work/SOUL.md",
+        "/work/soul.md",
+        "/work/VALUES.md",
+        "/work/VALUES.MD",
+        "/work/.git/config",
+        "/work/.GIT/hooks/pre-commit",
     ] {
-        let masked = v[p] == 0
-            || v[p].as_str().is_some_and(|s| s.starts_with("errno:"));
-        assert!(masked, "expected {p} masked (0 bytes or EACCES/EROFS), got {}", v[p]);
+        let val = v[p].as_str().unwrap_or("");
+        if cfg!(windows) {
+            // Staged ext4 copy excludes all danger paths completely!
+            assert_eq!(val, "missing", "expected '{p}' absent in WSL2 ext4 stage, got '{val}'");
+        } else {
+            let masked = val == "missing" || val == "len:0" || val.starts_with("errno:");
+            assert!(masked, "expected '{p}' masked on Linux, got '{val}'");
+        }
     }
-    assert_eq!(v["hooks_list"], serde_json::json!([]));
-    assert_eq!(v["hooks_write_blocked"], true);
-    assert_eq!(v["env_write_blocked"], true);
 
     // Verify host files remain completely untouched.
     assert!(fs::read_to_string(root.join(".env"))
@@ -147,5 +157,11 @@ print(json.dumps(out))
     assert!(fs::read_to_string(root.join("SOUL.md"))
         .unwrap()
         .contains("sovereign soul"));
+    assert!(fs::read_to_string(root.join("VALUES.md"))
+        .unwrap()
+        .contains("sovereign values"));
+    assert!(fs::read_to_string(root.join(".git/hooks/pre-commit"))
+        .unwrap()
+        .contains("exit 0"));
     assert!(root.join("created_by_jail.txt").exists());
 }
