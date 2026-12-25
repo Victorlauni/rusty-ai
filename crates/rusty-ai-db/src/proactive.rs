@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FUTURE_SLOT_SKEW_MS: i64 = 60_000;
+pub const DEFAULT_STALE_DISPATCH_MS: i64 = 15 * 60_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +126,20 @@ pub struct CatchUpDecision {
     pub stranded_dispatching_ids: Vec<i64>,
     pub collapsed_pending_ids: Vec<i64>,
     pub expired_pending_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LiveSlotClaim {
+    Claimed {
+        run: ProactiveRun,
+        stranded_stale_ids: Vec<i64>,
+        collapsed_pending_ids: Vec<i64>,
+        expired_pending_ids: Vec<i64>,
+    },
+    AlreadyRunning {
+        active_run: ProactiveRun,
+    },
 }
 
 fn now_ms() -> i64 {
@@ -302,7 +317,7 @@ impl StateDb {
         let limit = if filter.limit == 0 {
             50
         } else {
-            filter.limit
+            filter.limit.min(crate::curiosity::MAX_LIST_LIMIT)
         } as i64;
         let mut out = Vec::new();
         match (filter.job_name.as_deref(), filter.state) {
@@ -505,6 +520,164 @@ impl StateDb {
         Ok(CatchUpDecision {
             claimed_run,
             stranded_dispatching_ids: dispatching_ids,
+            collapsed_pending_ids,
+            expired_pending_ids,
+        })
+    }
+
+    /// Concurrency-safe live slot claim for periodic jobs (e.g., `heartbeat`):
+    /// - Marks any `dispatching` run older than `stale_after_ms` as `stranded`.
+    /// - If any non-stale `dispatching` run is still active, returns `AlreadyRunning`
+    ///   without overlapping it.
+    /// - Otherwise collapses/expires due `pending` runs (preserving future slots),
+    ///   claims at most one newest in-grace `pending` slot, or inserts a fresh
+    ///   `dispatching` row if none is due.
+    pub fn claim_live_proactive_slot(
+        &mut self,
+        job_name: &str,
+        now_ms: i64,
+        stale_after_ms: i64,
+        grace_window_ms: i64,
+        summary: Option<String>,
+    ) -> Result<LiveSlotClaim, DbError> {
+        self.ensure_writable()?;
+        let job = job_name.trim().to_owned();
+        if job.is_empty() {
+            return Err(DbError::ValidationError(
+                "live slot job_name must not be empty".to_owned(),
+            ));
+        }
+        if stale_after_ms < 0 {
+            return Err(DbError::ValidationError(
+                "stale_after_ms must be >= 0".to_owned(),
+            ));
+        }
+        if grace_window_ms < 0 {
+            return Err(DbError::ValidationError(
+                "grace_window_ms must be >= 0".to_owned(),
+            ));
+        }
+
+        let tx = self
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let active_rows: Vec<(i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, created_at_ms FROM proactive_runs
+                 WHERE job_name = ?1 AND state = 'dispatching'
+                 ORDER BY created_at_ms DESC, id DESC;",
+            )?;
+            let mapped = stmt.query_map(params![job], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut stranded_stale_ids = Vec::new();
+        let mut newest_live_id: Option<i64> = None;
+        for (id, created_at_ms) in active_rows {
+            if now_ms.saturating_sub(created_at_ms) >= stale_after_ms {
+                tx.execute(
+                    "UPDATE proactive_runs
+                     SET state = 'stranded',
+                         summary = COALESCE(summary || '; ', '') || 'stale dispatching run marked stranded on live slot claim',
+                         finished_at_ms = ?1
+                     WHERE id = ?2;",
+                    params![now_ms, id],
+                )?;
+                stranded_stale_ids.push(id);
+            } else if newest_live_id.is_none() {
+                newest_live_id = Some(id);
+            }
+        }
+
+        if let Some(live_id) = newest_live_id {
+            let active_run = fetch_run_tx(&tx, live_id)?;
+            tx.commit()?;
+            self.harden_if_file_backed()?;
+            return Ok(LiveSlotClaim::AlreadyRunning { active_run });
+        }
+
+        let pending_rows: Vec<(i64, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, scheduled_for_ms FROM proactive_runs
+                 WHERE job_name = ?1 AND state = 'pending'
+                 ORDER BY scheduled_for_ms DESC, id DESC;",
+            )?;
+            let mapped = stmt.query_map(params![job], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let mut claimed_id: Option<i64> = None;
+        let mut collapsed_pending_ids = Vec::new();
+        let mut expired_pending_ids = Vec::new();
+
+        for (id, slot_ms) in pending_rows {
+            if slot_ms > now_ms.saturating_add(FUTURE_SLOT_SKEW_MS) {
+                continue;
+            }
+            let age_ms = now_ms.saturating_sub(slot_ms);
+            let within_grace = age_ms <= grace_window_ms;
+            if claimed_id.is_none() && within_grace {
+                tx.execute(
+                    "UPDATE proactive_runs
+                     SET state = 'dispatching',
+                         summary = COALESCE(?1, 'claimed by live slot guard')
+                     WHERE id = ?2;",
+                    params![summary, id],
+                )?;
+                claimed_id = Some(id);
+            } else if let Some(winner) = claimed_id {
+                tx.execute(
+                    "UPDATE proactive_runs
+                     SET state = 'superseded',
+                         quiet = 1,
+                         summary = ?1,
+                         finished_at_ms = ?2
+                     WHERE id = ?3;",
+                    params![
+                        format!("collapsed by live slot guard (superseded by run #{winner})"),
+                        now_ms,
+                        id,
+                    ],
+                )?;
+                collapsed_pending_ids.push(id);
+            } else {
+                tx.execute(
+                    "UPDATE proactive_runs
+                     SET state = 'superseded',
+                         quiet = 1,
+                         summary = 'expired outside grace window',
+                         finished_at_ms = ?1
+                     WHERE id = ?2;",
+                    params![now_ms, id],
+                )?;
+                expired_pending_ids.push(id);
+            }
+        }
+
+        let final_id = match claimed_id {
+            Some(id) => id,
+            None => {
+                tx.execute(
+                    "INSERT INTO proactive_runs (
+                        job_name, scheduled_for_ms, state, precheck_exit, summary, quiet, created_at_ms, finished_at_ms
+                     ) VALUES (?1, ?2, 'dispatching', NULL, ?3, 0, ?2, NULL);",
+                    params![job, now_ms, summary],
+                )?;
+                tx.last_insert_rowid()
+            }
+        };
+        let run = fetch_run_tx(&tx, final_id)?;
+        tx.commit()?;
+        self.harden_if_file_backed()?;
+
+        Ok(LiveSlotClaim::Claimed {
+            run,
+            stranded_stale_ids,
             collapsed_pending_ids,
             expired_pending_ids,
         })
@@ -755,5 +928,92 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, DbError::SchemaWriteFloorTooNew { .. }));
+    }
+
+    #[test]
+    fn claim_live_proactive_slot_guards_overlap_and_recovers_stale() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let now = 10_000_000i64;
+        let stale = DEFAULT_STALE_DISPATCH_MS;
+        let grace = 6 * 3_600_000i64;
+
+        let active = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "heartbeat".to_owned(),
+                scheduled_for_ms: now - 10_000,
+                initial_state: ProactiveRunState::Dispatching,
+                summary: Some("still running".to_owned()),
+                created_at_ms: Some(now - 10_000),
+            })
+            .unwrap();
+        let old_stale = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "heartbeat".to_owned(),
+                scheduled_for_ms: now - stale - 5_000,
+                initial_state: ProactiveRunState::Dispatching,
+                summary: Some("hung earlier".to_owned()),
+                created_at_ms: Some(now - stale - 5_000),
+            })
+            .unwrap();
+
+        match db
+            .claim_live_proactive_slot("heartbeat", now, stale, grace, Some("overlap".to_owned()))
+            .unwrap()
+        {
+            LiveSlotClaim::AlreadyRunning { active_run } => {
+                assert_eq!(active_run.id, active.id);
+            }
+            other => panic!("expected AlreadyRunning, got {other:?}"),
+        }
+        assert_eq!(
+            db.get_proactive_run(old_stale.id).unwrap().state,
+            ProactiveRunState::Stranded
+        );
+
+        // Once active finishes, due pending slots collapse cleanly and newest is claimed.
+        db.transition_proactive_run(TransitionProactiveRunRequest {
+            id: active.id,
+            expected_from: Some(ProactiveRunState::Dispatching),
+            to_state: ProactiveRunState::Completed,
+            precheck_exit: None,
+            summary: Some("done".to_owned()),
+            quiet: Some(true),
+            finished_at_ms: Some(now + 100),
+        })
+        .unwrap();
+        let older_p = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "heartbeat".to_owned(),
+                scheduled_for_ms: now - 5_000,
+                initial_state: ProactiveRunState::Pending,
+                summary: None,
+                created_at_ms: Some(now - 5_000),
+            })
+            .unwrap();
+        let newest_p = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "heartbeat".to_owned(),
+                scheduled_for_ms: now - 1_000,
+                initial_state: ProactiveRunState::Pending,
+                summary: None,
+                created_at_ms: Some(now - 1_000),
+            })
+            .unwrap();
+
+        match db
+            .claim_live_proactive_slot("heartbeat", now + 200, stale, grace, Some("live".to_owned()))
+            .unwrap()
+        {
+            LiveSlotClaim::Claimed {
+                run,
+                collapsed_pending_ids,
+                ..
+            } => {
+                assert_eq!(run.id, newest_p.id);
+                assert_eq!(run.state, ProactiveRunState::Dispatching);
+                assert_eq!(collapsed_pending_ids, vec![older_p.id]);
+            }
+            other => panic!("expected Claimed, got {other:?}"),
+        }
     }
 }

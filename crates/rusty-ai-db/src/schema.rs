@@ -1,4 +1,4 @@
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 2;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
 pub const WRITE_FLOOR_KEY: &str = "write_floor";
 
 pub const MIGRATION_V1_SQL: &str = r#"
@@ -139,4 +139,27 @@ CREATE INDEX IF NOT EXISTS idx_exploration_runs_started_at
     ON exploration_runs(started_at_ms DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_exploration_runs_curiosity_id
     ON exploration_runs(curiosity_id);
+"#;
+
+pub const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS outbox_messages (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at_ms      INTEGER NOT NULL,
+    delivered_at_ms    INTEGER,
+    read_at_ms         INTEGER,
+    dismissed_at_ms    INTEGER,
+    status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'read', 'dismissed', 'suppressed')),
+    trigger_kind       TEXT NOT NULL CHECK (trigger_kind IN ('exploration', 'callback', 'checkin', 'belief_shift')),
+    exploration_run_id INTEGER REFERENCES exploration_runs(id) ON DELETE SET NULL,
+    curiosity_id       INTEGER REFERENCES curiosity_items(id) ON DELETE SET NULL,
+    score              INTEGER NOT NULL CHECK (score >= 0 AND score <= 100),
+    reason             TEXT NOT NULL,
+    message            TEXT NOT NULL,
+    rhythm_profile     TEXT NOT NULL CHECK (rhythm_profile IN ('chatty_friend', 'high_signal', 'quiet_researcher'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_outbox_messages_status_created
+    ON outbox_messages(status, created_at_ms DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_outbox_messages_exploration_run_id
+    ON outbox_messages(exploration_run_id);
 "#;

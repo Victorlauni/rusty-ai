@@ -1688,6 +1688,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "hex",
+ "libc",
  "reqwest",
  "rusty-ai-core",
  "rusty-ai-db",

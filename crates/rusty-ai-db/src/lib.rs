@@ -2,6 +2,7 @@ pub mod curiosity;
 pub mod db;
 pub mod error;
 pub mod items;
+pub mod outbox;
 pub mod proactive;
 pub mod schema;
 pub mod traces;
@@ -19,9 +20,13 @@ pub use items::{
     AddItemRequest, Item, ItemDetail, ItemEvent, ItemLink, ItemQuestion, ItemStatus,
     LinkItemRequest, ListItemsFilter, SetItemRequest,
 };
+pub use outbox::{
+    NewOutboxMessage, OutboxMessage, OutboxStatus, OutboxTriggerKind, RhythmProfile,
+};
 pub use proactive::{
     CatchUpDecision, CatchUpRequest, CreateProactiveRunRequest, ListProactiveRunsFilter,
-    ProactiveRun, ProactiveRunState, TransitionProactiveRunRequest, FUTURE_SLOT_SKEW_MS,
+    LiveSlotClaim, ProactiveRun, ProactiveRunState, TransitionProactiveRunRequest,
+    DEFAULT_STALE_DISPATCH_MS, FUTURE_SLOT_SKEW_MS,
 };
 pub use schema::{SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY};
 pub use traces::{

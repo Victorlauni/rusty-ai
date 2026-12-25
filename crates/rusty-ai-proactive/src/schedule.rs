@@ -168,6 +168,34 @@ WantedBy=timers.target
 "
     .to_owned();
 
+    let heartbeat_service = format!(
+        "\
+[Unit]
+Description=rusty-ai hourly autonomous heartbeat (explore + initiative gate)
+After=network.target
+
+[Service]
+Type=oneshot
+Environment=DSH_CUA_CONSENT=elicit
+Environment=CUDA_VISIBLE_DEVICES=
+ExecStart={bin} heartbeat --explore --root {root}
+TimeoutStartSec=300
+"
+    );
+    let heartbeat_timer = "\
+[Unit]
+Description=Run rusty-ai autonomous heartbeat hourly
+
+[Timer]
+OnCalendar=*:00:00
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target
+"
+    .to_owned();
+
     ScheduleBundle {
         os: ScheduleOs::Linux,
         generate_only: true,
@@ -192,10 +220,20 @@ WantedBy=timers.target
                 install_hint: "~/.config/systemd/user/rusty-ai-reflect.timer".to_owned(),
                 content: reflect_timer,
             },
+            RenderedScheduleFile {
+                filename: "rusty-ai-heartbeat.service".to_owned(),
+                install_hint: "~/.config/systemd/user/rusty-ai-heartbeat.service".to_owned(),
+                content: heartbeat_service,
+            },
+            RenderedScheduleFile {
+                filename: "rusty-ai-heartbeat.timer".to_owned(),
+                install_hint: "~/.config/systemd/user/rusty-ai-heartbeat.timer".to_owned(),
+                content: heartbeat_timer,
+            },
         ],
         commands: vec![
             "systemctl --user daemon-reload".to_owned(),
-            "systemctl --user enable --now rusty-ai-brief.timer rusty-ai-reflect.timer".to_owned(),
+            "systemctl --user enable --now rusty-ai-brief.timer rusty-ai-reflect.timer rusty-ai-heartbeat.timer".to_owned(),
         ],
     }
 }
@@ -242,6 +280,57 @@ fn render_windows_task_xml(description: &str, start_time: &str, binary: &str, ar
     )
 }
 
+fn render_windows_heartbeat_xml(
+    description: &str,
+    binary: &str,
+    args: &str,
+    work_dir: &str,
+) -> String {
+    let desc = xml_escape(description);
+    let bin = xml_escape(binary);
+    let arg_xml = xml_escape(args);
+    let dir = xml_escape(work_dir);
+    format!(
+        "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">
+  <RegistrationInfo>
+    <Description>{desc}</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <CalendarTrigger>
+      <StartBoundary>2026-01-01T09:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+      <Repetition>
+        <Interval>PT1H</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>
+  </Triggers>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context=\"Author\">
+    <Exec>
+      <Command>{bin}</Command>
+      <Arguments>{arg_xml}</Arguments>
+      <WorkingDirectory>{dir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"
+    )
+}
+
 fn render_windows_task_scheduler(binary: &Path, workspace_root: &Path) -> ScheduleBundle {
     let bin = clean_path_str(binary, true);
     let root = clean_path_str(workspace_root, true);
@@ -259,6 +348,12 @@ fn render_windows_task_scheduler(binary: &Path, workspace_root: &Path) -> Schedu
         &format!("reflect --root \"{root}\""),
         &root,
     );
+    let heartbeat_xml = render_windows_heartbeat_xml(
+        "rusty-ai hourly autonomous heartbeat (explore + initiative gate)",
+        &bin,
+        &format!("heartbeat --explore --root \"{root}\""),
+        &root,
+    );
     ScheduleBundle {
         os: ScheduleOs::Windows,
         generate_only: true,
@@ -273,10 +368,16 @@ fn render_windows_task_scheduler(binary: &Path, workspace_root: &Path) -> Schedu
                 install_hint: "Import via schtasks /Create (generate-only; not registered)".to_owned(),
                 content: reflect_xml,
             },
+            RenderedScheduleFile {
+                filename: "RustyAI-Heartbeat.xml".to_owned(),
+                install_hint: "Import via schtasks /Create (generate-only; not registered)".to_owned(),
+                content: heartbeat_xml,
+            },
         ],
         commands: vec![
             "schtasks /Create /TN \"RustyAI-Brief\" /XML \"RustyAI-Brief.xml\"".to_owned(),
             "schtasks /Create /TN \"RustyAI-Reflect\" /XML \"RustyAI-Reflect.xml\"".to_owned(),
+            "schtasks /Create /TN \"RustyAI-Heartbeat\" /XML \"RustyAI-Heartbeat.xml\"".to_owned(),
         ],
     }
 }
@@ -321,6 +422,50 @@ fn render_macos_plist(label: &str, hour: u8, minute: u8, binary: &str, subcmd: &
     )
 }
 
+fn render_macos_interval_plist(
+    label: &str,
+    interval_secs: u64,
+    binary: &str,
+    args: &[&str],
+    root: &str,
+) -> String {
+    let bin = xml_escape(binary);
+    let rt = xml_escape(root);
+    let mut arg_lines = format!("    <string>{bin}</string>\n");
+    for arg in args {
+        arg_lines.push_str(&format!("    <string>{}</string>\n", xml_escape(arg)));
+    }
+    arg_lines.push_str("    <string>--root</string>\n");
+    arg_lines.push_str(&format!("    <string>{rt}</string>"));
+    format!(
+        "\
+<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key>
+  <string>{label}</string>
+  <key>ProgramArguments</key>
+  <array>
+{arg_lines}
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DSH_CUA_CONSENT</key>
+    <string>elicit</string>
+    <key>CUDA_VISIBLE_DEVICES</key>
+    <string></string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>{interval_secs}</integer>
+  <key>RunAtLoad</key>
+  <false/>
+</dict>
+</plist>
+"
+    )
+}
+
 fn render_macos_launchd(binary: &Path, workspace_root: &Path) -> ScheduleBundle {
     let bin = clean_path_str(binary, false);
     let root = clean_path_str(workspace_root, false);
@@ -338,10 +483,22 @@ fn render_macos_launchd(binary: &Path, workspace_root: &Path) -> ScheduleBundle 
                 install_hint: "~/Library/LaunchAgents/com.rusty-ai.reflect.plist".to_owned(),
                 content: render_macos_plist("com.rusty-ai.reflect", 2, 0, &bin, "reflect", &root),
             },
+            RenderedScheduleFile {
+                filename: "com.rusty-ai.heartbeat.plist".to_owned(),
+                install_hint: "~/Library/LaunchAgents/com.rusty-ai.heartbeat.plist".to_owned(),
+                content: render_macos_interval_plist(
+                    "com.rusty-ai.heartbeat",
+                    3600,
+                    &bin,
+                    &["heartbeat", "--explore"],
+                    &root,
+                ),
+            },
         ],
         commands: vec![
             "launchctl load ~/Library/LaunchAgents/com.rusty-ai.brief.plist".to_owned(),
             "launchctl load ~/Library/LaunchAgents/com.rusty-ai.reflect.plist".to_owned(),
+            "launchctl load ~/Library/LaunchAgents/com.rusty-ai.heartbeat.plist".to_owned(),
         ],
     }
 }
@@ -357,11 +514,15 @@ mod tests {
 
         let linux = render_schedules(ScheduleOs::Linux, bin, root);
         assert!(linux.generate_only);
-        assert_eq!(linux.files.len(), 4);
+        assert_eq!(linux.files.len(), 6);
         assert!(linux.files[0].content.contains("DSH_CUA_CONSENT=elicit"));
         assert!(linux.files[0].content.contains("CUDA_VISIBLE_DEVICES="));
         assert!(linux.files[1].content.contains("Persistent=true"));
-        assert!(linux.commands.iter().any(|c| c.contains("systemctl --user enable")));
+        assert_eq!(linux.files[4].filename, "rusty-ai-heartbeat.service");
+        assert!(linux.files[4].content.contains("heartbeat --explore --root"));
+        assert_eq!(linux.files[5].filename, "rusty-ai-heartbeat.timer");
+        assert!(linux.files[5].content.contains("OnCalendar=*:00:00"));
+        assert!(linux.commands.iter().any(|c| c.contains("rusty-ai-heartbeat.timer")));
 
         let win = render_schedules(
             ScheduleOs::Windows,
@@ -369,12 +530,17 @@ mod tests {
             Path::new(r"D:\Dev\suiai"),
         );
         assert!(win.generate_only);
-        assert_eq!(win.files.len(), 2);
+        assert_eq!(win.files.len(), 3);
         assert!(win.files[0].content.contains("encoding=\"UTF-8\""));
         assert!(win.files[1].content.contains("encoding=\"UTF-8\""));
+        assert_eq!(win.files[2].filename, "RustyAI-Heartbeat.xml");
+        assert!(win.files[2].content.contains("encoding=\"UTF-8\""));
+        assert!(win.files[2].content.contains("<Interval>PT1H</Interval>"));
+        assert!(win.files[2].content.contains("heartbeat --explore --root"));
+        assert!(win.files[2].content.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
         assert!(win.files[0].content.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(win.files[0].content.contains("<WakeToRun>false</WakeToRun>"));
-        assert!(win.commands.iter().any(|c| c.contains("schtasks /Create")));
+        assert!(win.commands.iter().any(|c| c.contains("RustyAI-Heartbeat.xml")));
 
         // systemd_quote escapes %, quotes, and backslashes safely.
         let special = render_schedules(
@@ -387,9 +553,13 @@ mod tests {
 
         let mac = render_schedules(ScheduleOs::Macos, bin, root);
         assert!(mac.generate_only);
-        assert_eq!(mac.files.len(), 2);
+        assert_eq!(mac.files.len(), 3);
         assert!(mac.files[0].content.contains("<key>StartCalendarInterval</key>"));
         assert!(mac.files[0].content.contains("DSH_CUA_CONSENT"));
-        assert!(mac.commands.iter().any(|c| c.contains("launchctl load")));
+        assert_eq!(mac.files[2].filename, "com.rusty-ai.heartbeat.plist");
+        assert!(mac.files[2].content.contains("<key>StartInterval</key>"));
+        assert!(mac.files[2].content.contains("<integer>3600</integer>"));
+        assert!(mac.files[2].content.contains("<string>--explore</string>"));
+        assert!(mac.commands.iter().any(|c| c.contains("com.rusty-ai.heartbeat.plist")));
     }
 }

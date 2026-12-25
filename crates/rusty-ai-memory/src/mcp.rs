@@ -10,7 +10,8 @@ use crate::ops::{
 use rusty_ai_core::secrets::scan_text_strict;
 use rusty_ai_db::{
     validate_http_url, AddCuriosityRequest, AddItemRequest, CuriosityDomain, CuriositySourceKind,
-    CuriosityStatus, ItemQuestion, ItemStatus, ListCuriositiesFilter, SetItemRequest, StateDb,
+    CuriosityStatus, ItemQuestion, ItemStatus, ListCuriositiesFilter, OutboxStatus, SetItemRequest,
+    StateDb,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, BufReader, Write};
@@ -214,6 +215,16 @@ pub fn tool_definitions() -> Value {
                 "properties": {
                     "status": { "type": "string", "enum": ["queued", "exploring", "explored", "parked", "dropped", "all"], "default": "all" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+                }
+            }
+        },
+        {
+            "name": "outbox_pending",
+            "description": "List unread proactive pings currently pending in state.db (strictly read-only).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
                 }
             }
         }
@@ -427,6 +438,7 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                     .get("add_callback")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                last_ping_at: None,
             };
             match memory_update_mind_state(&ctx.memory_dir, req) {
                 Ok(res) => text_result(serde_json::to_value(res).unwrap_or(Value::Null), false),
@@ -657,6 +669,32 @@ fn dispatch_tool_call(name: &str, args: &Value, ctx: &McpContext) -> Value {
                 Err(e) => return err_result(e.to_string()),
             };
             text_result(json!({ "items": items, "count": items.len() }), false)
+        }
+        "outbox_pending" => {
+            let Some(db_path) = ctx.state_db.as_deref() else {
+                return err_result("state.db path is not configured for outbox_pending");
+            };
+            let limit = match args.get("limit") {
+                None | Some(Value::Null) => 20usize,
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return err_result("limit must be a positive integer");
+                    };
+                    if n == 0 {
+                        return err_result("limit must be >= 1");
+                    }
+                    n.clamp(1, 100) as usize
+                }
+            };
+            let messages = match StateDb::open_read_only_if_exists(db_path) {
+                Ok(Some(db)) => match db.outbox_list(Some(OutboxStatus::Pending), limit) {
+                    Ok(list) => list,
+                    Err(e) => return err_result(e.to_string()),
+                },
+                Ok(None) => Vec::new(),
+                Err(e) => return err_result(e.to_string()),
+            };
+            text_result(json!({ "messages": messages, "count": messages.len() }), false)
         }
         other => err_result(format!("unknown tool: {other}")),
     }
@@ -894,5 +932,105 @@ mod tests {
         let listed_payload: Value =
             serde_json::from_str(listed["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(listed_payload["count"], 1);
+    }
+
+    #[test]
+    fn outbox_pending_reads_safely_and_validates_limit() {
+        use rusty_ai_db::{NewOutboxMessage, OutboxTriggerKind, RhythmProfile};
+
+        let tmp = TempDir::new().unwrap();
+        let state_db = tmp.path().join("state.db");
+        let ctx = McpContext::new(
+            tmp.path().to_path_buf(),
+            tmp.path().join("memory-index.db"),
+            Some(state_db.clone()),
+            EmbedderSelection::default(),
+        );
+
+        // Absent DB returns empty cleanly without creating state.db.
+        let empty = dispatch_tool_call("outbox_pending", &json!({}), &ctx);
+        assert_eq!(empty["isError"], false);
+        let ep: Value = serde_json::from_str(empty["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ep["count"], 0);
+        assert!(!state_db.exists());
+
+        // Invalid limit values are rejected before opening DB.
+        for bad in [json!(0), json!(-5), json!("ten"), json!(1.5)] {
+            let res = dispatch_tool_call("outbox_pending", &json!({ "limit": bad }), &ctx);
+            assert_eq!(res["isError"], true, "expected error for limit={bad}");
+        }
+        assert!(!state_db.exists());
+
+        // Pre-v3 DB returns empty cleanly without error.
+        let v2_path = tmp.path().join("v2.db");
+        {
+            let conn = rusqlite::Connection::open(&v2_path).unwrap();
+            conn.execute_batch(rusty_ai_db::schema::MIGRATION_V1_SQL).unwrap();
+            conn.execute_batch(rusty_ai_db::schema::MIGRATION_V2_SQL).unwrap();
+            conn.pragma_update(None, "user_version", 2i64).unwrap();
+        }
+        let v2_ctx = McpContext::new(
+            tmp.path().to_path_buf(),
+            tmp.path().join("memory-index.db"),
+            Some(v2_path),
+            EmbedderSelection::default(),
+        );
+        let v2_res = dispatch_tool_call("outbox_pending", &json!({ "limit": 10 }), &v2_ctx);
+        assert_eq!(v2_res["isError"], false);
+        let v2_payload: Value =
+            serde_json::from_str(v2_res["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v2_payload["count"], 0);
+
+        // Populated DB returns only pending messages and honors limit clamping.
+        {
+            let mut db = StateDb::open(&state_db).unwrap();
+            db.outbox_enqueue(&NewOutboxMessage {
+                created_at_ms: Some(1_000),
+                status: OutboxStatus::Pending,
+                trigger_kind: OutboxTriggerKind::Callback,
+                exploration_run_id: None,
+                curiosity_id: None,
+                score: 55,
+                reason: "cb".to_owned(),
+                message: "Older pending".to_owned(),
+                rhythm_profile: RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+            db.outbox_enqueue(&NewOutboxMessage {
+                created_at_ms: Some(2_000),
+                status: OutboxStatus::Pending,
+                trigger_kind: OutboxTriggerKind::Checkin,
+                exploration_run_id: None,
+                curiosity_id: None,
+                score: 52,
+                reason: "idle".to_owned(),
+                message: "Newest pending".to_owned(),
+                rhythm_profile: RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+            db.outbox_enqueue(&NewOutboxMessage {
+                created_at_ms: Some(3_000),
+                status: OutboxStatus::Dismissed,
+                trigger_kind: OutboxTriggerKind::Checkin,
+                exploration_run_id: None,
+                curiosity_id: None,
+                score: 52,
+                reason: "dismissed".to_owned(),
+                message: "Already dismissed".to_owned(),
+                rhythm_profile: RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+        }
+        let one = dispatch_tool_call("outbox_pending", &json!({ "limit": 1 }), &ctx);
+        assert_eq!(one["isError"], false);
+        let one_p: Value = serde_json::from_str(one["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(one_p["count"], 1);
+        assert_eq!(one_p["messages"][0]["message"], "Newest pending");
+
+        let clamped = dispatch_tool_call("outbox_pending", &json!({ "limit": 9999 }), &ctx);
+        assert_eq!(clamped["isError"], false);
+        let clamped_p: Value =
+            serde_json::from_str(clamped["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(clamped_p["count"], 2);
     }
 }

@@ -1,4 +1,4 @@
-use crate::db::StateDb;
+use crate::db::{table_exists, StateDb};
 use crate::error::DbError;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -426,15 +426,6 @@ pub fn validate_http_url(raw: &str) -> Result<String, DbError> {
     Ok(trimmed.to_owned())
 }
 
-fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
-    let count: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
-        params![name],
-        |r| r.get(0),
-    )?;
-    Ok(count > 0)
-}
-
 fn row_to_curiosity(row: &Row<'_>) -> Result<CuriosityItem, DbError> {
     let domain_raw: String = row.get(3)?;
     let source_kind_raw: String = row.get(4)?;
@@ -456,7 +447,7 @@ fn row_to_curiosity(row: &Row<'_>) -> Result<CuriosityItem, DbError> {
     })
 }
 
-fn row_to_exploration(row: &Row<'_>) -> Result<ExplorationRun, DbError> {
+pub(crate) fn row_to_exploration(row: &Row<'_>) -> Result<ExplorationRun, DbError> {
     let status_raw: String = row.get(4)?;
     let belief_int: i64 = row.get(7)?;
     Ok(ExplorationRun {

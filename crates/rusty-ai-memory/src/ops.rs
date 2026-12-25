@@ -92,6 +92,7 @@ pub struct UpdateMindStateRequest {
     pub remove_obsession: Option<String>,
     pub add_joke: Option<String>,
     pub add_callback: Option<String>,
+    pub last_ping_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -852,6 +853,7 @@ pub fn memory_update_mind_state(
         && req.remove_obsession.is_none()
         && req.add_joke.is_none()
         && req.add_callback.is_none()
+        && req.last_ping_at.is_none()
     {
         return Err(MemoryError::InvalidArgument(
             "at least one mind-state update field is required".to_owned(),
@@ -892,6 +894,9 @@ pub fn memory_update_mind_state(
     if let Some(raw) = req.add_callback.as_deref() {
         let val = validate_single_line_field("add_callback", raw)?;
         push_unique_capped(&mut state.recent_callbacks, val, MAX_MIND_STATE_LIST_LEN);
+    }
+    if let Some(raw) = req.last_ping_at.as_deref() {
+        state.last_ping_at = Some(validate_single_line_field("last_ping_at", raw)?);
     }
 
     state.updated_at = current_utc_timestamp();
@@ -1745,11 +1750,28 @@ mod tests {
             feat.path(),
             UpdateMindStateRequest {
                 remove_obsession: Some("onnx cpu embeddings".to_owned()),
+                last_ping_at: Some("2026-12-25T12:00:00Z".to_owned()),
                 ..UpdateMindStateRequest::default()
             },
         )
         .unwrap();
         assert!(removed.mind_state.active_obsessions.is_empty());
+        assert_eq!(
+            removed.mind_state.last_ping_at.as_deref(),
+            Some("2026-12-25T12:00:00Z")
+        );
+
+        let main_repo = init_temp_git("main");
+        assert!(matches!(
+            memory_update_mind_state(
+                main_repo.path(),
+                UpdateMindStateRequest {
+                    last_ping_at: Some("2026-12-25T12:00:00Z".to_owned()),
+                    ..UpdateMindStateRequest::default()
+                }
+            ),
+            Err(MemoryError::GitBranchBlocked(_))
+        ));
 
         // Unknown field in existing mind-state.json must fail closed.
         fs::write(

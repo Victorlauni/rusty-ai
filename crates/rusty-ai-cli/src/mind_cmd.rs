@@ -3,7 +3,9 @@ use clap::{Args, Subcommand};
 use rusty_ai_core::config::{display_path, EnvStore, WorkspacePaths};
 use rusty_ai_core::identity::{assemble_system_prompt, IdentityBundle, PromptMode};
 use rusty_ai_db::{CuriosityStatus, StateDb};
-use rusty_ai_memory::{probe_embedder, resolve_embedder_selection, EmbedderKind, EmbedderProbe};
+use rusty_ai_memory::{
+    probe_embedder, resolve_embedder_selection, utc_timestamp_from_ms, EmbedderKind, EmbedderProbe,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -43,7 +45,7 @@ pub struct MindStatusArgs {
 
 #[derive(Debug, Args)]
 pub struct MindPromptArgs {
-    /// Prompt mode: chat, brief, reflect, or explore.
+    /// Prompt mode: chat, brief, reflect, explore, or reach_out.
     #[arg(long, default_value = "chat")]
     pub mode: String,
     /// Optional workspace root or agent directory override.
@@ -78,6 +80,8 @@ struct MindStatusReport {
     episode_files: Vec<String>,
     queued_curiosities: usize,
     exploration_runs: usize,
+    pending_pings: usize,
+    last_ping_at: Option<String>,
     active_embedder: EmbedderProbe,
     warnings: Vec<String>,
     truncated_sections: Vec<String>,
@@ -128,16 +132,22 @@ fn run_status(args: MindStatusArgs) -> anyhow::Result<()> {
     let emb_sel = resolve_embedder_selection(cli_emb, args.offline, None, None, &env)?;
     let probe = probe_embedder(ws_root, &emb_sel);
     let bundle = IdentityBundle::load(&memory_dir);
-    let (queued_curiosities, exploration_runs) = match ws.as_ref().map(|p| &p.state_db) {
-        Some(db_path) => match StateDb::open_read_only_if_exists(db_path)? {
-            Some(db) => (
-                db.curiosity_count_by_status(CuriosityStatus::Queued)?,
-                db.exploration_count()?,
-            ),
-            None => (0, 0),
-        },
-        None => (0, 0),
-    };
+    let (queued_curiosities, exploration_runs, pending_pings, db_last_ping_ms) =
+        match ws.as_ref().map(|p| &p.state_db) {
+            Some(db_path) => match StateDb::open_read_only_if_exists(db_path)? {
+                Some(db) => (
+                    db.curiosity_count_by_status(CuriosityStatus::Queued)?,
+                    db.exploration_count()?,
+                    db.outbox_pending_count()?,
+                    db.outbox_last_ping_at_ms()?,
+                ),
+                None => (0, 0, 0, None),
+            },
+            None => (0, 0, 0, None),
+        };
+    let last_ping_at = db_last_ping_ms
+        .map(utc_timestamp_from_ms)
+        .or(bundle.mind_state.last_ping_at);
 
     let report = MindStatusReport {
         memory_dir: display_path(&memory_dir),
@@ -159,6 +169,8 @@ fn run_status(args: MindStatusArgs) -> anyhow::Result<()> {
         episode_files: bundle.episode_files,
         queued_curiosities,
         exploration_runs,
+        pending_pings,
+        last_ping_at,
         active_embedder: probe,
         warnings: bundle.warnings,
         truncated_sections: bundle.truncated_sections,
@@ -185,11 +197,16 @@ fn run_status(args: MindStatusArgs) -> anyhow::Result<()> {
             report.mood, report.energy, report.proactive_rhythm
         );
         println!(
-            "Counts           : {} belief(s) | {} episode(s) | {} queued curiosities | {} exploration run(s)",
+            "Counts           : {} belief(s) | {} episode(s) | {} queued curiosities | {} exploration run(s) | {} pending ping(s)",
             report.belief_count,
             report.episode_count,
             report.queued_curiosities,
-            report.exploration_runs
+            report.exploration_runs,
+            report.pending_pings
+        );
+        println!(
+            "Last ping at     : {}",
+            report.last_ping_at.as_deref().unwrap_or("(never)")
         );
         if !report.active_obsessions.is_empty() {
             println!("Obsessions       : {}", report.active_obsessions.join("; "));

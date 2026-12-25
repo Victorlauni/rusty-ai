@@ -1,10 +1,12 @@
 mod curiosity_cmd;
 mod doctor;
 mod explore_cmd;
+mod heartbeat_cmd;
 mod hook;
 mod items_cmd;
 mod memory_cmd;
 mod mind_cmd;
+mod outbox_cmd;
 mod proactive_cmd;
 mod proxy_cmd;
 mod release_cmd;
@@ -62,6 +64,10 @@ enum Commands {
     Curiosity(curiosity_cmd::CuriosityArgs),
     /// Run an autonomous, read-only-evidence curiosity exploration pulse.
     Explore(explore_cmd::ExploreArgs),
+    /// Run a unified autonomous heartbeat pulse (optional precheck, optional explore, initiative gate).
+    Heartbeat(heartbeat_cmd::HeartbeatArgs),
+    /// Inspect, read, dismiss, or clear Rusty's proactive outbox pings.
+    Outbox(outbox_cmd::OutboxArgs),
     /// Generate-only OS scheduler templates (never auto-registers tasks).
     Schedule(proactive_cmd::ScheduleArgs),
     /// Internal detached supervisor process entry point.
@@ -89,6 +95,8 @@ fn run() -> anyhow::Result<bool> {
         Commands::Brief(args) => proactive_cmd::run_brief_cmd(args).map(|()| true),
         Commands::Curiosity(args) => curiosity_cmd::run(args).map(|()| true),
         Commands::Explore(args) => explore_cmd::run(args).map(|()| true),
+        Commands::Heartbeat(args) => heartbeat_cmd::run(args).map(|()| true),
+        Commands::Outbox(args) => outbox_cmd::run(args).map(|()| true),
         Commands::Schedule(args) => proactive_cmd::run_schedule_cmd(args).map(|()| true),
         Commands::Supervise(args) => runtime_cmd::run_supervise(args),
     }

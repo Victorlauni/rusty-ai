@@ -516,14 +516,14 @@ fn mcp_memory_stdio_end_to_end() {
     assert_eq!(ping["id"], 2);
     assert!(ping["result"].is_object());
 
-    // 4. tools/list lists all 11 tools with inputSchema
+    // 4. tools/list lists all 12 tools with inputSchema
     let tools = send_rpc(
         &mut stdin,
         &mut reader,
         serde_json::json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
     );
     let list = tools["result"]["tools"].as_array().unwrap();
-    assert_eq!(list.len(), 11);
+    assert_eq!(list.len(), 12);
     for t in list {
         assert!(t["inputSchema"].is_object());
     }
@@ -540,6 +540,7 @@ fn mcp_memory_stdio_end_to_end() {
         "hitl_item_create",
         "curiosity_add",
         "curiosity_list",
+        "outbox_pending",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -862,6 +863,67 @@ fn mcp_memory_stdio_end_to_end() {
         serde_json::from_str(list_cur["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(cur_payload["count"], 1);
 
+    // 16. outbox_pending returns empty initially, then only pending rows after enqueue.
+    let outbox_empty = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 19,
+            "method": "tools/call",
+            "params": { "name": "outbox_pending", "arguments": {} }
+        }),
+    );
+    assert_eq!(outbox_empty["result"]["isError"], false);
+    let ob_empty_payload: Value =
+        serde_json::from_str(outbox_empty["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(ob_empty_payload["count"], 0);
+
+    {
+        let mut db = rusty_ai_db::StateDb::open(&state_db).unwrap();
+        db.outbox_enqueue(&rusty_ai_db::NewOutboxMessage {
+            created_at_ms: Some(1_000),
+            status: rusty_ai_db::OutboxStatus::Pending,
+            trigger_kind: rusty_ai_db::OutboxTriggerKind::Callback,
+            exploration_run_id: None,
+            curiosity_id: None,
+            score: 55,
+            reason: "cb".to_owned(),
+            message: "Unread ping".to_owned(),
+            rhythm_profile: rusty_ai_db::RhythmProfile::ChattyFriend,
+        })
+        .unwrap();
+        db.outbox_enqueue(&rusty_ai_db::NewOutboxMessage {
+            created_at_ms: Some(2_000),
+            status: rusty_ai_db::OutboxStatus::Dismissed,
+            trigger_kind: rusty_ai_db::OutboxTriggerKind::Checkin,
+            exploration_run_id: None,
+            curiosity_id: None,
+            score: 52,
+            reason: "idle".to_owned(),
+            message: "Dismissed ping".to_owned(),
+            rhythm_profile: rusty_ai_db::RhythmProfile::ChattyFriend,
+        })
+        .unwrap();
+    }
+    let outbox_one = send_rpc(
+        &mut stdin,
+        &mut reader,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": { "name": "outbox_pending", "arguments": { "limit": 5 } }
+        }),
+    );
+    assert_eq!(outbox_one["result"]["isError"], false);
+    let ob_one_payload: Value =
+        serde_json::from_str(outbox_one["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(ob_one_payload["count"], 1);
+    assert_eq!(ob_one_payload["messages"][0]["message"], "Unread ping");
+
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
@@ -1037,10 +1099,29 @@ fn render_configs_wires_proxy_and_rusty_ai_memory_only() {
 
 #[test]
 fn schedule_render_generates_templates_for_all_os_targets() {
-    for (os_flag, expected_file, expected_needle) in [
-        ("linux", "rusty-ai-brief.service", "DSH_CUA_CONSENT=elicit"),
-        ("windows", "RustyAI-Brief.xml", "<StartWhenAvailable>true</StartWhenAvailable>"),
-        ("macos", "com.rusty-ai.brief.plist", "StartCalendarInterval"),
+    for (os_flag, expected_files) in [
+        (
+            "linux",
+            vec![
+                ("rusty-ai-brief.service", "DSH_CUA_CONSENT=elicit"),
+                ("rusty-ai-heartbeat.service", "heartbeat --explore --root"),
+                ("rusty-ai-heartbeat.timer", "OnCalendar=*:00:00"),
+            ],
+        ),
+        (
+            "windows",
+            vec![
+                ("RustyAI-Brief.xml", "<StartWhenAvailable>true</StartWhenAvailable>"),
+                ("RustyAI-Heartbeat.xml", "<Interval>PT1H</Interval>"),
+            ],
+        ),
+        (
+            "macos",
+            vec![
+                ("com.rusty-ai.brief.plist", "StartCalendarInterval"),
+                ("com.rusty-ai.heartbeat.plist", "<key>StartInterval</key>"),
+            ],
+        ),
     ] {
         let out = rusty_ai()
             .args(["schedule", "render", "--os", os_flag, "--json"])
@@ -1055,11 +1136,13 @@ fn schedule_render_generates_templates_for_all_os_targets() {
         assert_eq!(parsed["generate_only"], true);
         assert_eq!(parsed["os"], os_flag);
         let files = parsed["files"].as_array().unwrap();
-        let target = files
-            .iter()
-            .find(|f| f["filename"] == expected_file)
-            .unwrap_or_else(|| panic!("missing {expected_file} for {os_flag}"));
-        assert!(target["content"].as_str().unwrap().contains(expected_needle));
+        for (expected_file, expected_needle) in expected_files {
+            let target = files
+                .iter()
+                .find(|f| f["filename"] == expected_file)
+                .unwrap_or_else(|| panic!("missing {expected_file} for {os_flag}"));
+            assert!(target["content"].as_str().unwrap().contains(expected_needle));
+        }
     }
 }
 
@@ -1291,7 +1374,7 @@ fn schedule_render_windows_writes_valid_utf8_xml_files() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    for name in ["RustyAI-Brief.xml", "RustyAI-Reflect.xml"] {
+    for name in ["RustyAI-Brief.xml", "RustyAI-Reflect.xml", "RustyAI-Heartbeat.xml"] {
         let content = fs::read_to_string(out_dir.path().join(name)).unwrap();
         assert!(content.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
         assert!(!content.contains('\r'));
@@ -1455,6 +1538,8 @@ fn mind_status_prompt_and_doctor_identity_checks_are_readonly_and_clean() {
     assert_eq!(st["episode_count"], 1);
     assert_eq!(st["queued_curiosities"], 0);
     assert_eq!(st["exploration_runs"], 0);
+    assert_eq!(st["pending_pings"], 0);
+    assert!(st["last_ping_at"].is_null());
     assert!(st["active_embedder"]["diagnostic"].as_str().is_some());
 
     for (mode, needle) in [
@@ -1462,6 +1547,7 @@ fn mind_status_prompt_and_doctor_identity_checks_are_readonly_and_clean() {
         ("brief", "NO_REPLY"),
         ("reflect", "L<n>#<4-hex>"),
         ("explore", "=== Operating Contract (Explore"),
+        ("reach_out", "=== Operating Contract (Reach-Out"),
     ] {
         let p_out = rusty_ai()
             .args(["mind", "prompt", "--mode", mode, "--root"])
@@ -1735,4 +1821,171 @@ fn curiosity_and_explore_cli_end_to_end() {
     assert_eq!(ms_val["queued_curiosities"], 1);
     assert_eq!(ms_val["exploration_runs"], 1);
     assert_eq!(ms_val["mood"], "intrigued");
+}
+
+#[test]
+fn heartbeat_and_outbox_cli_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let ws = TempDir::new().unwrap();
+    let agent = ws.path().join("agent");
+    let mem = ws.path().join("memory");
+    fs::create_dir_all(&agent).unwrap();
+    fs::create_dir_all(&mem).unwrap();
+    let manifest_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.yaml");
+    fs::copy(manifest_src, agent.join("agent-release.yaml")).unwrap();
+
+    git_in(&mem, &["init", "-b", "bootstrap/cli-heartbeat"]);
+    git_in(&mem, &["config", "user.name", "Test"]);
+    git_in(&mem, &["config", "user.email", "test@example.invalid"]);
+    fs::write(mem.join("SOUL.md"), "# SOUL\nSharp.\n").unwrap();
+    fs::write(mem.join("VALUES.md"), "# VALUES\nLocal.\n").unwrap();
+    fs::write(mem.join("MEMORY.md"), "# MEMORY\n- Local.\n").unwrap();
+    fs::write(
+        mem.join("mind-state.json"),
+        r#"{
+  "schema_version": 1,
+  "name": "Rusty",
+  "mood": "steady",
+  "energy": "high",
+  "active_obsessions": [],
+  "running_jokes": [],
+  "recent_callbacks": ["Victor promised real conversations before LoRA"],
+  "curiosity_domains": ["ai_tech"],
+  "proactive_rhythm": "chatty_friend",
+  "last_ping_at": null,
+  "updated_at": "2026-12-25T00:00:00Z"
+}
+"#,
+    )
+    .unwrap();
+    git_in(&mem, &["add", "."]);
+    git_in(&mem, &["commit", "-m", "seed"]);
+
+    // 1. outbox list and heartbeat --dry-run do not create state.db.
+    let list0 = rusty_ai()
+        .args(["outbox", "list", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(list0.status.success(), "{}", String::from_utf8_lossy(&list0.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&list0.stdout).unwrap().as_array().unwrap().len(), 0);
+    assert!(!agent.join("data").exists());
+
+    let dry = rusty_ai()
+        .args([
+            "heartbeat",
+            "--dry-run",
+            "--no-web",
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let dry_val: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_val["status"], "dry_run");
+    assert_eq!(dry_val["initiative"]["outcome"]["kind"], "dry_run_ready");
+    assert!(!agent.join("data").exists());
+
+    // 2. Live heartbeat x3 against mock proxy (using --force on 2nd/3rd to skip cooldown).
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        for idx in 1..=3 {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let body = serde_json::json!({
+                    "id": format!("cli-hb-{idx}"),
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": format!("Hey Victor, ping #{idx}!") },
+                        "finish_reason": "stop"
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        }
+    });
+
+    let ep = format!("http://{addr}/v1");
+    let run1 = rusty_ai()
+        .args(["heartbeat", "--no-web", "--endpoint", &ep, "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(run1.status.success(), "{}", String::from_utf8_lossy(&run1.stderr));
+    let r1: Value = serde_json::from_slice(&run1.stdout).unwrap();
+    assert_eq!(r1["status"], "completed");
+    let id1 = r1["initiative"]["outcome"]["message"]["id"].as_i64().unwrap();
+
+    // mind status shows pending_pings == 1 and non-null last_ping_at.
+    let ms = rusty_ai()
+        .args(["mind", "status", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(ms.status.success(), "{}", String::from_utf8_lossy(&ms.stderr));
+    let ms_val: Value = serde_json::from_slice(&ms.stdout).unwrap();
+    assert_eq!(ms_val["pending_pings"], 1);
+    assert!(ms_val["last_ping_at"].as_str().is_some());
+
+    let pending1 = rusty_ai()
+        .args(["outbox", "list", "--status", "pending", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(pending1.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&pending1.stdout).unwrap().as_array().unwrap().len(), 1);
+
+    // Mark ping 1 read.
+    let rd = rusty_ai()
+        .args(["outbox", "read", &id1.to_string(), "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(rd.status.success(), "{}", String::from_utf8_lossy(&rd.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&rd.stdout).unwrap()["status"], "read");
+
+    // Second ping -> dismiss.
+    let run2 = rusty_ai()
+        .args(["heartbeat", "--no-web", "--force", "--endpoint", &ep, "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(run2.status.success(), "{}", String::from_utf8_lossy(&run2.stderr));
+    let id2 = serde_json::from_slice::<Value>(&run2.stdout).unwrap()["initiative"]["outcome"]["message"]["id"]
+        .as_i64()
+        .unwrap();
+    let dm = rusty_ai()
+        .args(["outbox", "dismiss", &id2.to_string(), "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(dm.status.success());
+    assert_eq!(serde_json::from_slice::<Value>(&dm.stdout).unwrap()["status"], "dismissed");
+
+    // Third ping -> clear.
+    let run3 = rusty_ai()
+        .args(["heartbeat", "--no-web", "--force", "--endpoint", &ep, "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(run3.status.success(), "{}", String::from_utf8_lossy(&run3.stderr));
+    server.join().unwrap();
+
+    let clr = rusty_ai()
+        .args(["outbox", "clear", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(clr.status.success(), "{}", String::from_utf8_lossy(&clr.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&clr.stdout).unwrap()["dismissed"], 1);
+
+    let pending_after = rusty_ai()
+        .args(["outbox", "list", "--status", "pending", "--root", ws.path().to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&pending_after.stdout).unwrap().as_array().unwrap().len(), 0);
 }

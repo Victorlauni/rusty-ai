@@ -544,6 +544,16 @@ impl StateDb {
         Ok(details)
     }
 
+    pub fn traces_last_activity_at_ms(&self) -> Result<Option<i64>, DbError> {
+        if self.is_read_only() && !crate::db::table_exists(self.conn(), "traces")? {
+            return Ok(None);
+        }
+        let latest: Option<i64> = self
+            .conn()
+            .query_row("SELECT MAX(created_at_ms) FROM traces;", [], |r| r.get(0))?;
+        Ok(latest)
+    }
+
     pub fn get_trace(&self, id: i64) -> Result<TraceDetail, DbError> {
         let mut stmt = self.conn().prepare(
             "SELECT id, created_at_ms, session_id, source, model, endpoint,
@@ -977,5 +987,26 @@ mod tests {
         let limited = db.list_traces_in_range(1_000, 3_000, 1).unwrap();
         assert_eq!(limited.len(), 1);
         assert_eq!(limited[0].trace.id, t1.id);
+    }
+
+    #[test]
+    fn traces_last_activity_at_ms_handles_empty_populated_and_missing_table() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        assert_eq!(db.traces_last_activity_at_ms().unwrap(), None);
+        db.insert_trace(sample_chat_trace("a", "1", 1_500)).unwrap();
+        db.insert_trace(sample_chat_trace("b", "2", 4_200)).unwrap();
+        assert_eq!(db.traces_last_activity_at_ms().unwrap(), Some(4_200));
+
+        let temp = TempDir::new().unwrap();
+        let empty_path = temp.path().join("empty.db");
+        {
+            let conn = rusqlite::Connection::open(&empty_path).unwrap();
+            conn.execute_batch("CREATE TABLE unrelated (id INTEGER PRIMARY KEY);")
+                .unwrap();
+        }
+        let ro = StateDb::open_read_only_if_exists(&empty_path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ro.traces_last_activity_at_ms().unwrap(), None);
     }
 }

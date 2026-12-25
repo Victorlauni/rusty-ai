@@ -2,6 +2,8 @@ pub mod brief;
 pub mod catchup;
 pub mod error;
 pub mod explore;
+pub mod heartbeat;
+pub mod initiative;
 pub mod precheck;
 pub mod reflect;
 pub mod sandbox_fetch;
@@ -16,6 +18,12 @@ pub use explore::{
     run as run_explore, BeliefUpdateDraft, ExploreOptions, ExploreReport, ExploreSourceSummary,
     ExploreSynthesis, FollowUpCuriosityDraft, DEFAULT_EXPLORE_ENDPOINT, DEFAULT_MAX_SOURCES,
     HARD_CAP_MAX_SOURCES,
+};
+pub use heartbeat::{run as run_heartbeat, HeartbeatOptions, HeartbeatReport, HEARTBEAT_JOB_NAME};
+pub use initiative::{
+    current_local_hm, run as run_initiative, utc_hm_from_ms, InitiativeCandidate,
+    InitiativeOptions, InitiativeOutcome, InitiativeOverrides, InitiativeReport, QuietHours,
+    RhythmConfig, SuppressionReason, MAX_REACHOUT_CHARS,
 };
 pub use precheck::{run_precheck, split_command_line, PrecheckOutcome, DEFAULT_PRECHECK_TIMEOUT};
 pub use reflect::{

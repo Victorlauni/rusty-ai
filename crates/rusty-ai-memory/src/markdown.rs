@@ -676,12 +676,9 @@ pub fn current_utc_date() -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// Pure-stdlib UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
-pub fn current_utc_timestamp() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+/// Pure-stdlib UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`) from Unix epoch milliseconds.
+pub fn utc_timestamp_from_ms(epoch_ms: i64) -> String {
+    let secs = epoch_ms.div_euclid(1000);
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;
@@ -689,6 +686,15 @@ pub fn current_utc_timestamp() -> String {
     let second = rem % 60;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Pure-stdlib UTC RFC-3339 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn current_utc_timestamp() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    utc_timestamp_from_ms(ms)
 }
 
 /// Validate a calendar `YYYY-MM-DD` date string using a civil round-trip check.
@@ -870,6 +876,7 @@ mod tests {
     fn year_month_formatter_is_accurate() {
         assert_eq!(year_month_from_unix_secs(0), "1970-01");
         assert_eq!(year_month_from_unix_secs(1_767_225_600), "2026-01"); // 2026-01-01T00:00:00Z
+        assert_eq!(utc_timestamp_from_ms(1_767_225_600_500), "2026-01-01T00:00:00Z");
         assert_eq!(validate_utc_date("2026-12-24").unwrap(), "2026-12-24");
         assert_eq!(validate_utc_date("2024-02-29").unwrap(), "2024-02-29");
         assert!(validate_utc_date("2026-02-30").is_err());

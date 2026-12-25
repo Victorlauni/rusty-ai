@@ -23,8 +23,8 @@ pub use markdown::{
     count_transient_status_markers, current_utc_date, current_utc_timestamp,
     current_utc_year_month, extract_transient_status_lines, has_explicit_date,
     has_imperative_keyword, has_typed_owner_prefix, is_heading_line, is_protected_line,
-    protection_reason, sha256_hex, validate_utc_date, ChunkKind, FenceState, MarkdownChunk,
-    TransientExtraction, DEFAULT_MAX_WALK_DEPTH, EXCLUDED_DIRS, MEMORY_INDEX_LINE_CAP,
+    protection_reason, sha256_hex, utc_timestamp_from_ms, validate_utc_date, ChunkKind, FenceState,
+    MarkdownChunk, TransientExtraction, DEFAULT_MAX_WALK_DEPTH, EXCLUDED_DIRS, MEMORY_INDEX_LINE_CAP,
 };
 pub use mcp::{run_mcp_server, run_mcp_stdio, tool_definitions, McpContext, MCP_PROTOCOL_VERSION};
 pub use ops::{

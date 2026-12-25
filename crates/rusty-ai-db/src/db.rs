@@ -1,5 +1,7 @@
 use crate::error::DbError;
-use crate::schema::{MIGRATION_V1_SQL, MIGRATION_V2_SQL, SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY};
+use crate::schema::{
+    MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY,
+};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -194,13 +196,17 @@ fn read_user_version(conn: &Connection) -> Result<i64, DbError> {
     Ok(version)
 }
 
-fn read_write_floor(conn: &Connection) -> Result<Option<i64>, DbError> {
-    let has_meta: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta';",
-        [],
+pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbError> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1;",
+        params![name],
         |row| row.get(0),
     )?;
-    if has_meta == 0 {
+    Ok(count > 0)
+}
+
+fn read_write_floor(conn: &Connection) -> Result<Option<i64>, DbError> {
+    if !table_exists(conn, "schema_meta")? {
         return Ok(None);
     }
     let raw: Option<String> = conn
@@ -242,6 +248,17 @@ fn run_migrations(conn: &mut Connection) -> Result<(i64, i64, bool), DbError> {
 
     if version < 2 {
         tx.execute_batch(MIGRATION_V2_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?1, '2')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![WRITE_FLOOR_KEY],
+        )?;
+        tx.pragma_update(None, "user_version", 2i64)?;
+        version = 2;
+    }
+
+    if version < 3 {
+        tx.execute_batch(MIGRATION_V3_SQL)?;
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
@@ -367,6 +384,7 @@ mod tests {
             "proactive_runs",
             "curiosity_items",
             "exploration_runs",
+            "outbox_messages",
         ];
         for table in expected {
             let count: i64 = db
@@ -381,13 +399,13 @@ mod tests {
         }
 
         let info = StateDb::inspect_read_only(&db_path).unwrap().unwrap();
-        assert_eq!(info.user_version, 2);
-        assert_eq!(info.write_floor, Some(2));
+        assert_eq!(info.user_version, 3);
+        assert_eq!(info.write_floor, Some(3));
         assert!(info.writable);
     }
 
     #[test]
-    fn migration_v1_to_v2_preserves_existing_rows_and_bumps_write_floor() {
+    fn migration_v1_to_v3_preserves_existing_rows_and_bumps_write_floor() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("legacy-v1.db");
         {
@@ -420,8 +438,8 @@ mod tests {
         }
 
         let mut db = StateDb::open(&db_path).unwrap();
-        assert_eq!(db.user_version(), 2);
-        assert_eq!(db.write_floor(), 2);
+        assert_eq!(db.user_version(), 3);
+        assert_eq!(db.write_floor(), 3);
         assert!(!db.is_read_only());
 
         let items = db
@@ -458,6 +476,89 @@ mod tests {
             .unwrap();
         assert!(!added.deduplicated);
         assert_eq!(db.curiosity_count_by_status(crate::curiosity::CuriosityStatus::Queued).unwrap(), 1);
+    }
+
+    #[test]
+    fn migration_v2_to_v3_preserves_existing_data_and_bumps_write_floor() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("legacy-v2.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute_batch(MIGRATION_V2_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, '2');",
+                params![WRITE_FLOOR_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO items (title, done_means, status, version, created_at_ms, updated_at_ms)
+                 VALUES ('V2 item', 'preserved', 'planned', 1, 200, 200);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO traces (created_at_ms, source, status, truncated)
+                 VALUES (250, 'proxy', 'ok', 0);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO proactive_runs (job_name, scheduled_for_ms, state, quiet, created_at_ms)
+                 VALUES ('reflect', 200, 'completed', 0, 200);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO curiosity_items (topic, question, domain, source_kind, priority, status, attempts, created_at_ms, updated_at_ms)
+                 VALUES ('V2 curiosity', 'Still here?', 'ai_tech', 'owner', 75, 'explored', 1, 200, 220);",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO exploration_runs (curiosity_id, started_at_ms, finished_at_ms, status, sources_json, belief_updated, followups_spawned, novelty_score, teaser, thought_summary)
+                 VALUES (1, 210, 220, 'completed', '[]', 1, 0, 82, 'Fun find!', 'Summary');",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2i64).unwrap();
+        }
+
+        let mut db = StateDb::open(&db_path).unwrap();
+        assert_eq!(db.user_version(), 3);
+        assert_eq!(db.write_floor(), 3);
+        assert!(!db.is_read_only());
+
+        let items = db
+            .list_items(crate::items::ListItemsFilter {
+                include_all: true,
+                status: None,
+            })
+            .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "V2 item");
+        assert_eq!(db.traces_last_activity_at_ms().unwrap(), Some(250));
+        assert_eq!(db.exploration_count().unwrap(), 1);
+        assert_eq!(db.curiosity_get(1).unwrap().topic, "V2 curiosity");
+
+        let unpinged = db.exploration_recent_unpinged(5).unwrap();
+        assert_eq!(unpinged.len(), 1);
+        let msg = db
+            .outbox_enqueue(&crate::outbox::NewOutboxMessage {
+                created_at_ms: Some(300),
+                status: crate::outbox::OutboxStatus::Pending,
+                trigger_kind: crate::outbox::OutboxTriggerKind::BeliefShift,
+                exploration_run_id: Some(unpinged[0].id),
+                curiosity_id: unpinged[0].curiosity_id,
+                score: 94,
+                reason: "belief shift after v3 upgrade".to_owned(),
+                message: "Hey Victor, quick thought on V2 curiosity!".to_owned(),
+                rhythm_profile: crate::outbox::RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+        assert_eq!(msg.status, crate::outbox::OutboxStatus::Pending);
+        assert_eq!(db.outbox_pending_count().unwrap(), 1);
+        assert!(db.exploration_recent_unpinged(5).unwrap().is_empty());
     }
 
     #[test]
