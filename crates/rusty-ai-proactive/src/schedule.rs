@@ -299,12 +299,13 @@ fn render_windows_heartbeat_xml(
   </RegistrationInfo>
   <Triggers>
     <CalendarTrigger>
-      <StartBoundary>2026-01-01T09:00:00</StartBoundary>
-      <Enabled>true</Enabled>
       <Repetition>
         <Interval>PT1H</Interval>
+        <Duration>P1D</Duration>
         <StopAtDurationEnd>false</StopAtDurationEnd>
       </Repetition>
+      <StartBoundary>2026-01-01T09:00:00</StartBoundary>
+      <Enabled>true</Enabled>
       <ScheduleByDay>
         <DaysInterval>1</DaysInterval>
       </ScheduleByDay>
@@ -534,10 +535,19 @@ mod tests {
         assert!(win.files[0].content.contains("encoding=\"UTF-8\""));
         assert!(win.files[1].content.contains("encoding=\"UTF-8\""));
         assert_eq!(win.files[2].filename, "RustyAI-Heartbeat.xml");
-        assert!(win.files[2].content.contains("encoding=\"UTF-8\""));
-        assert!(win.files[2].content.contains("<Interval>PT1H</Interval>"));
-        assert!(win.files[2].content.contains("heartbeat --explore --root"));
-        assert!(win.files[2].content.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        let hb_xml = &win.files[2].content;
+        assert!(hb_xml.contains("encoding=\"UTF-8\""));
+        assert!(hb_xml.contains("<Interval>PT1H</Interval>"));
+        assert!(hb_xml.contains("<Duration>P1D</Duration>"));
+        assert!(hb_xml.contains("heartbeat --explore --root"));
+        assert!(hb_xml.contains("<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"));
+        let pos_rep = hb_xml.find("<Repetition>").unwrap();
+        let pos_start = hb_xml.find("<StartBoundary>").unwrap();
+        let pos_int = hb_xml.find("<Interval>PT1H</Interval>").unwrap();
+        let pos_dur = hb_xml.find("<Duration>P1D</Duration>").unwrap();
+        let pos_stop = hb_xml.find("<StopAtDurationEnd>false</StopAtDurationEnd>").unwrap();
+        assert!(pos_rep < pos_start, "<Repetition> must precede <StartBoundary> in CalendarTrigger");
+        assert!(pos_int < pos_dur && pos_dur < pos_stop, "Repetition child elements out of XSD order");
         assert!(win.files[0].content.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(win.files[0].content.contains("<WakeToRun>false</WakeToRun>"));
         assert!(win.commands.iter().any(|c| c.contains("RustyAI-Heartbeat.xml")));

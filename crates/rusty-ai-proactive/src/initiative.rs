@@ -735,20 +735,27 @@ pub async fn run(opts: InitiativeOptions) -> Result<InitiativeReport, ProactiveE
             }
         })
         .or_else(|| {
-            if let Some(last_ping) = last_ping_at_ms {
-                let elapsed_ms = now.saturating_sub(last_ping);
-                let cooldown_ms = (rhythm.cooldown_mins as i64).saturating_mul(MS_PER_MINUTE);
-                if elapsed_ms < cooldown_ms {
-                    let wait_mins = (cooldown_ms - elapsed_ms + MS_PER_MINUTE - 1) / MS_PER_MINUTE;
-                    return Some((
-                        SuppressionReason::Cooldown,
-                        format!(
-                            "cooldown active ({}m elapsed < {}m; retry in ~{}m)",
-                            elapsed_ms.max(0) / MS_PER_MINUTE,
-                            rhythm.cooldown_mins,
-                            wait_mins
-                        ),
-                    ));
+            if rhythm.cooldown_mins > 0 {
+                if let Some(last_ping) = last_ping_at_ms {
+                    let elapsed_ms = now.saturating_sub(last_ping);
+                    let cooldown_ms = i64::try_from(rhythm.cooldown_mins)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(MS_PER_MINUTE);
+                    if elapsed_ms < cooldown_ms {
+                        let wait_mins = cooldown_ms
+                            .saturating_sub(elapsed_ms)
+                            .saturating_add(MS_PER_MINUTE - 1)
+                            / MS_PER_MINUTE;
+                        return Some((
+                            SuppressionReason::Cooldown,
+                            format!(
+                                "cooldown active ({}m elapsed < {}m; retry in ~{}m)",
+                                elapsed_ms.max(0) / MS_PER_MINUTE,
+                                rhythm.cooldown_mins,
+                                wait_mins
+                            ),
+                        ));
+                    }
                 }
             }
             None
@@ -832,6 +839,13 @@ pub async fn run(opts: InitiativeOptions) -> Result<InitiativeReport, ProactiveE
     let system_prompt = assemble_system_prompt(&identity, PromptMode::ReachOut, &[]);
     let user_prompt = build_user_prompt(&best);
 
+    // Secret-scan all candidate text and full assembled prompts BEFORE dry-run preview or proxy call.
+    ensure_no_secrets("candidate.title", &best.title)?;
+    ensure_no_secrets("candidate.context_summary", &best.context_summary)?;
+    ensure_no_secrets("candidate.reason", &best.reason)?;
+    ensure_no_secrets("system_prompt", &system_prompt)?;
+    ensure_no_secrets("user_prompt", &user_prompt)?;
+
     if opts.dry_run {
         let preview = format!("{system_prompt}\n\n=== Reach-Out Request ===\n{user_prompt}");
         return Ok(InitiativeReport {
@@ -851,13 +865,6 @@ pub async fn run(opts: InitiativeOptions) -> Result<InitiativeReport, ProactiveE
             warnings,
         });
     }
-
-    // Secret-scan all candidate text and full assembled prompts BEFORE contacting the proxy.
-    ensure_no_secrets("candidate.title", &best.title)?;
-    ensure_no_secrets("candidate.context_summary", &best.context_summary)?;
-    ensure_no_secrets("candidate.reason", &best.reason)?;
-    ensure_no_secrets("system_prompt", &system_prompt)?;
-    ensure_no_secrets("user_prompt", &user_prompt)?;
 
     let raw_reply = call_reach_out_proxy(
         &opts.endpoint,
@@ -1345,5 +1352,134 @@ mod tests {
         let req_part = preview.split("=== Reach-Out Request ===").nth(1).unwrap();
         assert!(!req_part.contains(">>>>>"));
         assert!(!req_part.contains("<<<<<"));
+    }
+
+    #[tokio::test]
+    async fn dry_run_fails_closed_on_secret_tainted_candidate() {
+        let fake_tok = ["sk", "-", "ant", "-", "dryRunSecretABCDEFGHIJKLMNO"].concat();
+        let mem = TempDir::new().unwrap();
+        write_mind_state(
+            mem.path(),
+            "chatty_friend",
+            &[&format!("Callback containing {fake_tok}")],
+        );
+        let db_dir = TempDir::new().unwrap();
+        let db_path = db_dir.path().join("state.db");
+
+        let err = run(InitiativeOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: db_path.clone(),
+            endpoint: "http://127.0.0.1:9/v1".to_owned(),
+            dry_run: true,
+            now_ms: Some(200_000_000),
+            now_local_hm: Some((12, 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("secret pattern detected"),
+            "unexpected error: {err}"
+        );
+        assert!(!err.to_string().contains(&fake_tok));
+        assert!(!db_path.exists());
+    }
+
+    #[tokio::test]
+    async fn cooldown_handles_zero_with_backward_clock_skew_and_large_u64() {
+        let mem = TempDir::new().unwrap();
+        write_mind_state(mem.path(), "chatty_friend", &["Safe callback"]);
+        let db_dir = TempDir::new().unwrap();
+        let db_path = db_dir.path().join("state.db");
+        let now = 300_000_000i64;
+
+        // Seed a ping 10 minutes in the future (backward clock skew).
+        {
+            let mut db = StateDb::open(&db_path).unwrap();
+            db.outbox_enqueue(&NewOutboxMessage {
+                created_at_ms: Some(now + 10 * MS_PER_MINUTE),
+                status: OutboxStatus::Read,
+                trigger_kind: OutboxTriggerKind::Callback,
+                exploration_run_id: None,
+                curiosity_id: None,
+                score: 55,
+                reason: "skew".to_owned(),
+                message: "future ping".to_owned(),
+                rhythm_profile: RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+        }
+
+        // cooldown_mins = 0 with backward clock skew must NOT suppress.
+        let zero_rep = run(InitiativeOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: db_path.clone(),
+            endpoint: "http://127.0.0.1:9/v1".to_owned(),
+            overrides: InitiativeOverrides {
+                cooldown_mins: Some(0),
+                ..Default::default()
+            },
+            dry_run: true,
+            now_ms: Some(now),
+            now_local_hm: Some((12, 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(zero_rep.outcome, InitiativeOutcome::DryRunReady { .. }));
+
+        // Positive cooldown with backward clock skew suppresses cleanly without panic/overflow.
+        let skew_rep = run(InitiativeOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: db_path.clone(),
+            endpoint: "http://127.0.0.1:9/v1".to_owned(),
+            overrides: InitiativeOverrides {
+                cooldown_mins: Some(90),
+                ..Default::default()
+            },
+            dry_run: true,
+            now_ms: Some(now),
+            now_local_hm: Some((12, 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            skew_rep.outcome,
+            InitiativeOutcome::Suppressed {
+                reason: SuppressionReason::Cooldown,
+                ..
+            }
+        ));
+
+        // Huge u64 cooldown values saturate safely instead of wrapping negative.
+        for huge in [u64::MAX, u64::MAX / 2] {
+            let huge_rep = run(InitiativeOptions {
+                memory_dir: mem.path().to_path_buf(),
+                state_db: db_path.clone(),
+                endpoint: "http://127.0.0.1:9/v1".to_owned(),
+                overrides: InitiativeOverrides {
+                    cooldown_mins: Some(huge),
+                    ..Default::default()
+                },
+                dry_run: true,
+                now_ms: Some(now + 2 * MS_PER_HOUR),
+                now_local_hm: Some((12, 0)),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    huge_rep.outcome,
+                    InitiativeOutcome::Suppressed {
+                        reason: SuppressionReason::Cooldown,
+                        ..
+                    }
+                ),
+                "expected Cooldown suppression for cooldown_mins={huge}, got {:?}",
+                huge_rep.outcome
+            );
+        }
     }
 }

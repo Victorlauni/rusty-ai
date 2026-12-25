@@ -367,6 +367,23 @@ impl StateDb {
             .conn_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = fetch_outbox_conn(&tx, id)?;
+        if current.status == OutboxStatus::Suppressed {
+            return Err(DbError::InvalidTransition {
+                from: current.status.as_str().to_owned(),
+                to: status.as_str().to_owned(),
+                reason: "suppressed outbox messages cannot transition to another status".to_owned(),
+            });
+        }
+        if matches!(status, OutboxStatus::Pending | OutboxStatus::Suppressed) {
+            return Err(DbError::InvalidTransition {
+                from: current.status.as_str().to_owned(),
+                to: status.as_str().to_owned(),
+                reason: format!(
+                    "cannot transition outbox message back to '{}'",
+                    status.as_str()
+                ),
+            });
+        }
         let delivered_at_ms = match status {
             OutboxStatus::Delivered => current.delivered_at_ms.or(Some(now_ms)),
             _ => current.delivered_at_ms,
@@ -903,5 +920,89 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(err, DbError::SchemaWriteFloorTooNew { .. }));
+    }
+
+    #[test]
+    fn outbox_mark_status_enforces_state_transition_guards() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let suppressed = db
+            .outbox_enqueue(&NewOutboxMessage {
+                created_at_ms: Some(1_000),
+                status: OutboxStatus::Suppressed,
+                trigger_kind: OutboxTriggerKind::Checkin,
+                exploration_run_id: None,
+                curiosity_id: None,
+                score: 40,
+                reason: "cooldown".to_owned(),
+                message: String::new(),
+                rhythm_profile: RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+        for target in [
+            OutboxStatus::Pending,
+            OutboxStatus::Delivered,
+            OutboxStatus::Read,
+            OutboxStatus::Dismissed,
+            OutboxStatus::Suppressed,
+        ] {
+            let err = db
+                .outbox_mark_status(suppressed.id, target, 2_000)
+                .unwrap_err();
+            assert!(
+                matches!(err, DbError::InvalidTransition { .. }),
+                "expected InvalidTransition for Suppressed -> {target}, got {err:?}"
+            );
+        }
+
+        let msg = db
+            .outbox_enqueue(&NewOutboxMessage {
+                created_at_ms: Some(1_000),
+                status: OutboxStatus::Pending,
+                trigger_kind: OutboxTriggerKind::Callback,
+                exploration_run_id: None,
+                curiosity_id: None,
+                score: 55,
+                reason: "cb".to_owned(),
+                message: "hello".to_owned(),
+                rhythm_profile: RhythmProfile::ChattyFriend,
+            })
+            .unwrap();
+        for bad_target in [OutboxStatus::Pending, OutboxStatus::Suppressed] {
+            let err = db.outbox_mark_status(msg.id, bad_target, 1_500).unwrap_err();
+            assert!(matches!(err, DbError::InvalidTransition { .. }));
+        }
+
+        let deliv = db
+            .outbox_mark_status(msg.id, OutboxStatus::Delivered, 2_000)
+            .unwrap();
+        assert_eq!(deliv.status, OutboxStatus::Delivered);
+        for bad_target in [OutboxStatus::Pending, OutboxStatus::Suppressed] {
+            let err = db.outbox_mark_status(msg.id, bad_target, 2_100).unwrap_err();
+            assert!(matches!(err, DbError::InvalidTransition { .. }));
+        }
+
+        let read = db
+            .outbox_mark_status(msg.id, OutboxStatus::Read, 2_500)
+            .unwrap();
+        assert_eq!(read.status, OutboxStatus::Read);
+        assert_eq!(
+            db.outbox_mark_status(msg.id, OutboxStatus::Read, 2_600)
+                .unwrap()
+                .read_at_ms,
+            Some(2_500)
+        );
+        for bad_target in [OutboxStatus::Pending, OutboxStatus::Suppressed] {
+            let err = db.outbox_mark_status(msg.id, bad_target, 2_700).unwrap_err();
+            assert!(matches!(err, DbError::InvalidTransition { .. }));
+        }
+
+        let dismissed = db
+            .outbox_mark_status(msg.id, OutboxStatus::Dismissed, 3_000)
+            .unwrap();
+        assert_eq!(dismissed.status, OutboxStatus::Dismissed);
+        for bad_target in [OutboxStatus::Pending, OutboxStatus::Suppressed] {
+            let err = db.outbox_mark_status(msg.id, bad_target, 3_100).unwrap_err();
+            assert!(matches!(err, DbError::InvalidTransition { .. }));
+        }
     }
 }

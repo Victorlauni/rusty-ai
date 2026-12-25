@@ -1989,3 +1989,27 @@ fn heartbeat_and_outbox_cli_end_to_end() {
         .unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&pending_after.stdout).unwrap().as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn outbox_read_and_dismiss_do_not_create_absent_state_db() {
+    let temp = TempDir::new().unwrap();
+    let absent_db = temp.path().join("nested").join("state.db");
+
+    for subcmd in ["read", "dismiss"] {
+        let out = rusty_ai()
+            .args(["outbox", "--db", absent_db.to_str().unwrap(), subcmd, "1"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for outbox {subcmd} on absent db");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.to_ascii_lowercase().contains("not found"),
+            "expected 'not found' in stderr for outbox {subcmd}, got: {stderr}"
+        );
+        assert!(!absent_db.exists(), "outbox {subcmd} created absent state.db");
+        assert!(
+            !temp.path().join("nested").exists(),
+            "outbox {subcmd} created parent dir for absent state.db"
+        );
+    }
+}

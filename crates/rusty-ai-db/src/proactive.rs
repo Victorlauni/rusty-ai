@@ -625,9 +625,10 @@ impl StateDb {
                 tx.execute(
                     "UPDATE proactive_runs
                      SET state = 'dispatching',
-                         summary = COALESCE(?1, 'claimed by live slot guard')
-                     WHERE id = ?2;",
-                    params![summary, id],
+                         created_at_ms = ?1,
+                         summary = COALESCE(?2, 'claimed by live slot guard')
+                     WHERE id = ?3;",
+                    params![now_ms, summary, id],
                 )?;
                 claimed_id = Some(id);
             } else if let Some(winner) = claimed_id {
@@ -1014,6 +1015,55 @@ mod tests {
                 assert_eq!(collapsed_pending_ids, vec![older_p.id]);
             }
             other => panic!("expected Claimed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn claim_live_proactive_slot_refreshes_created_at_on_pending_promotion() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let now = 50_000_000i64;
+        let stale = DEFAULT_STALE_DISPATCH_MS;
+        let grace = 6 * 3_600_000i64;
+        let slot_ts = now - 2 * stale; // 30m old: inside grace window, older than 15m stale threshold
+
+        let pending = db
+            .create_proactive_run(CreateProactiveRunRequest {
+                job_name: "heartbeat".to_owned(),
+                scheduled_for_ms: slot_ts,
+                initial_state: ProactiveRunState::Pending,
+                summary: Some("queued earlier".to_owned()),
+                created_at_ms: Some(slot_ts),
+            })
+            .unwrap();
+
+        let claimed = match db
+            .claim_live_proactive_slot("heartbeat", now, stale, grace, Some("promoted".to_owned()))
+            .unwrap()
+        {
+            LiveSlotClaim::Claimed { run, .. } => run,
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        assert_eq!(claimed.id, pending.id);
+        assert_eq!(claimed.state, ProactiveRunState::Dispatching);
+        assert_eq!(claimed.scheduled_for_ms, slot_ts);
+        assert_eq!(claimed.created_at_ms, now);
+
+        // An immediate concurrent heartbeat must see AlreadyRunning, not strand the promoted run as stale.
+        match db
+            .claim_live_proactive_slot(
+                "heartbeat",
+                now + 1_000,
+                stale,
+                grace,
+                Some("concurrent".to_owned()),
+            )
+            .unwrap()
+        {
+            LiveSlotClaim::AlreadyRunning { active_run } => {
+                assert_eq!(active_run.id, pending.id);
+                assert_eq!(active_run.created_at_ms, now);
+            }
+            other => panic!("expected AlreadyRunning, got {other:?}"),
         }
     }
 }

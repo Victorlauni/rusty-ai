@@ -103,6 +103,13 @@ pub fn run(args: OutboxArgs) -> anyhow::Result<()> {
             }
         }
         OutboxCommands::Read(a) => {
+            if !db_path.is_file() {
+                return Err(rusty_ai_db::DbError::NotFound {
+                    entity: "outbox_message",
+                    id: a.id.to_string(),
+                }
+                .into());
+            }
             let mut db = StateDb::open(&db_path)?;
             let updated = db.outbox_mark_status(a.id, OutboxStatus::Read, now_ms())?;
             if json_out {
@@ -112,6 +119,13 @@ pub fn run(args: OutboxArgs) -> anyhow::Result<()> {
             }
         }
         OutboxCommands::Dismiss(a) => {
+            if !db_path.is_file() {
+                return Err(rusty_ai_db::DbError::NotFound {
+                    entity: "outbox_message",
+                    id: a.id.to_string(),
+                }
+                .into());
+            }
             let mut db = StateDb::open(&db_path)?;
             let updated = db.outbox_mark_status(a.id, OutboxStatus::Dismissed, now_ms())?;
             if json_out {
