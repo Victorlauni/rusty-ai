@@ -1,7 +1,7 @@
 use crate::error::MemoryError;
 use crate::markdown::{
     current_utc_date, current_utc_timestamp, current_utc_year_month,
-    extract_transient_status_lines, protection_reason, sha256_hex, to_posix_rel,
+    extract_transient_status_lines, is_heading_line, protection_reason, sha256_hex, to_posix_rel,
     validate_utc_date, FenceState,
 };
 use rusty_ai_core::config::strip_verbatim_prefix;
@@ -548,7 +548,7 @@ pub fn memory_forget_in_file(
         }
     }
 
-    let memory_path = memory_dir.join("MEMORY.md");
+    let memory_path = check_confined_write_no_symlink(memory_dir, "MEMORY.md")?;
     if !memory_path.is_file() {
         return Err(MemoryError::NotFound(format!(
             "MEMORY.md not found in {}",
@@ -596,7 +596,7 @@ pub fn memory_forget_in_file(
     }
 
     // 1. Append to archive.md FIRST (memory/-first ordering).
-    let archive_path = memory_dir.join("archive.md");
+    let archive_path = check_confined_write_no_symlink(memory_dir, "archive.md")?;
     append_lines_to_file_lf(&archive_path, "# Archived Memory Entries", &forgotten_lines)?;
 
     // 2. CAS precondition check before rewriting MEMORY.md.
@@ -630,7 +630,7 @@ pub fn migrate_transient_status_lines(
     dry_run: bool,
     year_month_override: Option<&str>,
 ) -> Result<MigrateStatusResult, MemoryError> {
-    let memory_path = memory_dir.join("MEMORY.md");
+    let memory_path = check_confined_write_no_symlink(memory_dir, "MEMORY.md")?;
     if !memory_path.is_file() {
         return Err(MemoryError::NotFound(format!(
             "MEMORY.md not found in {}",
@@ -646,6 +646,7 @@ pub fn migrate_transient_status_lines(
         .map(str::to_owned)
         .unwrap_or_else(current_utc_year_month);
     let journal_rel_path = format!("journal/{ym}.md");
+    let journal_path = check_confined_write_no_symlink(memory_dir, &journal_rel_path)?;
 
     if dry_run || extraction.extracted_lines.is_empty() {
         return Ok(MigrateStatusResult {
@@ -658,7 +659,6 @@ pub fn migrate_transient_status_lines(
     }
 
     // 1. Append verbatim lines to journal/YYYY-MM.md FIRST.
-    let journal_path = memory_dir.join("journal").join(format!("{ym}.md"));
     let heading = format!("# Memory Journal ({ym})");
     append_lines_to_file_lf(&journal_path, &heading, &extraction.extracted_lines)?;
 
@@ -750,6 +750,23 @@ pub fn memory_record_episode(
     if summary.is_empty() {
         return Err(MemoryError::InvalidArgument(
             "summary must not be empty".to_owned(),
+        ));
+    }
+    let mut fence = FenceState::new();
+    for line in summary.lines() {
+        if fence.step(line) {
+            continue;
+        }
+        if is_heading_line(line).is_some() {
+            return Err(MemoryError::InvalidArgument(
+                "episode summary must not contain markdown headings outside fenced code blocks"
+                    .to_owned(),
+            ));
+        }
+    }
+    if fence.in_fence() {
+        return Err(MemoryError::InvalidArgument(
+            "episode summary contains an unbalanced fenced code block".to_owned(),
         ));
     }
     scan_for_secrets("summary", &summary)?;
@@ -1595,6 +1612,75 @@ mod tests {
         assert!(body.contains("- **Emotional tone:** excited"));
         assert!(body.contains("- **Tags:** neuro, memory"));
         assert!(body.contains("Spiking nets and Git-diffable memory clicked."));
+
+        // Reject unbalanced code fences and raw headings outside fences in episode summary.
+        for bad_summary in [
+            "```rust\nlet x = 1;",
+            "~~~md\nunclosed",
+            "Intro\n## Fake Next Episode\nSpoofed.",
+            "# Top Heading",
+        ] {
+            assert!(
+                matches!(
+                    memory_record_episode(
+                        feat.path(),
+                        RecordEpisodeRequest {
+                            title: "Invalid Summary".to_owned(),
+                            summary: bad_summary.to_owned(),
+                            date: Some("2026-12-24".to_owned()),
+                            ..RecordEpisodeRequest::default()
+                        }
+                    ),
+                    Err(MemoryError::InvalidArgument(_))
+                ),
+                "expected rejection for summary: {bad_summary:?}"
+            );
+        }
+
+        // Balanced fenced code block containing a `# comment` is allowed.
+        let fenced_ok = memory_record_episode(
+            feat.path(),
+            RecordEpisodeRequest {
+                title: "Fenced Code OK".to_owned(),
+                summary: "Checked snippet:\n```sh\n# safe comment\necho ok\n```".to_owned(),
+                date: Some("2026-12-24".to_owned()),
+                ..RecordEpisodeRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fenced_ok.title, "Fenced Code OK");
+    }
+
+    #[test]
+    fn forget_and_migrate_reject_symlink_and_traversal_targets() {
+        let temp = TempDir::new().unwrap();
+        fs::write(
+            temp.path().join("MEMORY.md"),
+            "# Memory\n- 2026-12-01 PR #10 commit 1a2b3c4 CI green waiting\n",
+        )
+        .unwrap();
+
+        assert!(matches!(
+            migrate_transient_status_lines(temp.path(), true, Some("../escape")),
+            Err(MemoryError::PathViolation(_))
+        ));
+
+        let outside = TempDir::new().unwrap();
+        let outside_archive = outside.path().join("archive.md");
+        fs::write(&outside_archive, "# Outside\n").unwrap();
+        let link_archive = temp.path().join("archive.md");
+
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside_archive, &link_archive).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside_archive, &link_archive).is_ok();
+
+        if linked {
+            assert!(matches!(
+                memory_forget(temp.path(), "PR #10", false),
+                Err(MemoryError::PathViolation(_))
+            ));
+        }
     }
 
     #[test]

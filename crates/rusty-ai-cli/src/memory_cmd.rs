@@ -22,7 +22,7 @@ pub struct McpMemoryArgs {
     /// Override path to memory-index.db.
     #[arg(long)]
     pub index_db: Option<PathBuf>,
-    /// Embedding backend: hash (default, offline) or onnx (CPU-only nomic-embed-text-v1.5).
+    /// Embedding backend: auto (default), hash (offline), or onnx (CPU-only nomic-embed-text-v1.5).
     #[arg(long)]
     pub embedder: Option<String>,
     /// Force offline pure-Rust HashEmbedder backend.
@@ -47,7 +47,7 @@ pub struct MemoryArgs {
     /// Override path to memory-index.db.
     #[arg(long, global = true)]
     pub index_db: Option<PathBuf>,
-    /// Embedding backend: hash (default, offline) or onnx (CPU-only nomic-embed-text-v1.5).
+    /// Embedding backend: auto (default), hash (offline), or onnx (CPU-only nomic-embed-text-v1.5).
     #[arg(long, global = true)]
     pub embedder: Option<String>,
     /// Force offline pure-Rust HashEmbedder backend.
@@ -131,12 +131,14 @@ fn resolve_paths_and_env(
     root: Option<&Path>,
     need_workspace: bool,
 ) -> anyhow::Result<(Option<WorkspacePaths>, EnvStore)> {
-    if !need_workspace {
-        return Ok((None, EnvStore::default()));
+    match WorkspacePaths::resolve(root) {
+        Ok(base) => {
+            let env = EnvStore::load(&base.env_file)?;
+            Ok((Some(base.with_env(&env)), env))
+        }
+        Err(err) if root.is_some() || need_workspace => Err(err.into()),
+        Err(_) => Ok((None, EnvStore::default())),
     }
-    let base = WorkspacePaths::resolve(root)?;
-    let env = EnvStore::load(&base.env_file)?;
-    Ok((Some(base.with_env(&env)), env))
 }
 
 fn parse_cli_embedder(raw: Option<&str>) -> anyhow::Result<Option<EmbedderKind>> {
@@ -146,7 +148,7 @@ fn parse_cli_embedder(raw: Option<&str>) -> anyhow::Result<Option<EmbedderKind>>
     }
 }
 
-pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
+fn build_mcp_context(args: McpMemoryArgs) -> anyhow::Result<McpContext> {
     let need_ws = args.memory_dir.is_none() || args.db.is_none() || args.index_db.is_none();
     let (ws, env) = resolve_paths_and_env(args.root.as_deref(), need_ws)?;
     let cli_emb = parse_cli_embedder(args.embedder.as_deref())?;
@@ -174,6 +176,11 @@ pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
     if let Some(ws_paths) = ws {
         ctx = ctx.with_workspace_root(ws_paths.workspace_root);
     }
+    Ok(ctx)
+}
+
+pub fn run_mcp(args: McpMemoryArgs) -> anyhow::Result<()> {
+    let ctx = build_mcp_context(args)?;
     run_mcp_stdio(&ctx)?;
     Ok(())
 }
@@ -314,4 +321,48 @@ pub fn run_memory(args: MemoryArgs) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn build_mcp_context_propagates_workspace_root_and_env_with_explicit_paths() {
+        let ws = TempDir::new().unwrap();
+        let agent = ws.path().join("agent");
+        let mem = ws.path().join("memory");
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(&mem).unwrap();
+        fs::write(agent.join("agent-release.yaml"), "schema_version: 1\n").unwrap();
+        fs::write(
+            agent.join(".env"),
+            "RUSTY_AI_EMBEDDER=onnx\nRUSTY_AI_EMBED_MODEL_DIR=custom-models/nomic\n",
+        )
+        .unwrap();
+
+        let ctx = build_mcp_context(McpMemoryArgs {
+            root: Some(ws.path().to_path_buf()),
+            memory_dir: Some(mem.clone()),
+            db: Some(agent.join("data").join("state.db")),
+            index_db: Some(agent.join("data").join("memory-index.db")),
+            embedder: None,
+            offline: false,
+            onnx_model_dir: None,
+            ort_dylib: None,
+        })
+        .unwrap();
+
+        assert_eq!(
+            ctx.workspace_root,
+            Some(ws.path().canonicalize().unwrap())
+        );
+        assert_eq!(ctx.embedder.kind, EmbedderKind::Onnx);
+        assert_eq!(
+            ctx.embedder.onnx.model_dir,
+            Some(PathBuf::from("custom-models/nomic"))
+        );
+    }
 }

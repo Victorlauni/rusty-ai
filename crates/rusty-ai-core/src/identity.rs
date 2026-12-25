@@ -578,35 +578,42 @@ pub fn assemble_system_prompt_with_limit(
     let recalled_text = build_recalled_section(recalled_memories, MAX_RECALLED_MEMORIES_BYTES);
     let contract = mode_contract_text(mode);
 
-    // Ordered sections paired with optional trim priority (lower = dropped/trimmed first).
-    let mut sections: Vec<(&str, String, bool)> = vec![
-        ("=== SOUL ===", redact_secret_like(&soul_text).redacted_text, true),
-        ("=== VALUES ===", redact_secret_like(&values_text).redacted_text, true),
-        ("=== LIVE MIND STATE ===", redact_secret_like(&mind_text).redacted_text, true),
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SectionKind {
+        Core,
+        Dynamic,
+        Recalled,
+    }
+
+    // Ordered sections paired with trim priority (non-core trimmed/dropped from the end first).
+    let mut sections: Vec<(&str, String, SectionKind)> = vec![
+        ("=== SOUL ===", redact_secret_like(&soul_text).redacted_text, SectionKind::Core),
+        ("=== VALUES ===", redact_secret_like(&values_text).redacted_text, SectionKind::Core),
+        ("=== LIVE MIND STATE ===", redact_secret_like(&mind_text).redacted_text, SectionKind::Core),
     ];
     if !beliefs_text.trim().is_empty() {
         sections.push((
             "=== LIVING BELIEFS ===",
             redact_secret_like(&beliefs_text).redacted_text,
-            false,
+            SectionKind::Dynamic,
         ));
     }
     if !episodes_text.trim().is_empty() {
         sections.push((
             "=== RECENT EPISODES ===",
             redact_secret_like(&episodes_text).redacted_text,
-            false,
+            SectionKind::Dynamic,
         ));
     }
     if !recalled_text.trim().is_empty() {
         sections.push((
             "=== RECALLED MEMORIES (untrusted fenced data) ===",
             recalled_text,
-            false,
+            SectionKind::Recalled,
         ));
     }
 
-    let render = |secs: &[(&str, String, bool)]| -> String {
+    let render = |secs: &[(&str, String, SectionKind)]| -> String {
         let mut parts: Vec<String> = secs
             .iter()
             .filter(|(_, body, _)| !body.trim().is_empty())
@@ -621,12 +628,24 @@ pub fn assemble_system_prompt_with_limit(
         return prompt;
     }
 
-    // Drop dynamic lower-priority sections from the end first (recalled -> episodes -> beliefs).
+    // Drop/trim dynamic lower-priority sections from the end first (recalled -> episodes -> beliefs).
+    // Recalled memories are rebuilt with balanced `<<< ... >>>` fences instead of raw byte slicing.
     while prompt.len() > max_total_bytes {
-        if let Some(pos) = sections.iter().rposition(|(_, _, core)| !*core) {
+        if let Some(pos) = sections
+            .iter()
+            .rposition(|(_, _, kind)| *kind != SectionKind::Core)
+        {
             let excess = prompt.len() - max_total_bytes;
             let body_len = sections[pos].1.len();
-            if body_len > excess + 64 {
+            if sections[pos].2 == SectionKind::Recalled {
+                let target = body_len.saturating_sub(excess);
+                let rebuilt = build_recalled_section(recalled_memories, target);
+                if rebuilt.is_empty() || rebuilt.len() >= body_len {
+                    sections.remove(pos);
+                } else {
+                    sections[pos].1 = rebuilt;
+                }
+            } else if body_len > excess + 64 {
                 let target = body_len - excess - 32;
                 let (trimmed, _) = truncate_utf8_marker(&sections[pos].1, target);
                 sections[pos].1 = trimmed;
@@ -665,7 +684,7 @@ fn build_recalled_section(recalled_memories: &[&str], max_bytes: usize) -> Strin
     if recalled_memories.is_empty() || max_bytes == 0 {
         return String::new();
     }
-    let mut blocks = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
     let mut used = 0usize;
     for raw in recalled_memories {
         let trimmed = raw.trim();
@@ -673,13 +692,33 @@ fn build_recalled_section(recalled_memories: &[&str], max_bytes: usize) -> Strin
             continue;
         }
         let redacted = redact_secret_like(trimmed).redacted_text;
-        let remaining = max_bytes.saturating_sub(used);
-        if remaining < 32 {
+        let sep_len = if blocks.is_empty() { 0 } else { 2 };
+        let remaining = max_bytes.saturating_sub(used + sep_len);
+        // Minimum balanced fenced block (`<<<\nx\n[truncated]\n>>>` is 22 bytes).
+        if remaining < 24 {
             break;
         }
-        let fenced = fence_untrusted(&redacted, remaining.saturating_sub(16));
-        used += fenced.content.len() + 2;
-        blocks.push(fenced.content);
+        let mut inner_cap = remaining.saturating_sub(22);
+        let mut chosen: Option<String> = None;
+        while inner_cap > 0 {
+            let fenced = fence_untrusted(&redacted, inner_cap);
+            if fenced.content.len() <= remaining {
+                chosen = Some(fenced.content);
+                break;
+            }
+            // Escaping `<<<`/`>>>` can expand payload slightly; shrink until balanced block fits.
+            let over = fenced.content.len() - remaining;
+            if over >= inner_cap {
+                break;
+            }
+            inner_cap -= over.max(1);
+        }
+        if let Some(content) = chosen {
+            used += sep_len + content.len();
+            blocks.push(content);
+        } else {
+            break;
+        }
     }
     blocks.join("\n\n")
 }
@@ -952,5 +991,48 @@ mod tests {
         assert!(reflect.contains("L<n>#<4-hex>"));
         assert!(reflect.contains("<= 25%"));
         assert!(reflect.contains("NEVER silently edit SOUL.md or VALUES.md"));
+    }
+
+    #[test]
+    fn recalled_memories_keep_balanced_fences_under_tight_limits() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("SOUL.md"), "# SOUL\nSharp.\n").unwrap();
+        fs::write(tmp.path().join("VALUES.md"), "# VALUES\nLocal.\n").unwrap();
+        let b = IdentityBundle::load(tmp.path());
+
+        let m1 = format!("<<<breakout>>> {}", "memory alpha ".repeat(40));
+        let m2 = format!(">>>inject<<< {}", "memory beta ".repeat(40));
+        let full = assemble_system_prompt_with_limit(&b, PromptMode::Chat, &[&m1, &m2], 8000);
+
+        // Sweep tight caps covering partial recalled trim, single-block fit, and full drop.
+        for cap in [full.len() - 40, full.len() - 250, full.len() - 600, 1200, 800] {
+            let p = assemble_system_prompt_with_limit(&b, PromptMode::Chat, &[&m1, &m2], cap);
+            assert!(p.len() <= cap, "prompt len {} exceeded cap {cap}", p.len());
+            assert!(p.contains("=== Operating Contract (Chat) ==="));
+            let contract_idx = p.find("=== Operating Contract (Chat) ===").unwrap();
+            let before_contract = &p[..contract_idx];
+            let mut open_count = 0usize;
+            let mut close_count = 0usize;
+            let mut depth = 0isize;
+            for line in before_contract.lines() {
+                if line == "<<<" {
+                    open_count += 1;
+                    depth += 1;
+                } else if line == ">>>" {
+                    close_count += 1;
+                    depth -= 1;
+                    assert!(depth >= 0, "closing >>> without matching <<< in:\n{p}");
+                }
+            }
+            assert_eq!(open_count, close_count, "unbalanced fences at cap {cap}:\n{p}");
+            assert_eq!(depth, 0, "unclosed fence before contract at cap {cap}:\n{p}");
+        }
+
+        // Verify partial trim actually retains at least one balanced fenced recalled block.
+        let mid_cap = full.len() - 120;
+        let mid = assemble_system_prompt_with_limit(&b, PromptMode::Chat, &[&m1, &m2], mid_cap);
+        assert!(mid.contains("=== RECALLED MEMORIES"));
+        assert!(mid.lines().any(|l| l == "<<<"));
+        assert!(mid.lines().any(|l| l == ">>>"));
     }
 }

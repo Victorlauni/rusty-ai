@@ -1409,3 +1409,39 @@ fn mind_status_prompt_and_doctor_identity_checks_are_readonly_and_clean() {
     }
     assert!(!agent.join("data").exists(), "doctor/mind must not create data/");
 }
+
+#[test]
+fn memory_cli_explicit_args_with_root_still_load_workspace_env() {
+    let ws = TempDir::new().unwrap();
+    let agent = ws.path().join("agent");
+    let mem = ws.path().join("memory");
+    let idx_dir = TempDir::new().unwrap();
+    fs::create_dir_all(&agent).unwrap();
+    fs::create_dir_all(&mem).unwrap();
+    fs::write(agent.join("agent-release.yaml"), "schema_version: 1\n").unwrap();
+    fs::write(mem.join("MEMORY.md"), "# Memory\nhello\n").unwrap();
+    fs::write(agent.join(".env"), "RUSTY_AI_EMBEDDER=onnx\n").unwrap();
+
+    let out = rusty_ai()
+        .args([
+            "memory",
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--memory-dir",
+            mem.to_str().unwrap(),
+            "--index-db",
+            idx_dir.path().join("memory-index.db").to_str().unwrap(),
+            "reindex",
+        ])
+        .env_remove("RUSTY_AI_EMBEDDER")
+        .env_remove("SUIAI_EMBEDDER")
+        .env_remove("EMBEDDER")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "expected strict onnx error from workspace .env");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("onnx-embed") || stderr.contains("ONNX model file not found"),
+        "expected ONNX error triggered by .env, got stderr: {stderr}"
+    );
+}

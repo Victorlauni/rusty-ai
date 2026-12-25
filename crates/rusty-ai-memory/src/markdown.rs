@@ -690,7 +690,12 @@ pub fn current_utc_timestamp() -> String {
 pub fn validate_utc_date(raw: &str) -> Result<String, MemoryError> {
     let s = raw.trim();
     let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 3 || parts[0].len() != 4 || parts[1].len() != 2 || parts[2].len() != 2 {
+    if parts.len() != 3
+        || parts[0].len() != 4
+        || parts[1].len() != 2
+        || parts[2].len() != 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(MemoryError::InvalidArgument(format!(
             "invalid date '{raw}' (expected YYYY-MM-DD)"
         )));
@@ -865,6 +870,12 @@ mod tests {
         assert!(validate_utc_date("2026-02-30").is_err());
         assert!(validate_utc_date("2025-02-29").is_err());
         assert!(validate_utc_date("../2026-12").is_err());
+        for signed in ["+202-+1-+5", "+026-12-24", "2026-+2-24", "2026-12-+4"] {
+            assert!(
+                validate_utc_date(signed).is_err(),
+                "expected rejection for signed date {signed:?}"
+            );
+        }
     }
 
     #[test]

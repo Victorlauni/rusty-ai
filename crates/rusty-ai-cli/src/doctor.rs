@@ -1,6 +1,6 @@
 use clap::Args;
 use rusty_ai_core::config::{display_path, strip_verbatim_prefix, EnvStore, WorkspacePaths};
-use rusty_ai_core::identity::{IdentityBundle, MindState};
+use rusty_ai_core::identity::IdentityBundle;
 use rusty_ai_core::release::{
     ReleaseManifest, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
 };
@@ -393,7 +393,14 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         });
     }
     let ms_path = paths.memory_dir.join("mind-state.json");
-    if !ms_path.is_file() {
+    if let Some(err) = &bundle.mind_state_error {
+        checks.push(CheckRow {
+            area: "Identity".to_owned(),
+            item: "mind-state.json".to_owned(),
+            status: CheckStatus::Fail,
+            detail: format!("invalid mind-state.json: {err} ({})", display_path(&ms_path)),
+        });
+    } else if !bundle.mind_state_present {
         checks.push(CheckRow {
             area: "Identity".to_owned(),
             item: "mind-state.json".to_owned(),
@@ -401,28 +408,21 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
             detail: format!("missing ({})", display_path(&ms_path)),
         });
     } else {
-        match MindState::load_strict(&ms_path) {
-            Ok(ms) => checks.push(CheckRow {
-                area: "Identity".to_owned(),
-                item: "mind-state.json".to_owned(),
-                status: CheckStatus::Ok,
-                detail: format!(
-                    "schema_v{} name={} mood='{}' energy='{}' rhythm={} ({})",
-                    ms.schema_version,
-                    ms.name,
-                    ms.mood,
-                    ms.energy,
-                    ms.proactive_rhythm,
-                    display_path(&ms_path)
-                ),
-            }),
-            Err(err) => checks.push(CheckRow {
-                area: "Identity".to_owned(),
-                item: "mind-state.json".to_owned(),
-                status: CheckStatus::Fail,
-                detail: format!("invalid mind-state.json: {err} ({})", display_path(&ms_path)),
-            }),
-        }
+        let ms = &bundle.mind_state;
+        checks.push(CheckRow {
+            area: "Identity".to_owned(),
+            item: "mind-state.json".to_owned(),
+            status: CheckStatus::Ok,
+            detail: format!(
+                "schema_v{} name={} mood='{}' energy='{}' rhythm={} ({})",
+                ms.schema_version,
+                ms.name,
+                ms.mood,
+                ms.energy,
+                ms.proactive_rhythm,
+                display_path(&ms_path)
+            ),
+        });
     }
 
     // Base GGUF (and optional adapter) existence / SHA-256 check

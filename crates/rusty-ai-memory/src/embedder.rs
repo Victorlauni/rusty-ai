@@ -251,16 +251,17 @@ fn discover_onnx_assets(
     cfg: &OnnxEmbedderConfig,
     search_system_path: bool,
 ) -> DiscoveredOnnxAssets {
-    let mut searched_model_dirs = Vec::new();
-    if let Some(dir) = &cfg.model_dir {
-        searched_model_dirs.push(resolve_configured_path(dir, workspace_root));
-    }
-    for std_dir in standard_workspace_model_dirs(workspace_root) {
-        let clean = strip_verbatim_prefix(&std_dir);
-        if !searched_model_dirs.contains(&clean) {
-            searched_model_dirs.push(clean);
-        }
-    }
+    let std_dirs: Vec<PathBuf> = standard_workspace_model_dirs(workspace_root)
+        .into_iter()
+        .map(|d| strip_verbatim_prefix(&d))
+        .collect();
+
+    let searched_model_dirs: Vec<PathBuf> = if let Some(dir) = &cfg.model_dir {
+        // Explicit model_dir is authoritative: never fall back to or mix with standard workspace dirs.
+        vec![resolve_configured_path(dir, workspace_root)]
+    } else {
+        std_dirs.clone()
+    };
 
     let model_path = if let Some(explicit_model) = cfg.model_path.as_deref() {
         let resolved = resolve_configured_path(explicit_model, workspace_root);
@@ -319,6 +320,10 @@ fn discover_onnx_assets(
             }
         }
         for dir in &searched_model_dirs {
+            push_ort(dir.join(fname));
+            push_ort(dir.join("lib").join(fname));
+        }
+        for dir in &std_dirs {
             push_ort(dir.join(fname));
             push_ort(dir.join("lib").join(fname));
         }
@@ -701,17 +706,7 @@ impl OnnxEmbedder {
         let model_path = cfg
             .model_path
             .clone()
-            .or_else(|| {
-                cfg.model_dir.as_ref().and_then(|dir| {
-                    [
-                        dir.join("onnx").join("model.onnx"),
-                        dir.join("model.onnx"),
-                        dir.join("onnx").join("model_quantized.onnx"),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file())
-                })
-            })
+            .or_else(|| cfg.model_dir.as_deref().and_then(find_model_in_dir))
             .ok_or_else(|| {
                 MemoryError::Embedder(
                     "ONNX model file not found; set RUSTY_AI_ONNX_MODEL_PATH or --onnx-model-dir containing model.onnx (no weights are auto-downloaded)".to_owned(),
@@ -727,12 +722,7 @@ impl OnnxEmbedder {
         let tokenizer_path = cfg
             .tokenizer_path
             .clone()
-            .or_else(|| {
-                cfg.model_dir
-                    .as_ref()
-                    .map(|dir| dir.join("tokenizer.json"))
-                    .filter(|p| p.is_file())
-            })
+            .or_else(|| cfg.model_dir.as_deref().and_then(find_tokenizer_near))
             .or_else(|| {
                 model_path
                     .parent()
@@ -984,6 +974,33 @@ fn ort_dylib_filename() -> &'static str {
     }
 }
 
+fn is_windows_system32_ort_path(path: &Path, windir: Option<&str>) -> bool {
+    let cleaned = strip_verbatim_prefix(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let root = windir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows")
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    cleaned == format!("{root}/system32/onnxruntime.dll")
+}
+
+fn is_windows_system32_ort(path: &Path) -> bool {
+    let windir = std::env::var("WINDIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("SystemRoot")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    is_windows_system32_ort_path(path, windir.as_deref())
+}
+
 fn resolve_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
     let fname = ort_dylib_filename();
     if let Some(p) = explicit {
@@ -1009,6 +1026,9 @@ fn resolve_ort_dylib(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let cand = dir.join(fname);
+            if cfg!(target_os = "windows") && is_windows_system32_ort(&cand) {
+                continue;
+            }
             if cand.is_file() {
                 return Some(cand);
             }
@@ -1307,5 +1327,98 @@ mod tests {
         .unwrap();
         assert_eq!(emb.name(), HASH_EMBEDDER_NAME);
         assert_eq!(probe.active_kind, EmbedderKind::Hash);
+    }
+
+    #[test]
+    fn explicit_model_dir_does_not_fallback_or_mix_with_standard_workspace_dirs() {
+        use tempfile::TempDir;
+
+        let ws = TempDir::new().unwrap();
+        let tools_onnx = ws.path().join(".tools").join("onnx");
+        std::fs::create_dir_all(&tools_onnx).unwrap();
+        std::fs::write(tools_onnx.join("model.onnx"), b"std-model").unwrap();
+        std::fs::write(tools_onnx.join("tokenizer.json"), b"{}").unwrap();
+        std::fs::write(tools_onnx.join(ort_dylib_filename()), b"std-dll").unwrap();
+
+        // Empty explicit model_dir must NOT pick up .tools/onnx model/tokenizer.
+        let empty_dir = TempDir::new().unwrap();
+        let empty_sel = EmbedderSelection {
+            kind: EmbedderKind::Auto,
+            offline: false,
+            onnx: OnnxEmbedderConfig {
+                model_dir: Some(empty_dir.path().to_path_buf()),
+                ..OnnxEmbedderConfig::default()
+            },
+        };
+        let p_empty = probe_embedder_with_opts(Some(ws.path()), &empty_sel, false);
+        assert!(!p_empty.onnx_assets_ready);
+        assert!(p_empty.model_path.is_none());
+        assert!(p_empty.tokenizer_path.is_none());
+        assert_eq!(p_empty.searched_model_dirs.len(), 1);
+        assert!(p_empty.ort_dylib_path.is_some());
+
+        // Partial explicit model_dir (model_quantized.onnx only) must NOT borrow .tools/onnx tokenizer.json.
+        let partial_dir = TempDir::new().unwrap();
+        std::fs::write(partial_dir.path().join("model_quantized.onnx"), b"quant").unwrap();
+        let partial_sel = EmbedderSelection {
+            kind: EmbedderKind::Auto,
+            offline: false,
+            onnx: OnnxEmbedderConfig {
+                model_dir: Some(partial_dir.path().to_path_buf()),
+                ..OnnxEmbedderConfig::default()
+            },
+        };
+        let p_partial = probe_embedder_with_opts(Some(ws.path()), &partial_sel, false);
+        assert!(!p_partial.onnx_assets_ready);
+        assert!(p_partial
+            .model_path
+            .as_deref()
+            .unwrap()
+            .contains("model_quantized.onnx"));
+        assert!(p_partial.tokenizer_path.is_none());
+    }
+
+    #[cfg(feature = "onnx-embed")]
+    #[test]
+    fn onnx_resolve_files_accepts_root_model_quantized_onnx() {
+        use tempfile::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let model = dir.path().join("model_quantized.onnx");
+        let tok = dir.path().join("tokenizer.json");
+        let dll = dir.path().join(ort_dylib_filename());
+        std::fs::write(&model, b"q").unwrap();
+        std::fs::write(&tok, b"{}").unwrap();
+        std::fs::write(&dll, b"d").unwrap();
+
+        let (got_model, got_tok, got_dll) = OnnxEmbedder::resolve_files(&OnnxEmbedderConfig {
+            model_dir: Some(dir.path().to_path_buf()),
+            ort_dylib_path: Some(dll.clone()),
+            ..OnnxEmbedderConfig::default()
+        })
+        .unwrap();
+        assert_eq!(got_model, model);
+        assert_eq!(got_tok, tok);
+        assert_eq!(got_dll, dll);
+    }
+
+    #[test]
+    fn is_windows_system32_ort_path_matches_case_insensitively_and_skips_local_tools() {
+        assert!(is_windows_system32_ort_path(
+            Path::new(r"C:\Windows\System32\onnxruntime.dll"),
+            Some(r"C:\Windows")
+        ));
+        assert!(is_windows_system32_ort_path(
+            Path::new("c:/windows/system32/ONNXRUNTIME.DLL"),
+            Some(r"C:\Windows")
+        ));
+        assert!(is_windows_system32_ort_path(
+            Path::new(r"\\?\C:\Windows\System32\onnxruntime.dll"),
+            Some(r"C:\Windows")
+        ));
+        assert!(!is_windows_system32_ort_path(
+            Path::new(r"D:\Dev\suiai\.tools\onnx\onnxruntime.dll"),
+            Some(r"C:\Windows")
+        ));
     }
 }
