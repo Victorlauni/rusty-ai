@@ -19,7 +19,8 @@ import {
   type Emotion,
   type Gesture,
   type LookTarget,
-  type MoodPosture
+  type MoodPosture,
+  type Viseme
 } from './catalog';
 import {
   applyLookAt,
@@ -28,6 +29,7 @@ import {
   stepLookAt,
   type LookAtState
 } from './look-at';
+import { LipSyncEngine } from './lip-sync';
 import { clamp, finiteOr, sanitizeDt, sanitizeNow } from './math';
 
 export type AckStatus = 'applied' | 'suppressed' | 'rejected' | 'expired' | 'ignored';
@@ -51,15 +53,6 @@ export interface ActiveGesture {
   variant: number;
   startedAtMs: number;
   durationMs: number;
-  endsAtMs: number;
-}
-
-export interface SpeechChannelState {
-  active: boolean;
-  utteranceId: string | null;
-  effectivePriority: number;
-  interrupt: boolean;
-  startedAtMs: number;
   endsAtMs: number;
 }
 
@@ -93,10 +86,17 @@ export interface LookAtSnapshot {
 }
 
 export interface SpeechSnapshot {
+  /** True during the nominal estimated_ms speech window. */
   active: boolean;
+  /** True through the busy window (estimated_ms + 150 ms grace). */
+  busy: boolean;
   utteranceId: string | null;
   effectivePriority: number;
   remainingMs: number;
+  progress: number;
+  currentViseme: Viseme | null;
+  releasing: boolean;
+  mouthOverrideActive: boolean;
 }
 
 export interface CooldownsSnapshot {
@@ -146,14 +146,8 @@ export class MotionArbiter {
   private readonly gestureCooldowns = new Map<Gesture, number>();
   private readonly lookAt: LookAtState;
   private idlePosture: MoodPosture = 'neutral';
-  private speech: SpeechChannelState = {
-    active: false,
-    utteranceId: null,
-    effectivePriority: PRIORITY.speak,
-    interrupt: false,
-    startedAtMs: 0,
-    endsAtMs: 0
-  };
+  /** Real viseme timeline engine shared with the stage controller (S3). */
+  readonly lipSync = new LipSyncEngine();
 
   constructor(options: ArbiterOptions = {}) {
     this.capabilities = options.capabilities ?? CAPABILITIES;
@@ -176,9 +170,7 @@ export class MotionArbiter {
     if (this.gesture && now >= this.gesture.endsAtMs) {
       this.gesture = null;
     }
-    if (this.speech.active && now >= this.speech.endsAtMs) {
-      this.clearSpeech();
-    }
+    this.lipSync.step(now);
 
     const attackK = finiteOr(this.capabilities.expressions.attack_k, 8);
     const releaseK = finiteOr(this.capabilities.expressions.release_k, 5);
@@ -286,7 +278,8 @@ export class MotionArbiter {
           finiteOr(payload.estimated_ms, 1000),
           interrupt,
           priority,
-          now
+          now,
+          Array.isArray(payload.visemes) ? payload.visemes : undefined
         );
       }
       case 'speech.cancel': {
@@ -403,8 +396,8 @@ export class MotionArbiter {
     this.emotionTargetIntensity = 0;
     this.emotionHoldUntilMs = 0;
     clearLookAt(this.lookAt, now);
-    if (this.speech.active && this.speech.effectivePriority < PRIORITY.speakInterrupt) {
-      this.clearSpeech();
+    if (this.lipSync.isBusy(now) && this.lipSync.effectivePriority < PRIORITY.speakInterrupt) {
+      this.lipSync.cancel('idle', now);
     }
     return { status: 'applied' };
   }
@@ -414,7 +407,8 @@ export class MotionArbiter {
     estimatedMs: number,
     interrupt: boolean,
     effectivePriority: number,
-    nowMs: number
+    nowMs: number,
+    visemes?: readonly unknown[]
   ): ApplyAck {
     const now = this.touchNow(nowMs);
     if (typeof utteranceId !== 'string' || utteranceId.length === 0) {
@@ -424,23 +418,29 @@ export class MotionArbiter {
       effectivePriority,
       interrupt ? PRIORITY.speakInterrupt : PRIORITY.speak
     );
+    const result = this.lipSync.start(
+      {
+        utteranceId,
+        visemes,
+        estimatedMs,
+        effectivePriority: priority,
+        interrupt
+      },
+      now
+    );
+    if (!result.accepted) {
+      // Server admission refuses non-interrupt speech while active; ack has no matching reason
+      // enum, so ignore without a reason rather than sending an invalid ack.
+      return { status: 'ignored' };
+    }
     if (interrupt) this.cancelLowerPriorityGestures(PRIORITY.speakInterrupt);
-    const duration = clamp(finiteOr(estimatedMs, 1000), 1, 60000);
-    this.speech = {
-      active: true,
-      utteranceId,
-      effectivePriority: priority,
-      interrupt,
-      startedAtMs: now,
-      endsAtMs: now + duration
-    };
     return { status: 'applied' };
   }
 
   cancelSpeech(reason: string | null | undefined, nowMs: number): ApplyAck {
-    this.touchNow(nowMs);
+    const now = this.touchNow(nowMs);
     if (reason === 'interrupt') this.cancelLowerPriorityGestures(PRIORITY.speakInterrupt);
-    this.clearSpeech();
+    this.lipSync.cancel(reason, now);
     return { status: 'applied' };
   }
 
@@ -529,7 +529,7 @@ export class MotionArbiter {
       };
     }
 
-    const speechActive = this.speech.active && now < this.speech.endsAtMs;
+    const lip = this.lipSync.sample(now);
     return {
       nowMs: now,
       emotion: {
@@ -560,10 +560,15 @@ export class MotionArbiter {
       },
       idle: { posture: this.idlePosture, priority: PRIORITY.idle },
       speech: {
-        active: speechActive,
-        utteranceId: speechActive ? this.speech.utteranceId : null,
-        effectivePriority: this.speech.effectivePriority,
-        remainingMs: speechActive ? Math.max(0, this.speech.endsAtMs - now) : 0
+        active: lip.active,
+        busy: lip.busy,
+        utteranceId: lip.utteranceId,
+        effectivePriority: lip.effectivePriority,
+        remainingMs: lip.remainingMs,
+        progress: lip.progress,
+        currentViseme: lip.currentViseme,
+        releasing: lip.releasing,
+        mouthOverrideActive: lip.mouthOverrideActive
       },
       cooldowns: {
         emotions: this.activeEmotionCooldowns(now),
@@ -583,17 +588,6 @@ export class MotionArbiter {
     if (this.gesture && this.gesture.priority < threshold) {
       this.gesture = null;
     }
-  }
-
-  private clearSpeech(): void {
-    this.speech = {
-      active: false,
-      utteranceId: null,
-      effectivePriority: this.speech.effectivePriority,
-      interrupt: this.speech.interrupt,
-      startedAtMs: this.speech.startedAtMs,
-      endsAtMs: 0
-    };
   }
 
   private activeEmotionCooldowns(now: number): Partial<Record<Emotion, number>> {

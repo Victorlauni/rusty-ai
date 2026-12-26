@@ -3,6 +3,7 @@
   import {
     acquireAvatar,
     avatar,
+    enableAvatarAudio,
     getAvatarArbiter,
     updateAvatarTelemetry
   } from '../lib/avatar/avatar.svelte';
@@ -20,6 +21,10 @@
   const mode = $derived(telemetry?.mode ?? 'initializing');
   const arbiterSnap = $derived(telemetry?.arbiter ?? null);
   const fps = $derived(telemetry?.fps ?? 0);
+  const audioStatus = $derived(avatar.audioStatus);
+  const audioButtonLabel = $derived(
+    audioStatus === 'locked' ? 'Enable audio' : audioStatus === 'ready' ? 'Audio enabled' : 'Audio unavailable'
+  );
 
   const statusBanner = $derived.by(() => {
     if (telemetry?.banner) return telemetry.banner;
@@ -32,12 +37,14 @@
     mode === 'vrm' ? 'VRM 1.0' : mode === 'svg-2d' ? '2D fallback' : 'initializing'
   );
 
-  function mouthPath(smile: number, open: number): string {
+  function mouthPath(smile: number, open: number, widthFactor = 1): string {
+    const width = Math.max(0.6, Math.min(1.4, Number.isFinite(widthFactor) ? widthFactor : 1));
+    const half = 14 * width;
     const cornerY = 5 - smile * 5;
     if (open < 0.09) {
-      return `M -14 ${cornerY} Q 0 ${5 + smile * 9} 14 ${cornerY}`;
+      return `M ${-half} ${cornerY} Q 0 ${5 + smile * 9} ${half} ${cornerY}`;
     }
-    const rx = 11 + Math.abs(smile) * 2;
+    const rx = (11 + Math.abs(smile) * 2) * width;
     const ry = 3 + open * 11;
     return `M ${-rx} 5 A ${rx} ${ry} 0 0 0 ${rx} 5 A ${rx} ${ry} 0 0 0 ${-rx} 5 Z`;
   }
@@ -200,9 +207,9 @@
 
             <!-- mouth -->
             {#if pose.mouthOpen < 0.09}
-              <path d={mouthPath(pose.smile, 0)} fill="none" stroke="#2a344d" stroke-width="3" stroke-linecap="round" />
+              <path d={mouthPath(pose.smile, 0, pose.mouthWidthFactor)} fill="none" stroke="#2a344d" stroke-width="3" stroke-linecap="round" />
             {:else}
-              <path d={mouthPath(pose.smile, pose.mouthOpen)} fill="#2a1c3a" stroke="#1a1328" stroke-width="1.5" />
+              <path d={mouthPath(pose.smile, pose.mouthOpen, pose.mouthWidthFactor)} fill="#2a1c3a" stroke="#1a1328" stroke-width="1.5" />
             {/if}
           </g>
         </g>
@@ -226,6 +233,15 @@
       {#if mode === 'vrm'}
         <span class="badge">{fps} fps</span>
       {/if}
+      <button
+        class="audio-btn {audioStatus}"
+        type="button"
+        onclick={enableAvatarAudio}
+        disabled={audioStatus !== 'locked'}
+        title="AudioContext starts only from this explicit user gesture; S3 uses the silent viseme timeline until a local TTS adapter is attached."
+      >
+        {audioButtonLabel}
+      </button>
     </div>
   </div>
 
@@ -275,10 +291,23 @@
         <span class="v muted">-</span>
       {/if}
     </div>
-    {#if arbiterSnap?.speech.active}
+    {#if arbiterSnap?.speech.busy}
       <div class="state-card">
-        <span class="k">Speech (S3 seam)</span>
-        <span class="v">{arbiterSnap.speech.utteranceId}<small>prio {arbiterSnap.speech.effectivePriority}</small></span>
+        <span class="k">Speech</span>
+        <span class="v">
+          {arbiterSnap.speech.utteranceId ?? 'speaking'}
+          <small>
+            {arbiterSnap.speech.currentViseme
+              ? `viseme ${arbiterSnap.speech.currentViseme}`
+              : arbiterSnap.speech.releasing
+                ? 'releasing'
+                : 'closing'}
+            · {(arbiterSnap.speech.remainingMs / 1000).toFixed(1)}s
+          </small>
+        </span>
+        <div class="meter">
+          <i style:width={`${Math.max(0, Math.min(100, Math.round(arbiterSnap.speech.progress * 100)))}%`}></i>
+        </div>
       </div>
     {/if}
   </div>
@@ -341,6 +370,33 @@
     left: auto;
     right: 10px;
     justify-content: flex-end;
+    pointer-events: none;
+  }
+  .audio-btn {
+    pointer-events: auto;
+    cursor: pointer;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: nowrap;
+  }
+  .audio-btn.locked {
+    border-color: var(--amber);
+    color: var(--amber);
+    background: var(--amber-soft);
+  }
+  .audio-btn.ready {
+    border-color: var(--ok);
+    color: var(--ok);
+    background: var(--ok-soft);
+  }
+  .audio-btn:disabled {
+    cursor: default;
+    opacity: 0.9;
   }
   .badge {
     display: inline-flex;

@@ -8,12 +8,14 @@ import {
   type SnapshotCooldowns,
   type SnapshotDesired
 } from './arbiter';
+import { AvatarAudio, type AudioAdapter, type AudioGateStatus } from './audio';
 import type { AvatarTelemetry } from './telemetry';
 import {
   AvatarWireClient,
   createBrowserTransport,
   isCapabilitiesShape,
   type AvatarAck,
+  type AvatarAckAudio,
   type AvatarCommandEnvelope,
   type AvatarWireCallbacks,
   type WireStatus
@@ -43,11 +45,13 @@ export const avatar = $state({
   telemetry: null as AvatarTelemetry | null,
   log: [] as AvatarLogEntry[],
   lastAck: null as AvatarAck | null,
-  lastError: null as string | null
+  lastError: null as string | null,
+  audioStatus: 'locked' as AudioGateStatus
 });
 
 let arbiterInstance: MotionArbiter | null = null;
 let wireInstance: AvatarWireClient | null = null;
+let audioInstance: AvatarAudio | null = null;
 let refCount = 0;
 let logCounter = 0;
 let rpcId = 0;
@@ -61,6 +65,26 @@ export function isLoopbackHost(): boolean {
 
 export function getAvatarArbiter(): MotionArbiter | null {
   return arbiterInstance;
+}
+
+/**
+ * Enable audio from an explicit user gesture (click handler in stage/inspector). This is the
+ * only code path that constructs/resumes an AudioContext; before it, audioStatus stays locked
+ * and speech acks report `muted_until_user_gesture`.
+ */
+export function enableAvatarAudio(): AudioGateStatus {
+  if (!audioInstance) {
+    audioInstance = new AvatarAudio();
+  }
+  const status = audioInstance.unlockFromUserGesture();
+  avatar.audioStatus = status;
+  return status;
+}
+
+/** Local-TTS adapter slot for a future slice (S3 ships no TTS engine/network calls). */
+export function setAvatarAudioAdapter(adapter: AudioAdapter | null): void {
+  if (!audioInstance) audioInstance = new AvatarAudio();
+  audioInstance.setAdapter(adapter);
 }
 
 export function updateAvatarTelemetry(telemetry: AvatarTelemetry): void {
@@ -112,9 +136,21 @@ function buildWireCallbacks(): AvatarWireCallbacks {
       const arbiter = arbiterInstance;
       const payload = event.payload as unknown as Record<string, unknown>;
       const now = Date.now();
+      if (payload.kind === 'speech.speak' && payload.interrupt === true) {
+        audioInstance?.stopSpeech();
+      }
       const ack: ApplyAck = arbiter
         ? arbiter.applyCommand(payload, now, event.ts_ms)
         : { status: 'ignored', reason: 'unsupported_kind' };
+      if (payload.kind === 'speech.cancel' && ack.status === 'applied') {
+        audioInstance?.stopSpeech();
+      } else if (
+        payload.kind === 'motion.idle' &&
+        ack.status === 'applied' &&
+        !(arbiter?.lipSync.isBusy(Date.now()) ?? false)
+      ) {
+        audioInstance?.stopSpeech();
+      }
       const status: AvatarLogStatus =
         ack.status === 'applied' ? 'ok' : ack.status === 'rejected' ? 'error' : 'warn';
       const reasonSuffix = ack.reason ? ` (${ack.reason})` : '';
@@ -186,6 +222,18 @@ function buildWireCallbacks(): AvatarWireCallbacks {
         status: 'warn',
         detail: message
       });
+    },
+    resolveAckAudio: (event, outcome): AvatarAckAudio | null => {
+      if (event.payload.kind !== 'speech.speak') return null;
+      if (outcome.status !== 'applied') return null;
+      const payload = event.payload;
+      if (!audioInstance) return 'unavailable';
+      return audioInstance.playSpeech({
+        utteranceId: payload.utterance_id,
+        text: payload.text,
+        estimatedMs: payload.estimated_ms,
+        visemes: payload.visemes
+      });
     }
   };
 }
@@ -193,6 +241,10 @@ function buildWireCallbacks(): AvatarWireCallbacks {
 function ensureRuntime(): void {
   if (!arbiterInstance) {
     arbiterInstance = new MotionArbiter({ capabilities: CAPABILITIES });
+  }
+  if (!audioInstance) {
+    // Constructing the gate does NOT touch AudioContext (created only on user gesture).
+    audioInstance = new AvatarAudio();
   }
   if (!wireInstance) {
     try {
@@ -229,6 +281,9 @@ export function acquireAvatar(): () => void {
       wireInstance?.stop();
       wireInstance = null;
       arbiterInstance = null;
+      audioInstance?.close();
+      audioInstance = null;
+      avatar.audioStatus = 'locked';
       avatar.status = 'offline';
     }
   };

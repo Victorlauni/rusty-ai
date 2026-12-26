@@ -1,6 +1,7 @@
 // Pure pose derivation for the 2D SVG fallback stage from arbiter + procedural state.
 import type { ArbiterSnapshot } from './arbiter';
-import type { Emotion, MoodPosture } from './catalog';
+import type { Emotion, MoodPosture, Viseme } from './catalog';
+import type { LipSyncSample } from './lip-sync';
 import { clamp, smoothstep } from './math';
 import type { ProceduralPose } from './procedural';
 
@@ -40,6 +41,14 @@ const POSTURE_FEATURES: Record<MoodPosture, PostureFeatures> = {
   playful: { headTiltDeg: 5, headDY: -1, eyeBias: 0.03, smile: 0.15, browUp: 0.08 }
 };
 
+const VISEME_MOUTH_SHAPE: Record<Viseme, { open: number; width: number }> = {
+  aa: { open: 0.85, width: 1.0 },
+  ih: { open: 0.32, width: 1.22 },
+  ou: { open: 0.55, width: 0.62 },
+  ee: { open: 0.28, width: 1.35 },
+  oh: { open: 0.68, width: 0.72 }
+};
+
 export interface FallbackPose {
   headX: number;
   headY: number;
@@ -51,6 +60,7 @@ export interface FallbackPose {
   browUp: number;
   smile: number;
   mouthOpen: number;
+  mouthWidthFactor: number;
   blush: number;
   torsoY: number;
   armLeftRaise: number;
@@ -69,6 +79,7 @@ export const INITIAL_FALLBACK_POSE: FallbackPose = {
   browUp: 0,
   smile: 0,
   mouthOpen: 0,
+  mouthWidthFactor: 1,
   blush: 0,
   torsoY: 0,
   armLeftRaise: 0,
@@ -78,7 +89,8 @@ export const INITIAL_FALLBACK_POSE: FallbackPose = {
 
 export function computeFallbackPose(
   snapshot: ArbiterSnapshot,
-  procedural: ProceduralPose
+  procedural: ProceduralPose,
+  lip?: LipSyncSample
 ): FallbackPose {
   const weights = snapshot.emotion.weights;
   let smile = 0;
@@ -170,6 +182,26 @@ export function computeFallbackPose(
     }
   }
 
+  let mouthWidthFactor = 1;
+  if (lip) {
+    let bestViseme: Viseme | null = null;
+    let bestWeight = 0;
+    for (const viseme of Object.keys(lip.weights) as Viseme[]) {
+      const raw = lip.weights[viseme] ?? 0;
+      const weight = clamp(Number.isFinite(raw) ? raw : 0, 0, 1);
+      if (weight > bestWeight) {
+        bestWeight = weight;
+        bestViseme = viseme;
+      }
+    }
+    if (bestViseme && bestWeight > 0.001) {
+      const shape = VISEME_MOUTH_SHAPE[bestViseme];
+      mouthOpen = Math.max(mouthOpen, shape.open * bestWeight);
+      const blend = clamp(bestWeight / 0.6, 0, 1);
+      mouthWidthFactor = 1 + (shape.width - 1) * blend;
+    }
+  }
+
   const look = snapshot.lookAt;
   const eyeX = clamp(look.eyeYaw / 28, -1, 1) * 4.5;
   const eyeY = -(clamp(look.eyePitch, -20, 20) / 18) * 3.6 + gazeDown * 3;
@@ -195,6 +227,7 @@ export function computeFallbackPose(
     browUp: finitePose(clamp(browUp, -0.4, 1.2)),
     smile: finitePose(clamp(smile, -1.1, 1.1)),
     mouthOpen: finitePose(clamp(mouthOpen, 0, 1)),
+    mouthWidthFactor: finitePose(clamp(mouthWidthFactor, 0.6, 1.4)),
     blush: finitePose(clamp(blush, 0, 1)),
     torsoY: finitePose(procedural.breath * 1.0 + torsoYAdd),
     armLeftRaise: finitePose(clamp(armLeftRaise, 0, 140)),

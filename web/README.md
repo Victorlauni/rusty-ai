@@ -26,3 +26,10 @@ loopback-only dev drawer that posts real `tools/call` requests to `/mcp`.
 - `AvatarStage.svelte` is self-contained and can be mounted without the console layout; the wire
   client depends on the `AvatarTransport` interface so a desktop shell can swap EventSource/fetch.
 - VRM binary assets are Slice S4; until then the stage exercises the 2D fallback path.
+- Slice S3 adds the viseme timeline engine (`lip-sync.ts`: `aa/ih/ou/ee/oh` weights,
+  `estimated_ms` + 150 ms grace, interrupt handling, 120 ms mouth release, stale/invalid frame
+  safety) and the audio gate (`audio.ts`). Audio stays locked with zero `AudioContext` activity
+  until the Stage/Inspector **Enable audio** control is clicked; speech acks report
+  `muted_until_user_gesture` before the gesture and `playing`/`unavailable` after. S3 ships the
+  silent viseme timeline only (no local TTS engine/network calls); a future local-TTS adapter
+  plugs into `AudioAdapter`/`setAvatarAudioAdapter`.

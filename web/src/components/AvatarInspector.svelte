@@ -3,6 +3,7 @@
   import {
     avatar,
     clearAvatarLog,
+    enableAvatarAudio,
     isLoopbackHost,
     refreshAvatarCapabilities,
     sendDevToolCall
@@ -40,6 +41,17 @@
   const caps = $derived(avatar.capabilities);
   const snap = $derived(avatar.telemetry?.arbiter ?? null);
   const log = $derived(avatar.log);
+  const audioStatus = $derived(avatar.audioStatus);
+  const audioLabel = $derived(
+    audioStatus === 'locked' ? 'Enable audio' : audioStatus === 'ready' ? 'Audio enabled' : 'Audio unavailable'
+  );
+  const audioHint = $derived(
+    audioStatus === 'locked'
+      ? 'Locked: no AudioContext exists until this button is clicked (user gesture required). Speech acks report muted_until_user_gesture; visemes animate silently.'
+      : audioStatus === 'ready'
+        ? 'AudioContext unlocked by user gesture. No local TTS adapter is attached yet (silent viseme timeline), so speech acks report unavailable.'
+        : 'Web Audio unavailable; visemes still animate silently and speech acks report unavailable.'
+  );
   const catalogMismatch = $derived(
     avatar.capabilitiesSource === 'api' && avatar.capabilities.catalog_version !== CAPABILITIES.catalog_version
   );
@@ -170,12 +182,16 @@
           </span>
         </div>
         <div>
-          <span class="label">Idle / speech seam</span>
+          <span class="label">Idle / speech</span>
           <span class="chip">{snap.idle.posture}</span>
-          {#if snap.speech.active}
-            <span class="chip warn">speaking {snap.speech.utteranceId}</span>
+          {#if snap.speech.busy}
+            <span class="chip warn">speaking {snap.speech.utteranceId ?? '-'}</span>
+            <span class="small muted">
+              viseme {snap.speech.currentViseme ?? (snap.speech.releasing ? 'releasing' : '-')} · override
+              {snap.speech.mouthOverrideActive ? 'on' : 'off'} · {(snap.speech.remainingMs / 1000).toFixed(1)}s
+            </span>
           {:else}
-            <span class="small muted">speech idle (S3 lipsync seam)</span>
+            <span class="small muted">speech idle · viseme timeline channel ready</span>
           {/if}
         </div>
       </div>
@@ -208,6 +224,19 @@
     {:else}
       <p class="small muted">No browser ack sent yet.</p>
     {/if}
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <strong class="grow">Audio gate</strong>
+      <span class="chip {audioStatus === 'ready' ? 'ok' : audioStatus === 'unavailable' ? 'warn' : ''}">{audioStatus}</span>
+    </div>
+    <div class="row audio-row">
+      <button class="btn primary sm" type="button" onclick={enableAvatarAudio} disabled={audioStatus !== 'locked'}>
+        {audioLabel}
+      </button>
+      <span class="small muted">{audioHint}</span>
+    </div>
   </div>
 
   <div class="card">
@@ -414,6 +443,14 @@
     gap: 5px;
     flex-wrap: wrap;
     margin-top: 4px;
+  }
+  .audio-row {
+    margin-top: 6px;
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .audio-row .small {
+    flex: 1 1 180px;
   }
   .log-list {
     display: flex;

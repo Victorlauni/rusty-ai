@@ -7,7 +7,7 @@ import { MotionArbiter, type ArbiterSnapshot } from '../arbiter';
 import { CAPABILITIES, EMOTIONS, VISEMES, type Capabilities } from '../catalog';
 import { validateAvatarAsset } from '../asset-policy';
 import { computeFallbackPose } from '../fallback-pose';
-import { NULL_LIP_SYNC, type LipSyncDriver } from '../lip-sync';
+import type { LipSyncSample } from '../lip-sync';
 import { clamp, DEG, sanitizeDt, smoothstep } from '../math';
 import { ProceduralLife, type ProceduralPose } from '../procedural';
 import type { AvatarTelemetry, StageMode } from '../telemetry';
@@ -99,7 +99,6 @@ export class AvatarController {
   private readonly onTelemetry?: (telemetry: AvatarTelemetry) => void;
   private readonly now: () => number;
   private readonly procedural: ProceduralLife;
-  private readonly lipSync: LipSyncDriver = NULL_LIP_SYNC;
 
   private disposed = false;
   private started = false;
@@ -173,23 +172,24 @@ export class AvatarController {
       this.resetBonesForMixer(this.backend);
       this.backend.mixer.update(dt);
     }
-    // 2) Arbiter + look-at springs.
+    // 2) Arbiter + look-at springs + viseme timeline engine.
     this.arbiter.step(dt, now);
     const snapshot = this.arbiter.snapshot(now);
+    const lipSample = this.arbiter.lipSync.sample(now);
     this.lastSnapshot = snapshot;
     const blinkBlocked = snapshot.emotion.weights.surprised > 0.3;
     const procedural = this.procedural.step(dt, now, { blinkBlocked });
 
     if (this.backend) {
-      // 3) Apply look-at/gesture/idle bone offsets + emotion expressions + S3 lipsync seam.
-      this.applyBonesAndExpressions(this.backend, snapshot, procedural, now);
+      // 3) Apply look-at/gesture/idle bone offsets + emotion expressions + viseme weights.
+      this.applyBonesAndExpressions(this.backend, snapshot, procedural, lipSample);
       // 4) VRM update (override flags, look-at, spring bones).
       this.backend.vrm.update(dt);
       // 5) Render.
       this.backend.renderer.render(this.backend.scene, this.backend.camera);
     }
 
-    const pose = computeFallbackPose(snapshot, procedural);
+    const pose = computeFallbackPose(snapshot, procedural, lipSample);
     if (now - this.lastTelemetryAt >= 50) {
       this.lastTelemetryAt = now;
       this.onTelemetry?.({
@@ -207,15 +207,16 @@ export class AvatarController {
     if (!force && now - this.lastTelemetryAt < 50) return;
     this.lastTelemetryAt = now;
     const snapshot = this.lastSnapshot ?? this.arbiter.snapshot(now);
-    const procedural = this.procedural.step(0, now, {
+    const proced = this.procedural.step(0, now, {
       blinkBlocked: snapshot.emotion.weights.surprised > 0.3
     });
+    const lipSample = this.arbiter.lipSync.sample(now);
     this.onTelemetry?.({
       mode: this.mode,
       banner: this.banner,
       fps: Math.round(this.fps),
       arbiter: snapshot,
-      pose: computeFallbackPose(snapshot, procedural)
+      pose: computeFallbackPose(snapshot, proced, lipSample)
     });
   }
 
@@ -308,6 +309,23 @@ export class AvatarController {
       createdScene.add(vrm.scene);
 
       if (vrm.lookAt) vrm.lookAt.autoUpdate = false;
+      const expressionManager = vrm.expressionManager;
+      if (expressionManager) {
+        // VRM 1.0 override flags: visemes block other mouth expressions while weighted;
+        // catalog override flags (e.g. surprised -> block_blink) configure blink suppression.
+        const overrideFor = (value: string): 'none' | 'block' | 'blend' =>
+          value === 'block' ? 'block' : value === 'blend' ? 'blend' : 'none';
+        for (const [emotion, flag] of Object.entries(
+          this.capabilities.expressions.override_flags
+        )) {
+          const expression = expressionManager.getExpression(emotion);
+          if (expression) expression.overrideBlink = overrideFor(flag);
+        }
+        for (const viseme of VISEMES) {
+          const expression = expressionManager.getExpression(viseme);
+          if (expression) expression.overrideMouth = 'block';
+        }
+      }
 
       const mixer = new THREE.AnimationMixer(vrm.scene);
       if (gltf.animations.length > 0) {
@@ -394,7 +412,7 @@ export class AvatarController {
     backend: Backend,
     snapshot: ArbiterSnapshot,
     procedural: ProceduralPose,
-    nowMs: number
+    lipSample: LipSyncSample
   ): void {
     const { vrm, restQuats, tempEuler, tempQuat } = backend;
     const offsets = new Map<BoneName, [number, number, number]>();
@@ -501,7 +519,9 @@ export class AvatarController {
       rest.node.quaternion.multiply(tempQuat);
     }
 
-    // 3) Expressions + S3 lipsync seam (no audio/TTS in S2; viseme weights stay zero).
+    // 3) Expressions + real viseme timeline weights (S3 silent timeline; no TTS/audio).
+    // `resetValues()` every frame guarantees released/stale viseme weights and mouth override
+    // flags cannot stick after speech expiry/cancel.
     const manager = vrm.expressionManager;
     if (manager) {
       manager.resetValues();
@@ -512,9 +532,8 @@ export class AvatarController {
         if (emotion === 'neutral') continue;
         setExpr(emotion, clamp(snapshot.emotion.weights[emotion] ?? 0, 0, 1));
       }
-      const lip = this.lipSync.sample(nowMs);
       for (const viseme of VISEMES) {
-        setExpr(viseme, clamp(lip.weights[viseme] ?? 0, 0, 1));
+        setExpr(viseme, clamp(lipSample.weights[viseme] ?? 0, 0, 1));
       }
       setExpr('blink', clamp(1 - procedural.blinkOpen, 0, 1));
     }

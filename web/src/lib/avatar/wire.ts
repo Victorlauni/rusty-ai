@@ -171,6 +171,8 @@ export interface AvatarWireCallbacks {
   onStatus?: (status: WireStatus) => void;
   onTransportError?: (message: string) => void;
   onWarning?: (message: string) => void;
+  /** Optional audio-gate hook for speech.speak acks (before gesture -> muted; after -> playing/unavailable). */
+  resolveAckAudio?: (event: AvatarCommandEnvelope, outcome: ApplyAck) => AvatarAckAudio | null;
 }
 
 export type WireAckOutcome = ApplyAck;
@@ -320,25 +322,33 @@ export class AvatarWireClient {
       this.sendAck(seq, callId, { status: 'ignored', reason: 'unsupported_kind' }, null);
       return;
     }
+    const event: AvatarCommandEnvelope = {
+      v: 1,
+      seq,
+      ts_ms: finiteOr(env.ts_ms, this.nowMs()),
+      type: 'avatar_command',
+      call_id: callId,
+      payload: payload as unknown as AvatarCommandPayload
+    };
     let outcome: ApplyAck;
     try {
-      outcome = this.callbacks.onCommand({
-        v: 1,
-        seq,
-        ts_ms: finiteOr(env.ts_ms, this.nowMs()),
-        type: 'avatar_command',
-        call_id: callId,
-        payload: payload as unknown as AvatarCommandPayload
-      });
+      outcome = this.callbacks.onCommand(event);
     } catch {
       outcome = { status: 'ignored', reason: 'unsupported_kind' };
     }
     this.lastAppliedSeq = seq;
     const kind = typeof payload.kind === 'string' ? payload.kind : '';
-    const audio: AvatarAckAudio | null =
+    let audio: AvatarAckAudio | null =
       kind === 'speech.speak' && outcome.status === 'applied'
         ? 'muted_until_user_gesture'
         : null;
+    if (this.callbacks.resolveAckAudio) {
+      try {
+        audio = this.callbacks.resolveAckAudio(event, outcome) ?? null;
+      } catch {
+        /* keep default audio mode if the audio gate callback fails */
+      }
+    }
     this.sendAck(seq, callId, outcome, audio);
   }
 
