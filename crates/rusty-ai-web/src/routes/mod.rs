@@ -5,10 +5,11 @@ pub mod ops;
 use crate::error::ApiError;
 use crate::security::{host_and_csrf_middleware, security_headers_middleware, SecurityPolicy};
 use crate::state::{WebState, MAX_BODY_BYTES};
+use crate::static_files;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header;
 use axum::middleware;
-use axum::response::{Html, IntoResponse};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusty_ai_memory::probe_embedder;
@@ -30,8 +31,9 @@ const PLACEHOLDER_HTML: &str = r#"<!doctype html>
   </style>
 </head>
 <body>
-  <h1>rusty-ai — Amadeus Console API (Slice 4a)</h1>
-  <p class="muted">The localhost REST &amp; SSE backend is live. Slice 4b will swap in the full Amadeus Console frontend.</p>
+  <h1>rusty-ai — Amadeus Console API</h1>
+  <p class="muted">The localhost REST &amp; SSE backend is live, but the Amadeus Console frontend has not been built yet (no <code>web/dist/index.html</code> found).</p>
+  <p>Build it with: <code>pnpm --dir web install &amp;&amp; pnpm --dir web build</code> (or pass <code>--web-dir &lt;path&gt;</code> to <code>rusty-ai web</code>).</p>
   <div class="card">
     <strong>Endpoints</strong>
     <ul>
@@ -80,7 +82,9 @@ pub fn build_router(state: WebState) -> Router {
 
     Router::new()
         .route("/", get(handle_index))
+        .route("/assets/*path", get(static_files::handle_asset))
         .nest("/api", api)
+        .fallback(static_files::handle_fallback)
         .with_state(state)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
@@ -90,11 +94,15 @@ pub fn build_router(state: WebState) -> Router {
         .layer(middleware::from_fn(security_headers_middleware))
 }
 
-async fn handle_index() -> impl IntoResponse {
+async fn handle_index(State(state): State<WebState>) -> Response {
+    if let Some(resp) = static_files::serve_index(&state).await {
+        return resp;
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Html(PLACEHOLDER_HTML),
     )
+        .into_response()
 }
 
 async fn handle_health(State(state): State<WebState>) -> Result<impl IntoResponse, ApiError> {

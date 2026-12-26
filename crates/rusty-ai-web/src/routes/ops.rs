@@ -680,7 +680,7 @@ pub async fn handle_explore_trigger(
         reject_secrets_and_nul("topic", topic)?;
     }
 
-    let _guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
+    let guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
         ApiError::conflict(
             "action_in_progress",
             "an explore or heartbeat action is already running",
@@ -711,9 +711,12 @@ pub async fn handle_explore_trigger(
         date_override: None,
     };
 
-    // Offload explore (which performs blocking SQLite/git/embedder/file I/O) off async workers
-    // while keeping `_guard` held for the full duration of the task.
+    // Offload explore (which performs blocking SQLite/git/embedder/file I/O) off async workers.
+    // The owned guard is moved INTO the blocking closure so the concurrency slot stays held until
+    // the work actually finishes, even if the HTTP client disconnects and this handler future is
+    // dropped mid-request.
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -751,7 +754,7 @@ pub async fn handle_heartbeat_trigger(
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let _guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
+    let guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
         ApiError::conflict(
             "action_in_progress",
             "an explore or heartbeat action is already running",
@@ -789,9 +792,11 @@ pub async fn handle_heartbeat_trigger(
         now_local_hm: None,
     };
 
-    // Offload heartbeat (which performs blocking SQLite/git/embedder/precheck I/O) off async workers
-    // while keeping `_guard` held for the full duration of the task.
+    // Offload heartbeat (which performs blocking SQLite/git/embedder/precheck I/O) off async
+    // workers. The owned guard is moved INTO the blocking closure so the concurrency slot stays
+    // held until the work finishes, even if the HTTP client disconnects mid-request.
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

@@ -129,6 +129,9 @@ pub struct WebConfig {
     pub embedder_selection: EmbedderSelection,
     pub feed_urls: Vec<String>,
     pub read_roots: Vec<PathBuf>,
+    /// Built Amadeus Console directory (`web/dist`). When `<web_dir>/index.html` is missing the
+    /// server falls back to the built-in status page.
+    pub web_dir: Option<PathBuf>,
 }
 
 impl WebConfig {
@@ -186,6 +189,7 @@ impl WebConfig {
             embedder_selection,
             feed_urls,
             read_roots,
+            web_dir: Some(paths.agent_dir.join("web").join("dist")),
         })
     }
 }

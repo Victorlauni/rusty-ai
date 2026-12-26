@@ -121,6 +121,7 @@ fn make_test_config(temp: &TempDir, proxy_url: &str) -> WebConfig {
         },
         feed_urls: Vec::new(),
         read_roots: Vec::new(),
+        web_dir: None,
     }
 }
 
@@ -368,7 +369,7 @@ async fn csrf_host_headers_and_body_limit_enforced_over_http() {
     assert_eq!(idx.status(), StatusCode::OK);
     assert_security_headers(&idx);
     let html = idx.text().await.unwrap();
-    assert!(html.contains("Slice 4a"));
+    assert!(html.contains("pnpm --dir web install"));
 
     // Cross-site Origin rejected with 403 + security headers.
     let bad_origin = client
@@ -1450,5 +1451,362 @@ async fn journal_read_is_bounded_and_error_text_is_redacted() {
         .unwrap();
     assert!(!traces_text.contains(&secret));
 
+    server.shutdown().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Slice 4b: static Amadeus Console serving, confinement, and guard lifetime
+// ---------------------------------------------------------------------------
+
+fn make_web_dist(temp: &TempDir) -> std::path::PathBuf {
+    let dist = temp.path().join("agent").join("web").join("dist");
+    fs::create_dir_all(dist.join("assets")).unwrap();
+    fs::write(
+        dist.join("index.html"),
+        "<!doctype html><html><head><script type=\"module\" src=\"/assets/app-abc123.js\"></script>\
+         <link rel=\"stylesheet\" href=\"/assets/app-abc123.css\"></head><body><div id=\"app\">AMADEUS_CONSOLE</div></body></html>",
+    )
+    .unwrap();
+    fs::write(dist.join("assets").join("app-abc123.js"), "console.log('amadeus');").unwrap();
+    fs::write(dist.join("assets").join("app-abc123.css"), "body{background:#0c0e14}").unwrap();
+    fs::write(dist.join("assets").join("icon-abc.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+    fs::write(dist.join("assets").join("font-abc.woff2"), [0u8, 1, 2, 3]).unwrap();
+    fs::write(dist.join("assets").join("notes.md"), "not servable").unwrap();
+    fs::write(dist.join("favicon.svg"), "<svg xmlns=\"http://www.w3.org/2000/svg\"/>").unwrap();
+    fs::write(dist.join("manifest.json"), "{\"name\":\"amadeus\"}").unwrap();
+    dist
+}
+
+async fn send_raw_http(addr: SocketAddr, req: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(req.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    let mut resp = Vec::new();
+    stream.read_to_end(&mut resp).await.unwrap();
+    String::from_utf8_lossy(&resp).into_owned()
+}
+
+#[tokio::test]
+async fn serves_built_console_index_and_assets_with_mime_and_cache_headers() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let dist = make_web_dist(&temp);
+    let mut cfg = make_test_config(&temp, "http://127.0.0.1:1");
+    cfg.web_dir = Some(dist);
+    let server = WebServer::start(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let client = http_client();
+
+    let idx = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(idx.status(), StatusCode::OK);
+    assert_security_headers(&idx);
+    assert_eq!(
+        idx.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/html; charset=utf-8"
+    );
+    assert_eq!(idx.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+    let html = idx.text().await.unwrap();
+    assert!(html.contains("AMADEUS_CONSOLE"));
+    // CSP stays strict: external module script only, no inline script allowance.
+    assert!(CSP_POLICY.contains("script-src 'self'"));
+    assert!(!CSP_POLICY.contains("script-src 'self' 'unsafe-inline'"));
+
+    let cases = [
+        ("/assets/app-abc123.js", "text/javascript; charset=utf-8"),
+        ("/assets/app-abc123.css", "text/css; charset=utf-8"),
+        ("/assets/icon-abc.svg", "image/svg+xml"),
+        ("/assets/font-abc.woff2", "font/woff2"),
+    ];
+    for (path, mime) in cases {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        assert_security_headers(&resp);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), mime, "{path}");
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "public, max-age=31536000, immutable",
+            "{path}"
+        );
+    }
+    let js = client
+        .get(format!("{base}/assets/app-abc123.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(js, "console.log('amadeus');");
+
+    // Root-level favicon / manifest are served with revalidating cache.
+    let fav = client.get(format!("{base}/favicon.svg")).send().await.unwrap();
+    assert_eq!(fav.status(), StatusCode::OK);
+    assert_eq!(fav.headers().get(header::CONTENT_TYPE).unwrap(), "image/svg+xml");
+    assert_eq!(fav.headers().get(header::CACHE_CONTROL).unwrap(), "no-cache");
+    let man = client.get(format!("{base}/manifest.json")).send().await.unwrap();
+    assert_eq!(man.status(), StatusCode::OK);
+    assert_eq!(
+        man.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json; charset=utf-8"
+    );
+
+    // Unknown extensions and missing files are 404 and never leak content.
+    for path in ["/assets/notes.md", "/assets/missing.js", "/nope.js", "/assets", "/api/nope"] {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // API routes keep working alongside the static console.
+    let health = client.get(format!("{base}/api/health")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn static_serving_rejects_path_traversal_and_symlink_escape() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let dist = make_web_dist(&temp);
+    // Secret files outside (and next to) the web root that must never be served.
+    fs::write(temp.path().join("agent").join("web").join("SOUL.md"), "TOP_SECRET_SOUL").unwrap();
+    fs::write(dist.join("secret-outside.txt"), "placeholder").unwrap();
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("leak.js"), "LEAKED_OUTSIDE").unwrap();
+
+    let linked = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, dist.join("assets").join("escape")).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(&outside, dist.join("assets").join("escape")).is_ok()
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            false
+        }
+    };
+
+    let mut cfg = make_test_config(&temp, "http://127.0.0.1:1");
+    cfg.web_dir = Some(dist);
+    let server = WebServer::start(cfg).await.unwrap();
+    let addr = server.local_addr;
+    let port = addr.port();
+
+    let raw_paths = [
+        "/assets/../../SOUL.md",
+        "/assets/../../../memory/SOUL.md",
+        "/assets/%2e%2e/%2e%2e/SOUL.md",
+        "/assets/%2e%2e%2f%2e%2e%2fSOUL.md",
+        "/assets/..%5c..%5cSOUL.md",
+        "/assets/a%00.js",
+        "/assets/C:/Windows/win.ini",
+        "/assets//app-abc123.js",
+        "/%2e%2e/SOUL.md",
+        "/SOUL.md",
+    ];
+    for path in raw_paths {
+        let resp = send_raw_http(
+            addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+        )
+        .await;
+        let status_line = resp.lines().next().unwrap_or("");
+        assert!(
+            status_line.contains(" 403 ") || status_line.contains(" 404 ") || status_line.contains(" 400 "),
+            "{path} -> {status_line}"
+        );
+        assert!(!resp.contains("TOP_SECRET_SOUL"), "{path} leaked SOUL.md");
+    }
+
+    if linked {
+        let resp = send_raw_http(
+            addr,
+            &format!(
+                "GET /assets/escape/leak.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        let status_line = resp.lines().next().unwrap_or("");
+        assert!(
+            status_line.contains(" 403 ") || status_line.contains(" 404 "),
+            "symlink escape -> {status_line}"
+        );
+        assert!(!resp.contains("LEAKED_OUTSIDE"), "symlink escape leaked file");
+    } else {
+        eprintln!("symlink creation unavailable on this host; skipped symlink-escape assertion");
+    }
+
+    // Library-level confinement check (covers `..`, symlinks, and valid files directly).
+    let dist_dir = temp.path().join("agent").join("web").join("dist");
+    assert!(rusty_ai_web::static_files::resolve_confined(&dist_dir, "assets/app-abc123.js").is_ok());
+    assert!(rusty_ai_web::static_files::resolve_confined(&dist_dir, "../SOUL.md").is_err());
+    assert!(rusty_ai_web::static_files::resolve_confined(&dist_dir, "assets/../../SOUL.md").is_err());
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn falls_back_to_builtin_status_page_when_dist_is_absent() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let cfg_missing_dir = {
+        let mut cfg = make_test_config(&temp, "http://127.0.0.1:1");
+        cfg.web_dir = Some(temp.path().join("agent").join("web").join("dist"));
+        cfg
+    };
+    let server = WebServer::start(cfg_missing_dir).await.unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let client = http_client();
+
+    let idx = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(idx.status(), StatusCode::OK);
+    assert_eq!(idx.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+    assert_security_headers(&idx);
+    let html = idx.text().await.unwrap();
+    assert!(html.contains("pnpm --dir web install"));
+    assert!(html.contains("pnpm --dir web build"));
+    assert!(!html.to_ascii_lowercase().contains("<script"));
+
+    // Assets 404 gracefully (JSON error), API keeps working.
+    let asset = client
+        .get(format!("{base}/assets/app.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(asset.status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.get(format!("{base}/api/health")).send().await.unwrap().status(), StatusCode::OK);
+    server.shutdown().await.unwrap();
+
+    // A dist directory without index.html also falls back.
+    let temp2 = TempDir::new().unwrap();
+    init_memory_git_repo(&temp2.path().join("memory"));
+    let empty_dist = temp2.path().join("empty-dist");
+    fs::create_dir_all(empty_dist.join("assets")).unwrap();
+    let mut cfg = make_test_config(&temp2, "http://127.0.0.1:1");
+    cfg.web_dir = Some(empty_dist);
+    let server = WebServer::start(cfg).await.unwrap();
+    let html = client
+        .get(format!("http://{}/", server.local_addr))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(html.contains("pnpm --dir web build"));
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn explore_guard_stays_held_inside_spawn_blocking_after_client_disconnect() {
+    // Mock proxy whose chat endpoint stalls until released, so the explore blocking task is
+    // still running after the HTTP client has disconnected.
+    #[derive(Clone)]
+    struct StallState {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    async fn stall_chat(State(st): State<StallState>, Json(_b): Json<Value>) -> Response {
+        st.entered.notify_one();
+        st.release.notified().await;
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "released" }))).into_response()
+    }
+    let stall = StallState {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        release: Arc::new(tokio::sync::Notify::new()),
+    };
+    let mock = Router::new()
+        .route("/v1/chat/completions", post(stall_chat))
+        .with_state(stall.clone());
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock).await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    // Live (non-dry-run) explore refuses to write on main/master.
+    let co = Command::new("git")
+        .arg("-C")
+        .arg(temp.path().join("memory"))
+        .args(["checkout", "-b", "feat/explore-guard-test"])
+        .output()
+        .unwrap();
+    assert!(co.status.success(), "git checkout failed");
+    let cfg = make_test_config(&temp, &format!("http://{mock_addr}"));
+    let server = WebServer::start(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let client = http_client();
+
+    // Fire a real (non-dry-run) explore and abandon the HTTP request as soon as the blocking
+    // work has reached the upstream model call.
+    let first = {
+        let client = client.clone();
+        let url = format!("{base}/api/explore");
+        tokio::spawn(async move {
+            client
+                .post(url)
+                .json(&json!({ "no_web": true, "topic": "Rust ownership model" }))
+                .timeout(std::time::Duration::from_secs(60))
+                .send()
+                .await
+        })
+    };
+    let mut first = first;
+    tokio::select! {
+        _ = stall.entered.notified() => {}
+        early = &mut first => {
+            let resp = early.unwrap().unwrap();
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            panic!("explore finished before reaching the stalled upstream model call: {status} {body}");
+        }
+        _ = tokio::time::sleep(std::time::Duration::from_secs(20)) => {
+            panic!("explore never reached the stalled upstream model call");
+        }
+    }
+    first.abort(); // client disconnects mid-request
+    let _ = first.await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // The guard is owned by the blocking task, so both triggers still see the slot as busy.
+    let busy_explore = client
+        .post(format!("{base}/api/explore"))
+        .json(&json!({ "dry_run": true, "no_web": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_explore.status(), StatusCode::CONFLICT);
+    let busy_hb = client
+        .post(format!("{base}/api/heartbeat"))
+        .json(&json!({ "dry_run": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(busy_hb.status(), StatusCode::CONFLICT);
+
+    // Release the stalled model call; the guard frees once the blocking work completes.
+    stall.release.notify_waiters();
+    stall.release.notify_one();
+    let mut freed = false;
+    for _ in 0..100 {
+        let resp = client
+            .post(format!("{base}/api/explore"))
+            .json(&json!({ "dry_run": true, "no_web": true }))
+            .send()
+            .await
+            .unwrap();
+        if resp.status() != StatusCode::CONFLICT {
+            freed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(freed, "guard was never released after blocking work finished");
     server.shutdown().await.unwrap();
 }
