@@ -6,6 +6,7 @@ import type { VRM, VRMHumanBoneName } from '@pixiv/three-vrm';
 import { MotionArbiter, type ArbiterSnapshot } from '../arbiter';
 import { CAPABILITIES, EMOTIONS, VISEMES, type Capabilities } from '../catalog';
 import { validateAvatarAsset } from '../asset-policy';
+import { overrideBlinkForFlag } from '../expression-overrides';
 import { computeFallbackPose } from '../fallback-pose';
 import type { LipSyncSample } from '../lip-sync';
 import { clamp, DEG, sanitizeDt, smoothstep } from '../math';
@@ -311,19 +312,13 @@ export class AvatarController {
       if (vrm.lookAt) vrm.lookAt.autoUpdate = false;
       const expressionManager = vrm.expressionManager;
       if (expressionManager) {
-        // VRM 1.0 override flags: visemes block other mouth expressions while weighted;
-        // catalog override flags (e.g. surprised -> block_blink) configure blink suppression.
-        const overrideFor = (value: string): 'none' | 'block' | 'blend' =>
-          value === 'block' ? 'block' : value === 'blend' ? 'blend' : 'none';
+        // VRM 1.0 override flags: catalog flags (e.g. surprised -> block_blink) configure
+        // blink suppression; viseme overrideMouth is toggled per speech in the frame loop.
         for (const [emotion, flag] of Object.entries(
           this.capabilities.expressions.override_flags
         )) {
           const expression = expressionManager.getExpression(emotion);
-          if (expression) expression.overrideBlink = overrideFor(flag);
-        }
-        for (const viseme of VISEMES) {
-          const expression = expressionManager.getExpression(viseme);
-          if (expression) expression.overrideMouth = 'block';
+          if (expression) expression.overrideBlink = overrideBlinkForFlag(flag);
         }
       }
 
@@ -532,8 +527,15 @@ export class AvatarController {
         if (emotion === 'neutral') continue;
         setExpr(emotion, clamp(snapshot.emotion.weights[emotion] ?? 0, 0, 1));
       }
+      const mouthOverrideActive = lipSample.busy || lipSample.releasing;
       for (const viseme of VISEMES) {
-        setExpr(viseme, clamp(lipSample.weights[viseme] ?? 0, 0, 1));
+        const expression = manager.getExpression(viseme);
+        if (expression) {
+          // overrideMouth=block only while speech (including release/grace) is active; cleared
+          // on expiry so emotion mouth shapes are no longer suppressed.
+          expression.overrideMouth = mouthOverrideActive ? 'block' : 'none';
+          manager.setValue(viseme, clamp(lipSample.weights[viseme] ?? 0, 0, 1));
+        }
       }
       setExpr('blink', clamp(1 - procedural.blinkOpen, 0, 1));
     }

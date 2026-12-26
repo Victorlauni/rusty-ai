@@ -66,9 +66,7 @@ interface ActiveSpeech {
   visemes: SpeechTimelineEntry[];
   estimatedMs: number;
   effectivePriority: number;
-  interrupt: boolean;
   startedAtMs: number;
-  releaseEndMs: number;
   windowEndMs: number;
 }
 
@@ -93,7 +91,7 @@ function emptySample(): LipSyncSample {
 
 function sanitizeEstimatedMs(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
-    ? clamp(Math.round(value), 1, 60000)
+    ? clamp(Math.round(value), 1, 8000)
     : 1000;
 }
 
@@ -104,8 +102,10 @@ export function sanitizeSpeechTimeline(
 ): SpeechTimelineEntry[] {
   if (!Array.isArray(raw)) return [];
   const entries: SpeechTimelineEntry[] = [];
+  let scanned = 0;
   for (const item of raw) {
-    if (entries.length >= MAX_LIP_SYNC_ENTRIES) break;
+    if (entries.length >= MAX_LIP_SYNC_ENTRIES || scanned >= MAX_LIP_SYNC_ENTRIES * 4) break;
+    scanned += 1;
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const rec = item as Record<string, unknown>;
     const t = rec.t_ms;
@@ -158,10 +158,6 @@ export class LipSyncEngine implements LipSyncDriver {
     return this.current?.effectivePriority ?? 0;
   }
 
-  get graceMs(): number {
-    return LIP_SYNC_GRACE_MS;
-  }
-
   private touchNow(nowMs: number): number {
     const safe = sanitizeNow(nowMs, this.lastNowMs);
     const now = Math.max(safe, this.lastNowMs);
@@ -205,9 +201,7 @@ export class LipSyncEngine implements LipSyncDriver {
       visemes,
       estimatedMs,
       effectivePriority,
-      interrupt: request.interrupt === true,
       startedAtMs: now,
-      releaseEndMs: now + estimatedMs + LIP_SYNC_RELEASE_MS,
       windowEndMs: now + estimatedMs + LIP_SYNC_GRACE_MS
     };
     return { accepted: true, interrupted };

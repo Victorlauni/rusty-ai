@@ -72,9 +72,17 @@ export function getAvatarArbiter(): MotionArbiter | null {
  * only code path that constructs/resumes an AudioContext; before it, audioStatus stays locked
  * and speech acks report `muted_until_user_gesture`.
  */
+function createAudioGate(): AvatarAudio {
+  return new AvatarAudio({
+    onStatusChange: (status) => {
+      avatar.audioStatus = status;
+    }
+  });
+}
+
 export function enableAvatarAudio(): AudioGateStatus {
   if (!audioInstance) {
-    audioInstance = new AvatarAudio();
+    audioInstance = createAudioGate();
   }
   const status = audioInstance.unlockFromUserGesture();
   avatar.audioStatus = status;
@@ -83,7 +91,7 @@ export function enableAvatarAudio(): AudioGateStatus {
 
 /** Local-TTS adapter slot for a future slice (S3 ships no TTS engine/network calls). */
 export function setAvatarAudioAdapter(adapter: AudioAdapter | null): void {
-  if (!audioInstance) audioInstance = new AvatarAudio();
+  if (!audioInstance) audioInstance = createAudioGate();
   audioInstance.setAdapter(adapter);
 }
 
@@ -244,7 +252,7 @@ function ensureRuntime(): void {
   }
   if (!audioInstance) {
     // Constructing the gate does NOT touch AudioContext (created only on user gesture).
-    audioInstance = new AvatarAudio();
+    audioInstance = createAudioGate();
   }
   if (!wireInstance) {
     try {

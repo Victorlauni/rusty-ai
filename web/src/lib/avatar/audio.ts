@@ -31,6 +31,8 @@ export interface AvatarAudioOptions {
   /** Called ONLY from `unlockFromUserGesture()` (never at construction/speak time). */
   createContext?: () => AudioContextLike | null;
   adapter?: AudioAdapter | null;
+  /** Optional status callback (e.g. async resume rejection flips ready -> unavailable). */
+  onStatusChange?: (status: AudioGateStatus) => void;
 }
 
 function defaultCreateContext(): AudioContextLike | null {
@@ -44,6 +46,7 @@ function defaultCreateContext(): AudioContextLike | null {
 
 export class AvatarAudio {
   private readonly createContext: () => AudioContextLike | null;
+  private readonly onStatusChange?: (status: AudioGateStatus) => void;
   private adapter: AudioAdapter | null;
   private context: AudioContextLike | null = null;
   private status: AudioGateStatus = 'locked';
@@ -52,7 +55,30 @@ export class AvatarAudio {
 
   constructor(options: AvatarAudioOptions = {}) {
     this.createContext = options.createContext ?? defaultCreateContext;
+    this.onStatusChange = options.onStatusChange;
     this.adapter = options.adapter ?? null;
+  }
+
+  private setStatus(status: AudioGateStatus): AudioGateStatus {
+    if (this.status !== status) {
+      this.status = status;
+      this.onStatusChange?.(status);
+    }
+    return this.status;
+  }
+
+  private closeContextSafely(ctx: AudioContextLike | null): void {
+    if (!ctx) return;
+    try {
+      const result = ctx.close?.();
+      if (result && typeof (result as Promise<void>).catch === 'function') {
+        (result as Promise<void>).catch(() => {
+          /* ignore async close rejection */
+        });
+      }
+    } catch {
+      /* ignore close errors */
+    }
   }
 
   get gateStatus(): AudioGateStatus {
@@ -94,7 +120,7 @@ export class AvatarAudio {
     if (!ctx) {
       this.context = null;
       this.unlocked = false;
-      this.status = 'unavailable';
+      this.setStatus('unavailable');
       return this.status;
     }
     try {
@@ -102,25 +128,23 @@ export class AvatarAudio {
       if (resumed && typeof (resumed as Promise<void>).then === 'function') {
         (resumed as Promise<void>).catch(() => {
           if (this.context === ctx) {
+            this.context = null;
             this.unlocked = false;
-            this.status = 'unavailable';
+            this.closeContextSafely(ctx);
+            this.setStatus('unavailable');
           }
         });
       }
     } catch {
-      try {
-        void ctx.close?.();
-      } catch {
-        /* ignore close errors */
-      }
+      this.closeContextSafely(ctx);
       this.context = null;
       this.unlocked = false;
-      this.status = 'unavailable';
+      this.setStatus('unavailable');
       return this.status;
     }
     this.context = ctx;
     this.unlocked = true;
-    this.status = 'ready';
+    this.setStatus('ready');
     return this.status;
   }
 
@@ -151,15 +175,11 @@ export class AvatarAudio {
 
   close(): void {
     this.stopSpeech();
-    try {
-      void this.context?.close?.();
-    } catch {
-      /* ignore close errors */
-    }
+    this.closeContextSafely(this.context);
     this.context = null;
     this.unlocked = false;
     this.gestureAttempted = false;
-    this.status = 'locked';
+    this.setStatus('locked');
   }
 }
 

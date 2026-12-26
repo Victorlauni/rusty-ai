@@ -7,6 +7,7 @@ import {
   LIP_SYNC_RELEASE_MS,
   LipSyncEngine,
   NULL_LIP_SYNC,
+  sanitizeSpeechTimeline,
   zeroVisemeWeights,
   type LipSyncSample,
   type SpeechTimelineEntry
@@ -346,6 +347,35 @@ describe('lip-sync channel seam (S3)', () => {
     });
     expect(noAdapter.playSpeech(request)).toBe('unavailable');
 
+    // Async resume rejection (autoplay blocked) flips status to unavailable, closes the
+    // context, and notifies the status callback without unhandled rejections.
+    const rejectionStatuses: string[] = [];
+    let rejectedContextClosed = false;
+    const rejecting = new AvatarAudio({
+      createContext: () => ({
+        resume: () => Promise.reject(new Error('blocked')),
+        close: () => {
+          rejectedContextClosed = true;
+        }
+      }),
+      adapter: {
+        available: true,
+        play() {
+          throw new Error('must not play while suspended');
+        },
+        stop() {}
+      },
+      onStatusChange: (status) => rejectionStatuses.push(status)
+    });
+    expect(rejecting.unlockFromUserGesture()).toBe('ready');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(rejecting.gateStatus).toBe('unavailable');
+    expect(rejecting.isUnlocked).toBe(false);
+    expect(rejecting.playSpeech(request)).toBe('unavailable');
+    expect(rejectedContextClosed).toBe(true);
+    expect(rejectionStatuses).toContain('ready');
+    expect(rejectionStatuses.at(-1)).toBe('unavailable');
+
     // Wire integration: speech.speak acks carry the gate mode and never play before gesture.
     const transport = new FakeAckTransport();
     const gateForWire = new AvatarAudio({
@@ -509,6 +539,45 @@ describe('lip-sync channel seam (S3)', () => {
       fresh.start({ utteranceId: 'next', visemes: SAMPLE_TIMELINE, estimatedMs: 600 }, 6000)
         .accepted
     ).toBe(true);
+
+    // Live stale frame (backwards timestamp while speech is still active) must not move the
+    // viseme timeline backwards (monotonic sample clock guard).
+    const liveStale = new LipSyncEngine();
+    liveStale.start(
+      {
+        utteranceId: 'live-stale',
+        visemes: [
+          { t_ms: 0, viseme: 'aa', weight: 1 },
+          { t_ms: 200, viseme: 'ih', weight: 0.8 }
+        ],
+        estimatedMs: 600
+      },
+      1000
+    );
+    const later = liveStale.sample(1300);
+    expect(later.currentViseme).toBe('ih');
+    expect(later.weights.ih).toBeCloseTo(0.8, 5);
+    const staleBackwards = liveStale.sample(1100);
+    assertFiniteSample(staleBackwards);
+    expect(staleBackwards.currentViseme).toBe('ih');
+    expect(staleBackwards.weights.ih).toBeCloseTo(0.8, 5);
+    expect(staleBackwards.weights.aa).toBe(0);
+
+    // Timeline sanitization sorts out-of-order entries and caps at 512 entries.
+    const many: Array<{ t_ms: number; viseme: string; weight: number }> = [];
+    for (let i = 599; i >= 0; i -= 1) many.push({ t_ms: i, viseme: 'aa', weight: 1 });
+    const sanitized = sanitizeSpeechTimeline(many, 8000);
+    expect(sanitized).toHaveLength(512);
+    // First 512 raw entries were 599..88; sorting yields 88..599.
+    expect(sanitized[0]?.t_ms).toBe(88);
+    expect(sanitized[sanitized.length - 1]?.t_ms).toBe(599);
+    for (let i = 1; i < sanitized.length; i += 1) {
+      expect(sanitized[i]!.t_ms).toBeGreaterThanOrEqual(sanitized[i - 1]!.t_ms);
+    }
+    // Entries beyond the estimated window are dropped.
+    expect(
+      sanitizeSpeechTimeline([{ t_ms: 2000, viseme: 'oh', weight: 1 }], 500)
+    ).toHaveLength(0);
   });
 });
 
