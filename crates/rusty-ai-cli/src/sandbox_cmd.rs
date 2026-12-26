@@ -1,8 +1,6 @@
 use anyhow::{bail, Context};
 use clap::{Args, Subcommand};
-use rusty_ai_sandbox::{
-    run_check, run_sandboxed, SandboxConfig, SandboxProfile,
-};
+use rusty_ai_sandbox::{run_check, run_sandboxed, SandboxConfig, SandboxProfile};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -124,7 +122,10 @@ async fn run_check_cmd(args: CheckArgs) -> anyhow::Result<bool> {
             report.network_unreachable
         );
         println!("offline_ready: {}", report.offline_ready);
-        println!("egress_ready: {} ({})", report.egress_ready, report.egress_note);
+        println!(
+            "egress_ready: {} ({})",
+            report.egress_ready, report.egress_note
+        );
         for err in &report.errors {
             eprintln!("error: {err}");
         }
