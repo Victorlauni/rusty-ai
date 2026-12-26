@@ -142,7 +142,7 @@ export class ProceduralLife {
   private startBlink(now: number, isDouble: boolean): void {
     this.blinkActive = true;
     this.blinkStartMs = now;
-    this.blinkDurationMs = isDouble ? 120 : 120 + this.rng() * 45;
+    this.blinkDurationMs = isDouble ? 120 : 120 + this.rng() * 40;
     this.blinkPendingDouble = isDouble ? false : this.rng() < 0.08;
     this.blinkCount += 1;
     this.starts.push(now);

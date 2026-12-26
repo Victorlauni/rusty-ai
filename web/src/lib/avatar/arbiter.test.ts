@@ -218,3 +218,87 @@ describe('MotionArbiter (AC4)', () => {
     assertFiniteSnapshot(bad.snapshot(3000));
   });
 });
+
+
+describe('MotionArbiter replay, speech seam and snapshot reconciliation', () => {
+  it('ac4_speech_interrupt_replay_window_and_snapshot_reconcile', () => {
+    // Interrupt speech cancels gestures below priority 90 but preserves priority >= 90.
+    const keep = new MotionArbiter();
+    expect(keep.applyGesture('celebrate', 100, 4000, 1900, 1000).status).toBe('applied');
+    expect(keep.applySpeech('utt-keep', 1000, true, 90, 1000).status).toBe('applied');
+    expect(keep.snapshot(1000).gesture?.name).toBe('celebrate');
+    expect(keep.snapshot(1000).speech.active).toBe(true);
+
+    const cancelled = new MotionArbiter();
+    expect(cancelled.applyGesture('wave', 50, 4000, 1700, 1000).status).toBe('applied');
+    expect(cancelled.applySpeech('utt-cancel', 1000, true, 90, 1000).status).toBe('applied');
+    expect(cancelled.snapshot(1000).gesture).toBeNull();
+    cancelled.step(0.016, 2001);
+    expect(cancelled.snapshot(2001).speech.active).toBe(false);
+
+    // Replay uses ts_ms delta: expires_at=2000, ts=1000, received at 1600 => 400 ms remaining.
+    const replay = new MotionArbiter();
+    const gesturePayload = {
+      kind: 'motion.gesture',
+      gesture: 'wave',
+      priority: 50,
+      cooldown_ms: 4000,
+      expires_at_ms: 2000
+    };
+    expect(replay.applyCommand(gesturePayload, 1600, 1000).status).toBe('applied');
+    const replaySnap = replay.snapshot(1600);
+    expect(replaySnap.gesture?.durationMs).toBeCloseTo(400, 6);
+    expect(replaySnap.gesture?.remainingMs).toBeCloseTo(400, 6);
+    replay.step(0.016, 2001);
+    expect(replay.snapshot(2001).gesture).toBeNull();
+
+    const expired = new MotionArbiter();
+    expect(expired.applyCommand(gesturePayload, 2001, 1000)).toEqual({ status: 'expired' });
+    expect(expired.snapshot(2001).gesture).toBeNull();
+
+    const lookReplay = new MotionArbiter();
+    const lookPayload = {
+      kind: 'motion.look_at',
+      target: 'left',
+      duration_ms: 2000,
+      effective_priority: 20,
+      expires_at_ms: 3000
+    };
+    expect(lookReplay.applyCommand(lookPayload, 2500, 1000).status).toBe('applied');
+    // Remaining window is 500 ms, so the local until timestamp is 2500 + 500 = 3000.
+    expect(lookReplay.snapshot(2500).lookAt.untilMs).toBe(3000);
+    lookReplay.step(0.016, 3001);
+    expect(lookReplay.snapshot(3001).lookAt.target).toBe('camera');
+
+    // Snapshot reconcile updates non-transient desired state + cooldowns, never transients.
+    const reconciled = new MotionArbiter();
+    reconciled.applyGesture('wave', 50, 4000, 1700, 1000);
+    reconciled.reconcileSnapshot(
+      {
+        idle: { mood_posture: 'curious' },
+        emotion: { emotion: 'sad', intensity: 0.5, hold_sec: 2 },
+        look_at: { target: 'left', duration_sec: 3 }
+      },
+      { emotions: { happy: 5000 }, gestures: { wave: 9000 } },
+      1000
+    );
+    const snap = reconciled.snapshot(1000);
+    expect(snap.idle.posture).toBe('curious');
+    expect(snap.emotion.name).toBe('sad');
+    expect(snap.emotion.targetIntensity).toBe(0.5);
+    expect(snap.lookAt.target).toBe('left');
+    expect(snap.gesture?.name).toBe('wave');
+    expect(snap.cooldowns.emotions.happy).toBe(5000);
+    expect(snap.cooldowns.gestures.wave).toBe(9000);
+
+    // Priority suppression is resolved before cooldown when both would suppress.
+    const precedence = new MotionArbiter();
+    expect(precedence.applyGesture('nod', 50, 2000, 1100, 1000).status).toBe('applied');
+    precedence.step(0.016, 2200); // nod expired, but its cooldown lasts until 3000
+    expect(precedence.applyGesture('wave', 90, 4000, 1700, 2200).status).toBe('applied');
+    expect(precedence.applyGesture('nod', 20, 2000, 1100, 2300)).toEqual({
+      status: 'suppressed',
+      reason: 'lower_priority'
+    });
+  });
+});

@@ -33,6 +33,7 @@ interface Backend {
   restQuats: Map<BoneName, { quat: import('three').Quaternion; node: Object3D }>;
   tempEuler: import('three').Euler;
   tempQuat: import('three').Quaternion;
+  vrmUtils: typeof import('@pixiv/three-vrm')['VRMUtils'];
 }
 
 type BoneName =
@@ -111,6 +112,7 @@ export class AvatarController {
   private fps = 0;
   private resizeObserver: ResizeObserver | null = null;
   private lastSnapshot: ArbiterSnapshot | null = null;
+  private abortController: AbortController | null = null;
 
   constructor(options: AvatarControllerOptions) {
     this.canvas = options.canvas;
@@ -144,6 +146,8 @@ export class AvatarController {
       window.removeEventListener('resize', this.resize);
     }
     this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.abortController?.abort();
+    this.abortController = null;
     this.disposeBackend();
   }
 
@@ -163,8 +167,12 @@ export class AvatarController {
     }
     const now = this.now();
 
-    // 1) AnimationMixer (idle/gesture clips when present).
-    if (this.backend) this.backend.mixer.update(dt);
+    // 1) AnimationMixer (idle/gesture clips when present). Reset normalized bones to the
+    // captured rest pose first so mixer tracks are applied as the per-frame base pose.
+    if (this.backend) {
+      this.resetBonesForMixer(this.backend);
+      this.backend.mixer.update(dt);
+    }
     // 2) Arbiter + look-at springs.
     this.arbiter.step(dt, now);
     const snapshot = this.arbiter.snapshot(now);
@@ -232,12 +240,14 @@ export class AvatarController {
     let renderer: WebGLRenderer | null = null;
     let scene: Scene | null = null;
     let loadedRoot: Object3D | null = null;
+    let vrmUtils: typeof import('@pixiv/three-vrm')['VRMUtils'] | null = null;
 
     try {
       const THREE = await import('three');
       const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
       const { VRMLoaderPlugin, VRMUtils } = await import('@pixiv/three-vrm');
       const { VRMAnimationLoaderPlugin } = await import('@pixiv/three-vrm-animation');
+      vrmUtils = VRMUtils;
       if (this.disposed) return;
 
       renderer = new THREE.WebGLRenderer({
@@ -269,10 +279,22 @@ export class AvatarController {
       const loader = new GLTFLoader();
       loader.register((parser) => new VRMLoaderPlugin(parser));
       loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
-      const gltf = await loader.loadAsync(asset.path);
+      // Fetch with an AbortController so unmount cancels any in-flight VRM download.
+      const abortController = new AbortController();
+      this.abortController = abortController;
+      const response = await fetch(asset.path, { signal: abortController.signal, cache: 'no-store' });
+      if (!response.ok) throw new Error(`asset HTTP ${response.status}`);
+      const buffer = await response.arrayBuffer();
+      this.abortController = null;
+      if (this.disposed) {
+        createdRenderer.dispose();
+        return;
+      }
+      const basePath = asset.path.slice(0, asset.path.lastIndexOf('/') + 1);
+      const gltf = await loader.parseAsync(buffer, basePath);
       loadedRoot = gltf.scene;
       if (this.disposed) {
-        disposeObject(gltf.scene);
+        VRMUtils.deepDispose(gltf.scene);
         createdRenderer.dispose();
         return;
       }
@@ -308,7 +330,8 @@ export class AvatarController {
         mixer,
         restQuats,
         tempEuler: new THREE.Euler(),
-        tempQuat: new THREE.Quaternion()
+        tempQuat: new THREE.Quaternion(),
+        vrmUtils: VRMUtils
       };
       renderer = null;
       scene = null;
@@ -327,12 +350,26 @@ export class AvatarController {
       this.resize();
       this.emitTelemetry(true);
     } catch (err) {
-      if (loadedRoot) disposeObject(loadedRoot);
-      if (scene) scene.traverse((object) => disposeObject(object));
+      if (loadedRoot) {
+        if (vrmUtils) vrmUtils.deepDispose(loadedRoot);
+        else disposeObject(loadedRoot);
+      }
+      if (scene) {
+        scene.traverse((object) => disposeObject(object));
+        scene.clear();
+      }
       renderer?.dispose();
+      this.abortController = null;
       if (this.disposed) return;
       onStageWarning('3D avatar unavailable; using 2D fallback', err);
       this.setFallback('3D asset unavailable - using 2D fallback');
+    }
+  }
+
+  /** Restore normalized humanoid bones to the rest quaternions before mixer tracks apply. */
+  private resetBonesForMixer(backend: Backend): void {
+    for (const { node, quat } of backend.restQuats.values()) {
+      node.quaternion.copy(quat);
     }
   }
 
@@ -455,13 +492,13 @@ export class AvatarController {
       }
     }
 
-    // Apply accumulated offsets relative to captured rest rotations.
+    // Apply accumulated offsets on top of the current post-mixer base pose.
     for (const [name, offset] of offsets) {
       const rest = restQuats.get(name);
       if (!rest) continue;
       tempEuler.set(offset[0], offset[1], offset[2], 'XYZ');
       tempQuat.setFromEuler(tempEuler);
-      rest.node.quaternion.copy(rest.quat).multiply(tempQuat);
+      rest.node.quaternion.multiply(tempQuat);
     }
 
     // 3) Expressions + S3 lipsync seam (no audio/TTS in S2; viseme weights stay zero).
@@ -495,7 +532,8 @@ export class AvatarController {
     if (!backend) return;
     try {
       backend.mixer.stopAllAction();
-      backend.vrm.scene.traverse((object) => disposeObject(object));
+      backend.mixer.uncacheRoot(backend.vrm.scene);
+      backend.vrmUtils.deepDispose(backend.vrm.scene);
       backend.scene.clear();
       backend.renderer.dispose();
     } catch (err) {

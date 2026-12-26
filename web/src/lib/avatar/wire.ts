@@ -170,6 +170,7 @@ export interface AvatarWireCallbacks {
   onAck?: (ack: AvatarAck) => void;
   onStatus?: (status: WireStatus) => void;
   onTransportError?: (message: string) => void;
+  onWarning?: (message: string) => void;
 }
 
 export type WireAckOutcome = ApplyAck;
@@ -243,7 +244,11 @@ export class AvatarWireClient {
       return;
     }
     const env = asRecord(parsed);
-    if (!env || env.v !== ENVELOPE_VERSION) return;
+    if (!env) return;
+    if (env.v !== ENVELOPE_VERSION) {
+      this.callbacks.onWarning?.(`unsupported envelope version ${String(env.v)}`);
+      return;
+    }
     const type = env.type;
     if (type === 'avatar_ping') return;
     if (type === 'avatar_snapshot') {
@@ -452,7 +457,25 @@ export function createBrowserTransport(options: BrowserTransportOptions = {}): A
   };
 }
 
-/** Validate the `/api/avatar/capabilities` payload enough to trust its shape, else bundled. */
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === 'string');
+}
+
+function hasNumbers(obj: Record<string, unknown> | null, keys: readonly string[]): boolean {
+  if (!obj) return false;
+  return keys.every((key) => typeof obj[key] === 'number' && Number.isFinite(obj[key]));
+}
+
+function hasCooldownMap(
+  value: unknown,
+  keys: readonly string[]
+): boolean {
+  const map = asRecord(value);
+  if (!map) return false;
+  return keys.every((key) => typeof map[key] === 'number' && Number.isFinite(map[key]));
+}
+
+/** Validate the `/api/avatar/capabilities` payload deeply enough for the inspector to render. */
 export function isCapabilitiesShape(value: unknown): boolean {
   const obj = asRecord(value);
   if (!obj) return false;
@@ -461,13 +484,53 @@ export function isCapabilitiesShape(value: unknown): boolean {
   const lookAt = asRecord(obj.look_at);
   const speak = asRecord(obj.speak);
   const idle = asRecord(obj.idle);
-  return Boolean(
-    typeof obj.catalog_version === 'string' &&
-      Array.isArray(expressions?.emotions) &&
-      Array.isArray(gestures?.clips) &&
-      Array.isArray(lookAt?.targets) &&
-      Array.isArray(speak?.visemes) &&
-      Array.isArray(idle?.mood_postures)
-  );
+  const limits = asRecord(obj.limits);
+  const model = asRecord(obj.model);
+  if (
+    !expressions ||
+    !gestures ||
+    !lookAt ||
+    !speak ||
+    !idle ||
+    !limits ||
+    !model ||
+    typeof obj.catalog_version !== 'string' ||
+    !isStringArray(expressions.emotions) ||
+    !isStringArray(gestures.clips) ||
+    !isStringArray(lookAt.targets) ||
+    !isStringArray(speak.visemes) ||
+    !isStringArray(idle.mood_postures)
+  ) {
+    return false;
+  }
+  if (
+    !hasCooldownMap(expressions.cooldown_ms, expressions.emotions) ||
+    !hasCooldownMap(gestures.cooldown_ms, gestures.clips) ||
+    typeof expressions.default_intensity !== 'number' ||
+    typeof expressions.attack_k !== 'number' ||
+    typeof expressions.release_k !== 'number' ||
+    typeof gestures.default_priority !== 'number' ||
+    typeof gestures.variants_per_clip !== 'number' ||
+    !hasNumbers(limits, [
+      'tool_calls_per_sec',
+      'bus_ring_events',
+      'max_ack_bytes',
+      'max_static_model_bytes'
+    ]) ||
+    typeof model.allowed_asset_prefix !== 'string' ||
+    typeof model.default_asset !== 'string' ||
+    typeof speak.max_text_bytes !== 'number' ||
+    typeof speak.priority !== 'number' ||
+    typeof idle.breath_hz !== 'number'
+  ) {
+    return false;
+  }
+  const targetDegrees = asRecord(lookAt.target_degrees);
+  if (!targetDegrees) return false;
+  for (const target of lookAt.targets) {
+    const deg = asRecord(targetDegrees[target]);
+    if (!deg || typeof deg.yaw !== 'number' || typeof deg.pitch !== 'number') return false;
+  }
+  return true;
 }
 

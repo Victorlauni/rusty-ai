@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { ApplyAck } from './arbiter';
+import { CAPABILITIES } from './catalog';
 import {
   AvatarWireClient,
+  isCapabilitiesShape,
   type AvatarAck,
   type AvatarCommandEnvelope,
   type AvatarSnapshotPayload,
@@ -84,6 +86,7 @@ function setup(commandAck: (event: AvatarCommandEnvelope) => ApplyAck = () => ({
   const snapshots: AvatarSnapshotPayload[] = [];
   const acks: AvatarAck[] = [];
   const errors: string[] = [];
+  const warnings: string[] = [];
   const statuses: WireStatus[] = [];
   const wire = new AvatarWireClient(
     transport,
@@ -95,12 +98,13 @@ function setup(commandAck: (event: AvatarCommandEnvelope) => ApplyAck = () => ({
       onSnapshot: (payload) => snapshots.push(payload),
       onAck: (ack) => acks.push(ack),
       onStatus: (status) => statuses.push(status),
-      onTransportError: (message) => errors.push(message)
+      onTransportError: (message) => errors.push(message),
+      onWarning: (message) => warnings.push(message)
     },
     () => 5000
   );
   wire.start();
-  return { wire, transport, commands, snapshots, acks, errors, statuses };
+  return { wire, transport, commands, snapshots, acks, errors, warnings, statuses };
 }
 
 describe('AvatarWireClient', () => {
@@ -198,6 +202,7 @@ describe('AvatarWireClient', () => {
     expect(env.commands).toHaveLength(3);
     expect(env.transport.acks).toHaveLength(before);
     expect(env.errors.length).toBe(1);
+    expect(env.warnings.some((w) => w.includes('envelope version'))).toBe(true);
 
     env.wire.stop();
     expect(env.transport.closed).toBe(true);
@@ -280,5 +285,27 @@ describe('AvatarWireClient', () => {
       status: 'ignored',
       reason: 'unsupported_kind'
     });
+  });
+});
+
+
+describe('capabilities shape validation', () => {
+  it('accepts the golden capabilities and rejects incomplete payloads', () => {
+    expect(isCapabilitiesShape(CAPABILITIES)).toBe(true);
+    expect(isCapabilitiesShape(null)).toBe(false);
+    expect(isCapabilitiesShape({ ...CAPABILITIES, limits: {} })).toBe(false);
+    expect(
+      isCapabilitiesShape({
+        ...CAPABILITIES,
+        expressions: { ...CAPABILITIES.expressions, cooldown_ms: {} }
+      })
+    ).toBe(false);
+    expect(
+      isCapabilitiesShape({
+        ...CAPABILITIES,
+        look_at: { ...CAPABILITIES.look_at, target_degrees: {} }
+      })
+    ).toBe(false);
+    expect(isCapabilitiesShape({ ...CAPABILITIES, gestures: { ...CAPABILITIES.gestures, clips: 7 } })).toBe(false);
   });
 });

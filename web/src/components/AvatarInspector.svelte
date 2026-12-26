@@ -7,6 +7,7 @@
     refreshAvatarCapabilities,
     sendDevToolCall
   } from '../lib/avatar/avatar.svelte';
+  import { CAPABILITIES } from '../lib/avatar/catalog';
   import type { Emotion, Gesture, LookTarget, MoodPosture } from '../lib/avatar/catalog';
 
   type DevTool = 'express_emotion' | 'play_gesture' | 'look_at' | 'speak' | 'idle';
@@ -39,6 +40,9 @@
   const caps = $derived(avatar.capabilities);
   const snap = $derived(avatar.telemetry?.arbiter ?? null);
   const log = $derived(avatar.log);
+  const catalogMismatch = $derived(
+    avatar.capabilitiesSource === 'api' && avatar.capabilities.catalog_version !== CAPABILITIES.catalog_version
+  );
 
   onMount(() => {
     devAllowed = isLoopbackHost();
@@ -117,6 +121,12 @@
   {#if avatar.capabilitiesError}
     <div class="alert warn" role="status">
       Capabilities API unavailable ({avatar.capabilitiesError}); using bundled catalog.
+    </div>
+  {/if}
+  {#if catalogMismatch}
+    <div class="alert warn" role="status">
+      Server catalog {avatar.capabilities.catalog_version} differs from bundled motion engine&apos;s
+      {CAPABILITIES.catalog_version}; animation math uses the bundled catalog.
     </div>
   {/if}
   {#if avatar.lastError}

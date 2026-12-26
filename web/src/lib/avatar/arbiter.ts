@@ -220,15 +220,30 @@ export class MotionArbiter {
     const ts = sanitizeNow(tsMs, now);
     const kind = typeof payload.kind === 'string' ? payload.kind : '';
     const expiresAt = finiteOr(payload.expires_at_ms, Number.NaN);
-    const isExpired = Number.isFinite(expiresAt) && expiresAt <= now;
+    const hasExpiry = Number.isFinite(expiresAt);
+    // Convert server expires_at_ms to a remaining window using receipt time and ts_ms delta
+    // (spec §6.2): age = now - ts_ms, remaining = clamp((expires_at_ms - ts_ms) - age, 0, 30000).
+    const ageMs = hasExpiry ? Math.max(0, now - ts) : 0;
+    const totalMs = hasExpiry ? expiresAt - ts : Number.POSITIVE_INFINITY;
+    const remainingMs = hasExpiry ? clamp(totalMs - ageMs, 0, 30000) : undefined;
+    const isExpired = hasExpiry && (remainingMs === undefined || remainingMs <= 0);
 
     switch (kind) {
       case 'motion.express': {
         if (isExpired) return { status: 'expired' };
+        let holdMs: number | undefined;
+        if (typeof payload.hold_ms === 'number' && Number.isFinite(payload.hold_ms)) {
+          holdMs =
+            remainingMs !== undefined
+              ? Math.min(Math.max(0, payload.hold_ms), remainingMs)
+              : payload.hold_ms;
+        } else if (remainingMs !== undefined) {
+          holdMs = remainingMs;
+        }
         return this.applyExpress(
           payload.emotion as Emotion,
           payload.intensity as number | undefined,
-          payload.hold_ms as number | undefined,
+          holdMs,
           payload.cooldown_ms as number | undefined,
           now
         );
@@ -236,9 +251,8 @@ export class MotionArbiter {
       case 'motion.gesture': {
         if (isExpired) return { status: 'expired' };
         let durationMs: number | undefined;
-        if (Number.isFinite(expiresAt)) {
-          const remaining = expiresAt - ts;
-          durationMs = remaining > 0 ? clamp(remaining, 1, 30000) : undefined;
+        if (remainingMs !== undefined) {
+          durationMs = Math.max(1, remainingMs);
         }
         return this.applyGesture(
           payload.gesture as Gesture,
@@ -255,6 +269,9 @@ export class MotionArbiter {
           durationMs = payload.duration_ms;
         } else if (typeof payload.duration_sec === 'number') {
           durationMs = payload.duration_sec * 1000;
+        }
+        if (remainingMs !== undefined) {
+          durationMs = Math.min(durationMs ?? remainingMs, remainingMs);
         }
         return this.applyGaze(payload.target as LookTarget, durationMs, now);
       }
@@ -321,6 +338,13 @@ export class MotionArbiter {
     if (!isGesture(gesture)) return { status: 'ignored', reason: 'unsupported_kind' };
     if (this.gesture && now >= this.gesture.endsAtMs) this.gesture = null;
 
+    const requested = Math.round(finiteOr(priority, DEFAULT_GESTURE_PRIORITY));
+    const clampedPriority = clamp(requested, 1, 100);
+    // Priority preemption/suppression is resolved before cooldown so a lower-priority gesture
+    // acknowledges lower_priority even if its family is cooling down (spec §7.1).
+    if (this.gesture && now < this.gesture.endsAtMs && clampedPriority < this.gesture.priority) {
+      return { status: 'suppressed', reason: 'lower_priority' };
+    }
     const until = this.gestureCooldowns.get(gesture) ?? 0;
     if (until > now) {
       return {
@@ -328,11 +352,6 @@ export class MotionArbiter {
         reason: 'cooldown_active',
         retryAfterMs: Math.max(1, Math.ceil(until - now))
       };
-    }
-    const requested = Math.round(finiteOr(priority, DEFAULT_GESTURE_PRIORITY));
-    const clampedPriority = clamp(requested, 1, 100);
-    if (this.gesture && now < this.gesture.endsAtMs && clampedPriority < this.gesture.priority) {
-      return { status: 'suppressed', reason: 'lower_priority' };
     }
 
     const duration = clamp(

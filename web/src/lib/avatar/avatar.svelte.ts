@@ -178,6 +178,14 @@ function buildWireCallbacks(): AvatarWireCallbacks {
         status: 'error',
         detail: message
       });
+    },
+    onWarning: (message) => {
+      addAvatarLog({
+        source: 'bus',
+        label: 'wire warning',
+        status: 'warn',
+        detail: message
+      });
     }
   };
 }
@@ -187,9 +195,22 @@ function ensureRuntime(): void {
     arbiterInstance = new MotionArbiter({ capabilities: CAPABILITIES });
   }
   if (!wireInstance) {
-    const transport = createBrowserTransport();
-    wireInstance = new AvatarWireClient(transport, buildWireCallbacks(), () => Date.now());
-    wireInstance.start();
+    try {
+      const transport = createBrowserTransport();
+      const client = new AvatarWireClient(transport, buildWireCallbacks(), () => Date.now());
+      client.start();
+      wireInstance = client;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      avatar.status = 'offline';
+      avatar.lastError = `avatar transport unavailable: ${message}`;
+      addAvatarLog({
+        source: 'bus',
+        label: 'avatar transport error',
+        status: 'error',
+        detail: message
+      });
+    }
   }
 }
 
