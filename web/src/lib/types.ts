@@ -232,6 +232,12 @@ export interface JournalResponse {
 // ---------------------------------------------------------------------------
 export type TraceTagKind = 'gold' | 'edited' | 'rejected';
 
+/**
+ * Opaque trace reference accepted by `POST /api/traces/:ref/tag`. The backend accepts both
+ * the numeric SQLite trace row id and the proxy's UUID session id (`x-rusty-ai-trace-id`).
+ */
+export type TraceRef = string;
+
 export interface TraceTag {
   id: number;
   trace_id: number;

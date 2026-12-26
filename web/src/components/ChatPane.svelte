@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick } from 'svelte';
-  import { app, clearChat, numericTraceId, retryLast, sendChat, stopChat, tagMessage } from '../lib/app.svelte';
+  import { app, clearChat, retryLast, sendChat, stopChat, tagMessage, traceRef } from '../lib/app.svelte';
   import type { ChatMessage } from '../lib/app.svelte';
   import { fmtScore } from '../lib/format';
   import { renderMarkdown } from '../lib/markdown';
@@ -158,8 +158,8 @@
 
           {#if m.status === 'done' && !m.ping && m.content}
             <div class="tags row">
-              {#if numericTraceId(m) !== null}
-                <span class="muted small mono" title="Proxy trace id">trace #{numericTraceId(m)}</span>
+              {#if traceRef(m)}
+                <span class="muted small mono" title="Proxy trace id">trace {traceRef(m)}</span>
                 <button class="btn sm {m.tag === 'gold' ? 'picked' : ''}" disabled={tagging[m.id]} onclick={() => quickTag(m, 'gold')} title="Great reply - add to the gold set">&#9733; Gold</button>
                 <button class="btn sm {m.tag === 'edited' ? 'picked' : ''}" disabled={tagging[m.id]} onclick={() => startEdit(m)} title="Write a corrected reply">&#9998; Edit</button>
                 <button class="btn sm {m.tag === 'rejected' ? 'picked' : ''}" disabled={tagging[m.id]} onclick={() => quickTag(m, 'rejected')} title="Out of character - reject">&#10005; OOC</button>

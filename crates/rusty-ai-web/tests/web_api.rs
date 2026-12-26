@@ -1046,6 +1046,101 @@ async fn outbox_curiosity_explorations_journal_diffs_and_traces_work() {
 }
 
 #[tokio::test]
+async fn trace_tag_accepts_uuid_reference_and_numeric_id_and_rejects_invalid() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let server = WebServer::start(make_test_config(&temp, "http://127.0.0.1:1"))
+        .await
+        .unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let client = http_client();
+    let db_path = temp.path().join("agent").join("data").join("state.db");
+
+    // The live proxy writes traces keyed by its UUID (`x-rusty-ai-trace-id`).
+    let uuid_ref = "9f8e7d6c-5b4a-4938-8271-0a1b2c3d4e5f";
+    let tr = {
+        let mut db = StateDb::open(&db_path).unwrap();
+        db.insert_trace(InsertTraceRequest {
+            created_at_ms: Some(7_100),
+            session_id: Some(uuid_ref.to_owned()),
+            source: "proxy".to_owned(),
+            model: Some("rusty-local".to_owned()),
+            endpoint: Some("/v1/chat/completions".to_owned()),
+            request_json: Some("{\"messages\":[]}".to_owned()),
+            response_text: Some("live reply".to_owned()),
+            tool_calls_json: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            ttft_ms: None,
+            total_ms: None,
+            free_vram_mib: None,
+            truncated: false,
+            status: "ok".to_owned(),
+            error_text: None,
+        })
+        .unwrap()
+    };
+
+    // 1. Tagging by the proxy UUID reference succeeds and resolves to the numeric row id.
+    let uuid_resp = client
+        .post(format!("{base}/api/traces/{uuid_ref}/tag"))
+        .json(&json!({ "tag": "gold", "note": "live uuid" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(uuid_resp.status(), StatusCode::CREATED);
+    let uuid_body: Value = uuid_resp.json().await.unwrap();
+    assert_eq!(uuid_body["trace_id"], tr.id);
+    assert_eq!(uuid_body["tag"], "gold");
+
+    // 2. Tagging by the numeric row id still works.
+    let numeric_resp = client
+        .post(format!("{base}/api/traces/{}/tag", tr.id))
+        .json(&json!({ "tag": "edited", "edited_response": "corrected reply" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(numeric_resp.status(), StatusCode::CREATED);
+    let numeric_body: Value = numeric_resp.json().await.unwrap();
+    assert_eq!(numeric_body["trace_id"], tr.id);
+
+    // 3. Unknown but syntactically valid references are rejected with 404, not 500.
+    for bad_ref in ["no-such-trace-ref", "999999"] {
+        let resp = client
+            .post(format!("{base}/api/traces/{bad_ref}/tag"))
+            .json(&json!({ "tag": "gold" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "ref {bad_ref}");
+    }
+
+    // 4. An invalid tag kind is a 400 before any DB work.
+    let bad_tag = client
+        .post(format!("{base}/api/traces/{uuid_ref}/tag"))
+        .json(&json!({ "tag": "nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_tag.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Both tags are queryable through the list filter.
+    let gold: Value = client
+        .get(format!("{base}/api/traces?limit=10&tag=gold"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let gold_items = gold["traces"].as_array().unwrap();
+    assert_eq!(gold_items.len(), 1);
+    assert_eq!(gold_items[0]["id"], tr.id);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn explore_and_heartbeat_enforce_409_concurrency_guard() {
     let temp = TempDir::new().unwrap();
     init_memory_git_repo(&temp.path().join("memory"));
@@ -1528,14 +1623,19 @@ async fn serves_built_console_index_and_assets_with_mime_and_cache_headers() {
             "{path}"
         );
     }
-    let js = client
+    let js_resp = client
         .get(format!("{base}/assets/app-abc123.js"))
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
+    assert_eq!(
+        js_resp
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok()),
+        Some("console.log('amadeus');".len().to_string().as_str())
+    );
+    let js = js_resp.text().await.unwrap();
     assert_eq!(js, "console.log('amadeus');");
 
     // Root-level favicon / manifest are served with revalidating cache.
@@ -1559,6 +1659,31 @@ async fn serves_built_console_index_and_assets_with_mime_and_cache_headers() {
     // API routes keep working alongside the static console.
     let health = client.get(format!("{base}/api/health")).send().await.unwrap();
     assert_eq!(health.status(), StatusCode::OK);
+
+    server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn static_serving_enforces_size_cap() {
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+    let dist = make_web_dist(&temp);
+    // One byte over the cap: served file size is checked before streaming.
+    let big = vec![b'a'; rusty_ai_web::static_files::MAX_STATIC_FILE_BYTES as usize + 1];
+    fs::write(dist.join("assets").join("big.js"), &big).unwrap();
+
+    let mut cfg = make_test_config(&temp, "http://127.0.0.1:1");
+    cfg.web_dir = Some(dist);
+    let server = WebServer::start(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr);
+    let client = http_client();
+
+    let resp = client
+        .get(format!("{base}/assets/big.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
     server.shutdown().await.unwrap();
 }

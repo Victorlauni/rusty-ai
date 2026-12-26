@@ -39,7 +39,7 @@
   async function tag(t: TraceSummary, kind: TraceTagKind, edited?: string): Promise<void> {
     busyId = t.id;
     try {
-      await tagTrace(t.id, edited ? { tag: kind, edited_response: edited } : { tag: kind });
+      await tagTrace(String(t.id), edited ? { tag: kind, edited_response: edited } : { tag: kind });
       editing[t.id] = undefined;
       notify('success', `Trace #${t.id} tagged ${kind}.`, 4000);
       bumpData();

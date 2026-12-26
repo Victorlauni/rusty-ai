@@ -370,19 +370,25 @@ export function clearChat(): void {
 }
 
 // --- Evolution tagging --------------------------------------------------------------------
-export function numericTraceId(msg: ChatMessage): number | null {
-  return msg.traceId && /^\d+$/.test(msg.traceId) ? Number(msg.traceId) : null;
+/**
+ * Trace reference for a live reply, or `null` when none is present yet. The proxy emits a
+ * UUID (`x-rusty-ai-trace-id`), while manual/direct callers may have a numeric row id; both
+ * are valid opaque references for the tagging endpoint, so no numeric-only gate is applied.
+ */
+export function traceRef(msg: ChatMessage): string | null {
+  const ref = msg.traceId?.trim();
+  return ref ? ref : null;
 }
 
 export async function tagMessage(msg: ChatMessage, tag: TraceTagKind, editedResponse?: string): Promise<boolean> {
-  const id = numericTraceId(msg);
-  if (id === null) {
+  const ref = traceRef(msg);
+  if (ref === null) {
     msg.tagError = 'This reply has no trace id yet, so it cannot be tagged.';
     return false;
   }
   msg.tagError = null;
   try {
-    await tagTrace(id, editedResponse ? { tag, edited_response: editedResponse } : { tag });
+    await tagTrace(ref, editedResponse ? { tag, edited_response: editedResponse } : { tag });
     msg.tag = tag;
     bumpData();
     return true;

@@ -71,10 +71,19 @@
       formError = 'Topic and question are both required.';
       return;
     }
-    const prio = form.priority.trim();
-    if (prio !== '' && !/^-?\d+$/.test(prio)) {
-      formError = 'Priority must be a whole number.';
-      return;
+    const prioRaw = form.priority.trim();
+    let priority: number | undefined;
+    if (prioRaw !== '') {
+      if (!/^\d+$/.test(prioRaw)) {
+        formError = 'Priority must be a whole number between 1 and 100.';
+        return;
+      }
+      const parsed = Number.parseInt(prioRaw, 10);
+      if (!Number.isFinite(parsed) || parsed < 1 || parsed > 100) {
+        formError = 'Priority must be between 1 and 100.';
+        return;
+      }
+      priority = parsed;
     }
     saving = true;
     try {
@@ -82,7 +91,7 @@
         topic,
         question,
         domain: form.domain,
-        ...(prio !== '' ? { priority: Number(prio) } : {}),
+        ...(priority !== undefined ? { priority } : {}),
         ...(form.source_url.trim() ? { source_url: form.source_url.trim() } : {})
       });
       notify('success', res.deduplicated ? `"${res.item.topic}" was already queued (updated).` : `Added rabbit hole "${res.item.topic}".`, 6000);
@@ -184,8 +193,15 @@
             </select>
           </div>
           <div>
-            <label class="label" for="cu-priority">Priority</label>
-            <input id="cu-priority" type="text" inputmode="numeric" bind:value={form.priority} placeholder="default" />
+            <label class="label" for="cu-priority">Priority (1-100, optional)</label>
+            <input
+              id="cu-priority"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]*"
+              bind:value={form.priority}
+              placeholder="default (50)"
+            />
           </div>
           <div>
             <label class="label" for="cu-url">Source URL (optional)</label>

@@ -17,6 +17,7 @@ import type {
   OutboxListResponse,
   OutboxMessage,
   OutboxStatus,
+  TraceRef,
   TraceTag,
   TraceTagBody,
   TraceTagKind,
@@ -123,8 +124,8 @@ export const getExplorationJournal = (id: number, signal?: AbortSignal) =>
 // --- Traces -----------------------------------------------------------------------------
 export const getTraces = (tag?: TraceTagKind, limit = 30, signal?: AbortSignal) =>
   request<TracesResponse>('GET', `/api/traces${qs({ tag, limit })}`, undefined, signal);
-export const tagTrace = (id: number, body: TraceTagBody) =>
-  request<TraceTag>('POST', `/api/traces/${id}/tag`, body);
+export const tagTrace = (traceRef: TraceRef, body: TraceTagBody) =>
+  request<TraceTag>('POST', `/api/traces/${encodeURIComponent(traceRef)}/tag`, body);
 
 // --- Action triggers (409 => already running) -------------------------------------------
 export const triggerExplore = (body: ExploreTriggerBody = {}) => request<ExploreReport>('POST', '/api/explore', body);

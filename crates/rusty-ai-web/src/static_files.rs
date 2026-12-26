@@ -6,14 +6,19 @@
 
 use crate::error::ApiError;
 use crate::state::WebState;
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::{header, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use std::fs;
+use bytes::Bytes;
+use futures_util::stream;
 use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 /// Hard cap for any single static file (the production bundle is a few hundred KiB).
 pub const MAX_STATIC_FILE_BYTES: u64 = 16 * 1024 * 1024;
+/// Read chunk size when streaming a static file body.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
 
 /// Content type allowlist. Files with any other extension are never served.
@@ -99,31 +104,41 @@ pub fn resolve_confined(web_dir: &Path, rel: &str) -> Result<PathBuf, StaticReje
     Ok(canon_file)
 }
 
-fn read_static(web_dir: PathBuf, rel: String) -> Result<(PathBuf, Vec<u8>), StaticReject> {
-    let file = resolve_confined(&web_dir, &rel)?;
-    let meta = fs::metadata(&file).map_err(|_| StaticReject::NotFound)?;
-    if meta.len() > MAX_STATIC_FILE_BYTES {
-        return Err(StaticReject::TooLarge);
-    }
-    let bytes = fs::read(&file).map_err(|_| StaticReject::NotFound)?;
-    Ok((file, bytes))
+/// Build a streaming response body that reads `file` in bounded chunks.
+///
+/// This avoids buffering a whole (up to `MAX_STATIC_FILE_BYTES`) file in memory; the read
+/// error type is `std::io::Error`, which axum's `Body::from_stream` boxes automatically.
+fn stream_file_body(file: tokio::fs::File) -> Body {
+    let chunks = stream::try_unfold(file, |mut file| async move {
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+        let read = file.read(&mut buf).await?;
+        if read == 0 {
+            return Ok::<_, std::io::Error>(None);
+        }
+        buf.truncate(read);
+        Ok(Some((Bytes::from(buf), file)))
+    });
+    Body::from_stream(chunks)
 }
 
 fn file_response(
     path: &Path,
-    bytes: Vec<u8>,
+    file: tokio::fs::File,
+    content_len: u64,
     cache_control: &'static str,
 ) -> Result<Response, ApiError> {
     let Some(content_type) = content_type_for(path) else {
         return Err(ApiError::not_found("not_found", "not found"));
     };
-    let mut resp = Response::new(axum::body::Body::from(bytes));
+    let mut resp = Response::new(stream_file_body(file));
     resp.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(cache_control),
     );
+    resp.headers_mut()
+        .insert(header::CONTENT_LENGTH, HeaderValue::from(content_len));
     Ok(resp)
 }
 
@@ -139,11 +154,25 @@ async fn serve(
     if content_type_for(Path::new(&rel)).is_none() {
         return Err(ApiError::not_found("not_found", "not found"));
     }
-    let (file, bytes) = tokio::task::spawn_blocking(move || read_static(web_dir, rel))
+    // Canonicalization/confinement stays on the blocking pool.
+    let resolved = tokio::task::spawn_blocking(move || resolve_confined(&web_dir, &rel))
         .await
         .map_err(|_| ApiError::internal("internal_error", "static file task failed"))?
         .map_err(StaticReject::into_api_error)?;
-    file_response(&file, bytes, cache_control)
+
+    // Open the already-confined canonical path and trust the open handle for metadata so the
+    // size cap cannot be raced by swapping the file after this check.
+    let file = tokio::fs::File::open(&resolved)
+        .await
+        .map_err(|_| StaticReject::NotFound.into_api_error())?;
+    let meta = file
+        .metadata()
+        .await
+        .map_err(|_| StaticReject::NotFound.into_api_error())?;
+    if meta.len() > MAX_STATIC_FILE_BYTES {
+        return Err(StaticReject::TooLarge.into_api_error());
+    }
+    file_response(&resolved, file, meta.len(), cache_control)
 }
 
 /// Returns `true` when `<web_dir>/index.html` exists as a confined regular file.
