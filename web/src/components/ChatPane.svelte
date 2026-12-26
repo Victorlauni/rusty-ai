@@ -5,6 +5,7 @@
   import { fmtScore } from '../lib/format';
   import { renderMarkdown } from '../lib/markdown';
   import type { TraceTagKind } from '../lib/types';
+  import AvatarStage from './AvatarStage.svelte';
 
   let draft = $state('');
   let listEl: HTMLDivElement | undefined = $state();
@@ -82,6 +83,8 @@
     <span class="grow"></span>
     <button class="btn ghost sm" onclick={clearChat} disabled={app.messages.length === 0}>New session</button>
   </div>
+
+  <AvatarStage />
 
   <div class="list" bind:this={listEl} onscroll={onScroll} aria-live="polite" aria-label="Conversation">
     {#if app.messages.length === 0}

@@ -1,0 +1,595 @@
+// Pure 60 FPS-oriented motion state machine (spec §7.1, AC4): frame-rate-independent damping,
+// independent emotion/gesture/look-at/idle/speech channels, priority suppression and cooldowns.
+import {
+  CAPABILITIES,
+  DEFAULT_DURATION_SEC,
+  DEFAULT_GESTURE_PRIORITY,
+  DEFAULT_HOLD_SEC,
+  DEFAULT_INTENSITY,
+  EMOTIONS,
+  GESTURE_DURATION_MS,
+  PRIORITY,
+  getEmotionCooldownMs,
+  getGestureCooldownMs,
+  isEmotion,
+  isGesture,
+  isLookTarget,
+  isMoodPosture,
+  type Capabilities,
+  type Emotion,
+  type Gesture,
+  type LookTarget,
+  type MoodPosture
+} from './catalog';
+import {
+  applyLookAt,
+  clearLookAt,
+  createLookAtState,
+  stepLookAt,
+  type LookAtState
+} from './look-at';
+import { clamp, finiteOr, sanitizeDt, sanitizeNow } from './math';
+
+export type AckStatus = 'applied' | 'suppressed' | 'rejected' | 'expired' | 'ignored';
+export type AckReason =
+  | 'lower_priority'
+  | 'cooldown_active'
+  | 'duplicate_seq'
+  | 'unsupported_kind'
+  | 'asset_unavailable'
+  | 'webgl_unavailable';
+
+export interface ApplyAck {
+  status: AckStatus;
+  reason?: AckReason;
+  retryAfterMs?: number;
+}
+
+export interface ActiveGesture {
+  name: Gesture;
+  priority: number;
+  variant: number;
+  startedAtMs: number;
+  durationMs: number;
+  endsAtMs: number;
+}
+
+export interface SpeechChannelState {
+  active: boolean;
+  utteranceId: string | null;
+  effectivePriority: number;
+  interrupt: boolean;
+  startedAtMs: number;
+  endsAtMs: number;
+}
+
+export interface EmotionSnapshot {
+  name: Emotion;
+  targetIntensity: number;
+  weight: number;
+  priority: number;
+  holdRemainingMs: number;
+  releasing: boolean;
+  weights: Record<Emotion, number>;
+}
+
+export interface GestureSnapshot {
+  name: Gesture;
+  priority: number;
+  variant: number;
+  progress: number;
+  remainingMs: number;
+  durationMs: number;
+}
+
+export interface LookAtSnapshot {
+  target: LookTarget;
+  eyeYaw: number;
+  eyePitch: number;
+  headYaw: number;
+  headPitch: number;
+  priority: number;
+  untilMs: number;
+}
+
+export interface SpeechSnapshot {
+  active: boolean;
+  utteranceId: string | null;
+  effectivePriority: number;
+  remainingMs: number;
+}
+
+export interface CooldownsSnapshot {
+  emotions: Partial<Record<Emotion, number>>;
+  gestures: Partial<Record<Gesture, number>>;
+}
+
+export interface ArbiterSnapshot {
+  nowMs: number;
+  emotion: EmotionSnapshot;
+  gesture: GestureSnapshot | null;
+  lookAt: LookAtSnapshot;
+  idle: { posture: MoodPosture; priority: number };
+  speech: SpeechSnapshot;
+  cooldowns: CooldownsSnapshot;
+}
+
+export interface SnapshotDesired {
+  idle?: { mood_posture?: unknown };
+  emotion?: { emotion?: unknown; intensity?: unknown; hold_sec?: unknown };
+  look_at?: { target?: unknown; duration_sec?: unknown };
+  [key: string]: unknown;
+}
+
+export interface SnapshotCooldowns {
+  emotions?: Record<string, unknown>;
+  gestures?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface ArbiterOptions {
+  capabilities?: Capabilities;
+  defaultIntensity?: number;
+}
+
+export class MotionArbiter {
+  readonly capabilities: Capabilities;
+  private nowMs = 0;
+  private readonly emotionWeights = {} as Record<Emotion, number>;
+  private activeEmotion: Emotion = 'neutral';
+  private emotionTargetIntensity = 0;
+  private emotionHoldUntilMs = 0;
+  private readonly defaultIntensity: number;
+  private gesture: ActiveGesture | null = null;
+  private readonly lastGestureVariant: Partial<Record<Gesture, number>> = {};
+  private readonly emotionCooldowns = new Map<Emotion, number>();
+  private readonly gestureCooldowns = new Map<Gesture, number>();
+  private readonly lookAt: LookAtState;
+  private idlePosture: MoodPosture = 'neutral';
+  private speech: SpeechChannelState = {
+    active: false,
+    utteranceId: null,
+    effectivePriority: PRIORITY.speak,
+    interrupt: false,
+    startedAtMs: 0,
+    endsAtMs: 0
+  };
+
+  constructor(options: ArbiterOptions = {}) {
+    this.capabilities = options.capabilities ?? CAPABILITIES;
+    this.defaultIntensity = clamp(
+      finiteOr(options.defaultIntensity, this.capabilities.expressions.default_intensity ?? DEFAULT_INTENSITY),
+      0,
+      1
+    );
+    for (const emotion of EMOTIONS) this.emotionWeights[emotion] = 0;
+    this.lookAt = createLookAtState(this.capabilities);
+  }
+
+  /** Advance all channels by `dtSec` (clamped to [0, 0.1]) at wall-clock `nowMs`. */
+  step(dtSec: number, nowMs: number): void {
+    const dt = sanitizeDt(dtSec);
+    const safeNow = sanitizeNow(nowMs, this.nowMs);
+    const now = Math.max(safeNow, this.nowMs);
+    this.nowMs = now;
+
+    if (this.gesture && now >= this.gesture.endsAtMs) {
+      this.gesture = null;
+    }
+    if (this.speech.active && now >= this.speech.endsAtMs) {
+      this.clearSpeech();
+    }
+
+    const attackK = finiteOr(this.capabilities.expressions.attack_k, 8);
+    const releaseK = finiteOr(this.capabilities.expressions.release_k, 5);
+    const holdActive =
+      this.activeEmotion !== 'neutral' && now < this.emotionHoldUntilMs;
+    for (const emotion of EMOTIONS) {
+      const target =
+        emotion === this.activeEmotion && holdActive
+          ? clamp(this.emotionTargetIntensity, 0, 1)
+          : 0;
+      const current = finiteOr(this.emotionWeights[emotion], 0);
+      const k = target > current ? attackK : releaseK;
+      const alpha = 1 - Math.exp(-k * dt);
+      this.emotionWeights[emotion] = clamp(current + (target - current) * alpha, 0, 1);
+    }
+
+    if (
+      this.activeEmotion !== 'neutral' &&
+      now >= this.emotionHoldUntilMs &&
+      this.emotionWeights[this.activeEmotion] < 0.012
+    ) {
+      this.activeEmotion = 'neutral';
+      this.emotionTargetIntensity = 0;
+    }
+
+    const stepNow = now;
+    stepLookAt(this.lookAt, dt, stepNow);
+  }
+
+  applyCommand(
+    payload: Record<string, unknown> | null | undefined,
+    nowMs: number,
+    tsMs?: number
+  ): ApplyAck {
+    if (!payload || typeof payload !== 'object') {
+      return { status: 'ignored', reason: 'unsupported_kind' };
+    }
+    const now = this.touchNow(nowMs);
+    const ts = sanitizeNow(tsMs, now);
+    const kind = typeof payload.kind === 'string' ? payload.kind : '';
+    const expiresAt = finiteOr(payload.expires_at_ms, Number.NaN);
+    const isExpired = Number.isFinite(expiresAt) && expiresAt <= now;
+
+    switch (kind) {
+      case 'motion.express': {
+        if (isExpired) return { status: 'expired' };
+        return this.applyExpress(
+          payload.emotion as Emotion,
+          payload.intensity as number | undefined,
+          payload.hold_ms as number | undefined,
+          payload.cooldown_ms as number | undefined,
+          now
+        );
+      }
+      case 'motion.gesture': {
+        if (isExpired) return { status: 'expired' };
+        let durationMs: number | undefined;
+        if (Number.isFinite(expiresAt)) {
+          const remaining = expiresAt - ts;
+          durationMs = remaining > 0 ? clamp(remaining, 1, 30000) : undefined;
+        }
+        return this.applyGesture(
+          payload.gesture as Gesture,
+          payload.priority as number | undefined,
+          payload.cooldown_ms as number | undefined,
+          durationMs,
+          now
+        );
+      }
+      case 'motion.look_at': {
+        if (isExpired) return { status: 'expired' };
+        let durationMs: number | undefined;
+        if (typeof payload.duration_ms === 'number') {
+          durationMs = payload.duration_ms;
+        } else if (typeof payload.duration_sec === 'number') {
+          durationMs = payload.duration_sec * 1000;
+        }
+        return this.applyGaze(payload.target as LookTarget, durationMs, now);
+      }
+      case 'speech.speak': {
+        const interrupt = payload.interrupt === true;
+        const priority = finiteOr(
+          payload.effective_priority,
+          interrupt ? PRIORITY.speakInterrupt : PRIORITY.speak
+        );
+        return this.applySpeech(
+          payload.utterance_id,
+          finiteOr(payload.estimated_ms, 1000),
+          interrupt,
+          priority,
+          now
+        );
+      }
+      case 'speech.cancel': {
+        const reason = typeof payload.reason === 'string' ? payload.reason : null;
+        return this.cancelSpeech(reason, now);
+      }
+      case 'motion.idle':
+        return this.applyIdle(payload.mood_posture as MoodPosture, now);
+      default:
+        return { status: 'ignored', reason: 'unsupported_kind' };
+    }
+  }
+
+  applyExpress(
+    emotion: Emotion,
+    intensity: number | undefined,
+    holdMs: number | undefined,
+    cooldownMs: number | undefined,
+    nowMs: number
+  ): ApplyAck {
+    const now = this.touchNow(nowMs);
+    if (!isEmotion(emotion)) return { status: 'ignored', reason: 'unsupported_kind' };
+    const until = this.emotionCooldowns.get(emotion) ?? 0;
+    if (until > now) {
+      return {
+        status: 'suppressed',
+        reason: 'cooldown_active',
+        retryAfterMs: Math.max(1, Math.ceil(until - now))
+      };
+    }
+    const clamped = clamp(finiteOr(intensity, this.defaultIntensity), 0, 1);
+    const hold = Math.max(0, finiteOr(holdMs, DEFAULT_HOLD_SEC * 1000));
+    const cooldown = Math.max(0, finiteOr(cooldownMs, getEmotionCooldownMs(emotion)));
+    this.emotionCooldowns.set(emotion, now + cooldown);
+    this.activeEmotion = emotion;
+    this.emotionTargetIntensity = emotion === 'neutral' ? 0 : clamped;
+    this.emotionHoldUntilMs = now + hold;
+    return { status: 'applied' };
+  }
+
+  applyGesture(
+    gesture: Gesture,
+    priority: number | undefined,
+    cooldownMs: number | undefined,
+    durationMs: number | undefined,
+    nowMs: number
+  ): ApplyAck {
+    const now = this.touchNow(nowMs);
+    if (!isGesture(gesture)) return { status: 'ignored', reason: 'unsupported_kind' };
+    if (this.gesture && now >= this.gesture.endsAtMs) this.gesture = null;
+
+    const until = this.gestureCooldowns.get(gesture) ?? 0;
+    if (until > now) {
+      return {
+        status: 'suppressed',
+        reason: 'cooldown_active',
+        retryAfterMs: Math.max(1, Math.ceil(until - now))
+      };
+    }
+    const requested = Math.round(finiteOr(priority, DEFAULT_GESTURE_PRIORITY));
+    const clampedPriority = clamp(requested, 1, 100);
+    if (this.gesture && now < this.gesture.endsAtMs && clampedPriority < this.gesture.priority) {
+      return { status: 'suppressed', reason: 'lower_priority' };
+    }
+
+    const duration = clamp(
+      finiteOr(durationMs, GESTURE_DURATION_MS[gesture]),
+      1,
+      30000
+    );
+    const cooldown = Math.max(0, finiteOr(cooldownMs, getGestureCooldownMs(gesture)));
+    this.gestureCooldowns.set(gesture, now + cooldown);
+    const last = this.lastGestureVariant[gesture];
+    const variant = last === undefined ? 0 : last === 0 ? 1 : 0;
+    this.lastGestureVariant[gesture] = variant;
+    this.gesture = {
+      name: gesture,
+      priority: clampedPriority,
+      variant,
+      startedAtMs: now,
+      durationMs: duration,
+      endsAtMs: now + duration
+    };
+    return { status: 'applied' };
+  }
+
+  applyGaze(target: LookTarget, durationMs: number | undefined, nowMs: number): ApplyAck {
+    const now = this.touchNow(nowMs);
+    if (!isLookTarget(target)) {
+      applyLookAt(this.lookAt, 'camera', 0, now);
+      return { status: 'ignored', reason: 'unsupported_kind' };
+    }
+    if (target === 'camera') {
+      applyLookAt(this.lookAt, 'camera', 0, now);
+    } else {
+      applyLookAt(
+        this.lookAt,
+        target,
+        finiteOr(durationMs, DEFAULT_DURATION_SEC * 1000),
+        now
+      );
+    }
+    return { status: 'applied' };
+  }
+
+  applyIdle(posture: MoodPosture, nowMs: number): ApplyAck {
+    const now = this.touchNow(nowMs);
+    if (!isMoodPosture(posture)) return { status: 'ignored', reason: 'unsupported_kind' };
+    this.idlePosture = posture;
+    this.gesture = null;
+    this.activeEmotion = 'neutral';
+    this.emotionTargetIntensity = 0;
+    this.emotionHoldUntilMs = 0;
+    clearLookAt(this.lookAt, now);
+    if (this.speech.active && this.speech.effectivePriority < PRIORITY.speakInterrupt) {
+      this.clearSpeech();
+    }
+    return { status: 'applied' };
+  }
+
+  applySpeech(
+    utteranceId: unknown,
+    estimatedMs: number,
+    interrupt: boolean,
+    effectivePriority: number,
+    nowMs: number
+  ): ApplyAck {
+    const now = this.touchNow(nowMs);
+    if (typeof utteranceId !== 'string' || utteranceId.length === 0) {
+      return { status: 'ignored', reason: 'unsupported_kind' };
+    }
+    const priority = finiteOr(
+      effectivePriority,
+      interrupt ? PRIORITY.speakInterrupt : PRIORITY.speak
+    );
+    if (interrupt) this.cancelLowerPriorityGestures(PRIORITY.speakInterrupt);
+    const duration = clamp(finiteOr(estimatedMs, 1000), 1, 60000);
+    this.speech = {
+      active: true,
+      utteranceId,
+      effectivePriority: priority,
+      interrupt,
+      startedAtMs: now,
+      endsAtMs: now + duration
+    };
+    return { status: 'applied' };
+  }
+
+  cancelSpeech(reason: string | null | undefined, nowMs: number): ApplyAck {
+    this.touchNow(nowMs);
+    if (reason === 'interrupt') this.cancelLowerPriorityGestures(PRIORITY.speakInterrupt);
+    this.clearSpeech();
+    return { status: 'applied' };
+  }
+
+  /** Reconcile non-transient desired state from an `avatar_snapshot`; never cancels transients. */
+  reconcileSnapshot(
+    desired: SnapshotDesired | null | undefined,
+    cooldowns: SnapshotCooldowns | null | undefined,
+    nowMs: number
+  ): void {
+    const now = this.touchNow(nowMs);
+    if (desired && typeof desired === 'object') {
+      const posture = desired.idle?.mood_posture;
+      if (isMoodPosture(posture)) this.idlePosture = posture;
+
+      const emotion = desired.emotion?.emotion;
+      if (isEmotion(emotion)) {
+        this.activeEmotion = emotion;
+        const intensity = clamp(
+          finiteOr(desired.emotion?.intensity, this.defaultIntensity),
+          0,
+          1
+        );
+        const holdMs = Math.max(0, finiteOr(desired.emotion?.hold_sec, DEFAULT_HOLD_SEC) * 1000);
+        this.emotionTargetIntensity = emotion === 'neutral' ? 0 : intensity;
+        this.emotionHoldUntilMs = now + holdMs;
+      }
+
+      const target = desired.look_at?.target;
+      if (isLookTarget(target)) {
+        if (target === 'camera') {
+          applyLookAt(this.lookAt, 'camera', 0, now);
+        } else {
+          const durationSec = finiteOr(
+            desired.look_at?.duration_sec,
+            this.capabilities.look_at.default_duration_sec
+          );
+          applyLookAt(this.lookAt, target, durationSec * 1000, now);
+        }
+      }
+    }
+    if (cooldowns && typeof cooldowns === 'object') {
+      if (cooldowns.emotions && typeof cooldowns.emotions === 'object') {
+        for (const [name, until] of Object.entries(cooldowns.emotions)) {
+          if (isEmotion(name) && typeof until === 'number' && Number.isFinite(until)) {
+            this.emotionCooldowns.set(
+              name,
+              Math.max(this.emotionCooldowns.get(name) ?? 0, until)
+            );
+          }
+        }
+      }
+      if (cooldowns.gestures && typeof cooldowns.gestures === 'object') {
+        for (const [name, until] of Object.entries(cooldowns.gestures)) {
+          if (isGesture(name) && typeof until === 'number' && Number.isFinite(until)) {
+            this.gestureCooldowns.set(
+              name,
+              Math.max(this.gestureCooldowns.get(name) ?? 0, until)
+            );
+          }
+        }
+      }
+    }
+  }
+
+  snapshot(nowMs?: number): ArbiterSnapshot {
+    const rawNow = nowMs === undefined ? this.nowMs : sanitizeNow(nowMs, this.nowMs);
+    const now = Math.max(rawNow, 0);
+    const active = this.activeEmotion;
+    const weights = {} as Record<Emotion, number>;
+    for (const emotion of EMOTIONS) {
+      weights[emotion] = clamp(finiteOr(this.emotionWeights[emotion], 0), 0, 1);
+    }
+    const releasing = active !== 'neutral' && now >= this.emotionHoldUntilMs;
+    const weight = active === 'neutral' ? 0 : weights[active] ?? 0;
+
+    let gestureSnap: GestureSnapshot | null = null;
+    if (this.gesture && now < this.gesture.endsAtMs) {
+      const g = this.gesture;
+      gestureSnap = {
+        name: g.name,
+        priority: g.priority,
+        variant: g.variant,
+        progress: clamp((now - g.startedAtMs) / Math.max(1, g.durationMs), 0, 1),
+        remainingMs: Math.max(0, g.endsAtMs - now),
+        durationMs: g.durationMs
+      };
+    }
+
+    const speechActive = this.speech.active && now < this.speech.endsAtMs;
+    return {
+      nowMs: now,
+      emotion: {
+        name: active,
+        targetIntensity:
+          active === 'neutral'
+            ? 0
+            : releasing
+              ? 0
+              : clamp(this.emotionTargetIntensity, 0, 1),
+        weight,
+        priority: PRIORITY.emotion,
+        holdRemainingMs: active !== 'neutral' && !releasing
+          ? Math.max(0, this.emotionHoldUntilMs - now)
+          : 0,
+        releasing,
+        weights
+      },
+      gesture: gestureSnap,
+      lookAt: {
+        target: this.lookAt.target,
+        eyeYaw: this.lookAt.eyeYaw,
+        eyePitch: this.lookAt.eyePitch,
+        headYaw: this.lookAt.headYaw,
+        headPitch: this.lookAt.headPitch,
+        priority: PRIORITY.lookAt,
+        untilMs: this.lookAt.untilMs
+      },
+      idle: { posture: this.idlePosture, priority: PRIORITY.idle },
+      speech: {
+        active: speechActive,
+        utteranceId: speechActive ? this.speech.utteranceId : null,
+        effectivePriority: this.speech.effectivePriority,
+        remainingMs: speechActive ? Math.max(0, this.speech.endsAtMs - now) : 0
+      },
+      cooldowns: {
+        emotions: this.activeEmotionCooldowns(now),
+        gestures: this.activeGestureCooldowns(now)
+      }
+    };
+  }
+
+  private touchNow(nowMs: number): number {
+    const safe = sanitizeNow(nowMs, this.nowMs);
+    const now = Math.max(safe, this.nowMs);
+    this.nowMs = now;
+    return now;
+  }
+
+  private cancelLowerPriorityGestures(threshold: number): void {
+    if (this.gesture && this.gesture.priority < threshold) {
+      this.gesture = null;
+    }
+  }
+
+  private clearSpeech(): void {
+    this.speech = {
+      active: false,
+      utteranceId: null,
+      effectivePriority: this.speech.effectivePriority,
+      interrupt: this.speech.interrupt,
+      startedAtMs: this.speech.startedAtMs,
+      endsAtMs: 0
+    };
+  }
+
+  private activeEmotionCooldowns(now: number): Partial<Record<Emotion, number>> {
+    const result: Partial<Record<Emotion, number>> = {};
+    for (const [emotion, until] of this.emotionCooldowns) {
+      if (until > now) result[emotion] = until;
+    }
+    return result;
+  }
+
+  private activeGestureCooldowns(now: number): Partial<Record<Gesture, number>> {
+    const result: Partial<Record<Gesture, number>> = {};
+    for (const [gesture, until] of this.gestureCooldowns) {
+      if (until > now) result[gesture] = until;
+    }
+    return result;
+  }
+}

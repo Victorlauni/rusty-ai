@@ -8,12 +8,14 @@
   import CuriosityTab from './components/CuriosityTab.svelte';
   import DiffsTab from './components/DiffsTab.svelte';
   import TracesTab from './components/TracesTab.svelte';
+  import AvatarInspector from './components/AvatarInspector.svelte';
 
   const tabs: Array<{ id: InspectorTab; label: string }> = [
     { id: 'mind', label: 'Mind' },
     { id: 'curiosity', label: 'Curiosity' },
     { id: 'diffs', label: 'Diffs' },
-    { id: 'traces', label: 'Traces' }
+    { id: 'traces', label: 'Traces' },
+    { id: 'avatar', label: 'Avatar' }
   ];
 
   onMount(() => {
@@ -77,6 +79,8 @@
           <CuriosityTab />
         {:else if app.tab === 'diffs'}
           <DiffsTab />
+        {:else if app.tab === 'avatar'}
+          <AvatarInspector />
         {:else}
           <TracesTab />
         {/if}

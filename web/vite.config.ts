@@ -22,6 +22,19 @@ export default defineConfig({
             proxyReq.removeHeader('origin');
           });
         }
+      },
+      '/mcp': {
+        target: API_TARGET,
+        changeOrigin: true,
+        configure(proxy) {
+          proxy.on('proxyReq', (proxyReq) => {
+            proxyReq.removeHeader('origin');
+          });
+        }
+      },
+      '/avatar': {
+        target: API_TARGET,
+        changeOrigin: true
       }
     }
   },

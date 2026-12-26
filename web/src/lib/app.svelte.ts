@@ -24,7 +24,7 @@ import type {
 } from './types';
 
 export type Theme = 'dark' | 'light';
-export type InspectorTab = 'mind' | 'curiosity' | 'diffs' | 'traces';
+export type InspectorTab = 'mind' | 'curiosity' | 'diffs' | 'traces' | 'avatar';
 export type PaneView = 'chat' | 'inspector';
 export type ActionKind = 'explore' | 'heartbeat';
 export type NoticeKind = 'info' | 'success' | 'warn' | 'error';

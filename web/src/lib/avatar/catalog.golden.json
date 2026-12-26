@@ -1,0 +1,185 @@
+{
+  "brain": {
+    "emotion_default_intensity": 0.7,
+    "preferred_emotions_for_speech": [
+      "happy",
+      "relaxed",
+      "neutral"
+    ]
+  },
+  "catalog_version": "2026-12-26.1",
+  "defaults": {
+    "emotion": "neutral",
+    "idle_mood_posture": "neutral",
+    "look_at_target": "camera"
+  },
+  "expressions": {
+    "attack_k": 8.0,
+    "cooldown_ms": {
+      "angry": 1000,
+      "happy": 800,
+      "neutral": 500,
+      "relaxed": 800,
+      "sad": 1000,
+      "surprised": 800
+    },
+    "default_hold_sec": 3.0,
+    "default_intensity": 0.7,
+    "emotions": [
+      "neutral",
+      "happy",
+      "angry",
+      "sad",
+      "relaxed",
+      "surprised"
+    ],
+    "hold_sec_range": [
+      0.2,
+      30.0
+    ],
+    "intensity_range": [
+      0.0,
+      1.0
+    ],
+    "override_flags": {
+      "angry": "none",
+      "happy": "none",
+      "relaxed": "none",
+      "sad": "none",
+      "surprised": "block_blink"
+    },
+    "priority": 30,
+    "release_k": 5.0
+  },
+  "gestures": {
+    "clips": [
+      "nod",
+      "shake_head",
+      "wave",
+      "shrug",
+      "think",
+      "present",
+      "thumbs_up",
+      "celebrate"
+    ],
+    "cooldown_ms": {
+      "celebrate": 4000,
+      "nod": 2000,
+      "present": 2500,
+      "shake_head": 2000,
+      "shrug": 2500,
+      "think": 3000,
+      "thumbs_up": 2500,
+      "wave": 4000
+    },
+    "default_priority": 50,
+    "priority_range": [
+      1,
+      100
+    ],
+    "variants_per_clip": 2
+  },
+  "idle": {
+    "blink_per_min_range": [
+      8,
+      20
+    ],
+    "breath_hz": 0.18,
+    "mood_postures": [
+      "neutral",
+      "relaxed",
+      "attentive",
+      "curious",
+      "tired",
+      "playful"
+    ],
+    "priority": 10,
+    "saccade_rate_per_sec": [
+      0.3,
+      1.2
+    ]
+  },
+  "limits": {
+    "bus_ring_events": 64,
+    "max_ack_bytes": 4096,
+    "max_static_model_bytes": 16777216,
+    "tool_calls_per_sec": 20
+  },
+  "look_at": {
+    "default_duration_sec": 2.0,
+    "default_target": "camera",
+    "duration_sec_range": [
+      0.2,
+      30.0
+    ],
+    "pitch_limit_deg": 20,
+    "priority": 20,
+    "target_degrees": {
+      "camera": {
+        "pitch": 0,
+        "yaw": 0
+      },
+      "down": {
+        "pitch": -18,
+        "yaw": 0
+      },
+      "left": {
+        "pitch": 0,
+        "yaw": -28
+      },
+      "right": {
+        "pitch": 0,
+        "yaw": 28
+      },
+      "up": {
+        "pitch": 18,
+        "yaw": 0
+      }
+    },
+    "targets": [
+      "camera",
+      "left",
+      "right",
+      "up",
+      "down"
+    ],
+    "yaw_limit_deg": 35
+  },
+  "model": {
+    "allowed_asset_prefix": "/avatar/",
+    "default_asset": "/avatar/placeholder.vrm",
+    "fallback": "svg-2d",
+    "format": "vrm",
+    "local_only": true,
+    "rig": [
+      "humanoid"
+    ],
+    "spec": "1.0"
+  },
+  "protocol": {
+    "bus": "sse-v1",
+    "envelope_version": 1,
+    "http_streamable": "2025-03-26",
+    "stdio": "2024-11-05"
+  },
+  "schema_version": 1,
+  "speak": {
+    "audio_requires_user_gesture": true,
+    "default_lipsync_mode": "three-vrm-lip-sync",
+    "interrupt_priority": 90,
+    "lipsync_modes": [
+      "tts_phoneme_timeline",
+      "three-vrm-lip-sync"
+    ],
+    "max_text_bytes": 2000,
+    "max_utterance_id_bytes": 64,
+    "priority": 40,
+    "visemes": [
+      "aa",
+      "ih",
+      "ou",
+      "ee",
+      "oh"
+    ]
+  }
+}
