@@ -4,7 +4,30 @@ use std::path::{Component, Path};
 
 pub const MAX_STAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STAGE_FILES: usize = 2_000;
+/// Hard cap on any tar buffer held in memory (staging or sync-back),
+/// including headers and padding overhead.
+pub const MAX_TAR_BYTES: usize = MAX_STAGE_BYTES + 8 * 1024 * 1024;
 const TAR_BLOCK: usize = 512;
+
+/// Enforces the in-memory tar size cap with a clear, context-aware error.
+pub fn check_tar_size_limit(len: usize, context: &str) -> Result<(), SandboxError> {
+    if len > MAX_TAR_BYTES {
+        return Err(SandboxError::StagingError(format!(
+            "{context} tar exceeds maximum size ({MAX_TAR_BYTES} bytes)"
+        )));
+    }
+    Ok(())
+}
+
+fn append_tar_bytes(out: &mut Vec<u8>, bytes: &[u8], context: &str) -> Result<(), SandboxError> {
+    let new_len = out
+        .len()
+        .checked_add(bytes.len())
+        .ok_or_else(|| SandboxError::StagingError("tar buffer size overflow".to_owned()))?;
+    check_tar_size_limit(new_len, context)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
 
 fn split_ustar_path(rel_posix: &str) -> Result<(&str, &str), SandboxError> {
     if rel_posix.contains('\0') {
@@ -98,17 +121,60 @@ fn verify_checksum(hdr: &[u8; TAR_BLOCK]) -> Result<(), SandboxError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PackMode {
+    Stage,
+    SyncBack,
+}
+
+impl PackMode {
+    fn context(self) -> &'static str {
+        match self {
+            Self::Stage => "workdir staging",
+            Self::SyncBack => "sync-back",
+        }
+    }
+
+    fn rejects_dangerous(self) -> bool {
+        matches!(self, Self::SyncBack)
+    }
+}
+
 /// Packs vetted regular files and directories from `workdir` into a POSIX ustar
-/// tar stream, excluding symlinks, `.git`, `target`, `node_modules`, and all
-/// case-insensitive danger filenames (`.env`, `.env.*`, `SOUL.md`, `VALUES.md`,
-/// keys/certs). Enforces `MAX_STAGE_BYTES` and `MAX_STAGE_FILES`.
+/// tar stream, excluding symlinks, `.git`, `target`, `node_modules`, credential
+/// stores/files, and all Unicode-folded danger filenames (`.env`, `.env.*`,
+/// `SOUL.md`, `VALUES.md`, keys/certs). Enforces `MAX_STAGE_BYTES`,
+/// `MAX_STAGE_FILES`, and `MAX_TAR_BYTES`.
 pub fn pack_workdir_to_tar(workdir: &Path) -> Result<Vec<u8>, SandboxError> {
+    pack_workdir_with_mode(workdir, PackMode::Stage)
+}
+
+/// Packs the staged workdir for sync-back. Unlike `pack_workdir_to_tar`, this
+/// REJECTS (does not silently skip) dangerous/excluded entries, symlinks, and
+/// non-regular files so dangerous names are refused before any host write.
+pub fn pack_sync_back_tar(workdir: &Path) -> Result<Vec<u8>, SandboxError> {
+    pack_workdir_with_mode(workdir, PackMode::SyncBack)
+}
+
+fn pack_workdir_with_mode(workdir: &Path, mode: PackMode) -> Result<Vec<u8>, SandboxError> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
     let mut total_files = 0usize;
-    pack_dir_recursive(workdir, "", &mut out, &mut total_bytes, &mut total_files)?;
+    pack_dir_recursive(
+        workdir,
+        "",
+        &mut out,
+        &mut total_bytes,
+        &mut total_files,
+        mode,
+    )?;
+    let end_len = out
+        .len()
+        .checked_add(TAR_BLOCK * 2)
+        .ok_or_else(|| SandboxError::StagingError("tar buffer size overflow".to_owned()))?;
+    check_tar_size_limit(end_len, mode.context())?;
     // End-of-archive: two 512-byte zero blocks.
-    out.resize(out.len() + TAR_BLOCK * 2, 0);
+    out.resize(end_len, 0);
     Ok(out)
 }
 
@@ -118,6 +184,7 @@ fn pack_dir_recursive(
     out: &mut Vec<u8>,
     total_bytes: &mut usize,
     total_files: &mut usize,
+    mode: PackMode,
 ) -> Result<(), SandboxError> {
     let dir = if rel_prefix.is_empty() {
         root.to_path_buf()
@@ -137,34 +204,67 @@ fn pack_dir_recursive(
 
     for entry in sorted {
         let name_os = entry.file_name();
-        let name = name_os.to_string_lossy();
+        let Some(name) = name_os.to_str() else {
+            if mode.rejects_dangerous() {
+                return Err(SandboxError::StagingError(
+                    "refusing non-UTF8 path during sync-back".to_owned(),
+                ));
+            }
+            continue;
+        };
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
             SandboxError::StagingError(format!("metadata failed for '{}': {e}", name))
         })?;
         let ft = meta.file_type();
+        let rel = if rel_prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
         // Never follow or include symlinks.
         if ft.is_symlink() {
+            if mode.rejects_dangerous() {
+                return Err(SandboxError::StagingError(format!(
+                    "refusing to sync back symlink '{rel}'"
+                )));
+            }
             continue;
         }
         if ft.is_dir() {
-            if is_staging_excluded_dir(&name) {
+            if is_staging_excluded_dir(name) || is_danger_filename(name) {
+                if mode.rejects_dangerous() {
+                    return Err(SandboxError::StagingError(format!(
+                        "refusing to sync back protected/excluded directory '{rel}'"
+                    )));
+                }
                 continue;
             }
-            let rel = if rel_prefix.is_empty() {
-                name.to_string()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
+            if mode.rejects_dangerous() {
+                validate_sync_component(name, &rel)?;
+            }
             let hdr = build_ustar_header(&format!("{rel}/"), 0, 0o755, b'5')?;
-            out.extend_from_slice(&hdr);
-            pack_dir_recursive(root, &rel, out, total_bytes, total_files)?;
+            append_tar_bytes(out, &hdr, mode.context())?;
+            pack_dir_recursive(root, &rel, out, total_bytes, total_files, mode)?;
             continue;
         }
         if !ft.is_file() {
+            if mode.rejects_dangerous() {
+                return Err(SandboxError::StagingError(format!(
+                    "refusing to sync back non-regular entry '{rel}'"
+                )));
+            }
             continue;
         }
-        if is_danger_filename(&name) {
+        if is_danger_filename(name) {
+            if mode.rejects_dangerous() {
+                return Err(SandboxError::StagingError(format!(
+                    "refusing to sync back protected/excluded entry '{rel}'"
+                )));
+            }
             continue;
+        }
+        if mode.rejects_dangerous() {
+            validate_sync_component(name, &rel)?;
         }
         *total_files += 1;
         if *total_files > MAX_STAGE_FILES {
@@ -181,16 +281,14 @@ fn pack_dir_recursive(
         }
         let data = fs::read(entry.path())
             .map_err(|e| SandboxError::StagingError(format!("failed to read '{}': {e}", name)))?;
-        let rel = if rel_prefix.is_empty() {
-            name.to_string()
-        } else {
-            format!("{rel_prefix}/{name}")
-        };
         let hdr = build_ustar_header(&rel, data.len() as u64, 0o644, b'0')?;
-        out.extend_from_slice(&hdr);
-        out.extend_from_slice(&data);
+        append_tar_bytes(out, &hdr, mode.context())?;
+        append_tar_bytes(out, &data, mode.context())?;
         let pad = (TAR_BLOCK - (data.len() % TAR_BLOCK)) % TAR_BLOCK;
-        out.resize(out.len() + pad, 0);
+        if pad > 0 {
+            let zeros = [0u8; TAR_BLOCK];
+            append_tar_bytes(out, &zeros[..pad], mode.context())?;
+        }
     }
     Ok(())
 }
@@ -359,16 +457,18 @@ fn verify_canonical_sync_target(
     Ok(())
 }
 
-/// Validates and unpacks a tar stream produced from the WSL2 ext4 scratch workdir
-/// back into the Windows host `workdir`. Strictly rejects symlinks, special files,
-/// path traversal, and any case-insensitive danger/excluded filenames.
-pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<(), SandboxError> {
-    let workdir_canon = fs::canonicalize(workdir).map_err(|e| {
-        SandboxError::StagingError(format!(
-            "failed to canonicalize workdir '{}': {e}",
-            workdir.display()
-        ))
-    })?;
+struct ValidatedTarEntry {
+    parts: Vec<String>,
+    is_dir: bool,
+    payload_start: usize,
+    size: usize,
+}
+
+/// First pass: verifies checksums, types, path safety, Unicode-folded danger
+/// names, and file/byte/tar caps for the whole stream before any host write.
+fn parse_and_validate_tar(tar_bytes: &[u8]) -> Result<Vec<ValidatedTarEntry>, SandboxError> {
+    check_tar_size_limit(tar_bytes.len(), "sync-back")?;
+    let mut entries = Vec::new();
     let mut pos = 0usize;
     let mut total_bytes = 0usize;
     let mut total_files = 0usize;
@@ -385,7 +485,9 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
 
         let name = extract_cstr(&hdr[0..100])?;
         let prefix = extract_cstr(&hdr[345..500])?;
-        let size = parse_octal(&hdr[124..136])? as usize;
+        let size_u64 = parse_octal(&hdr[124..136])?;
+        let size = usize::try_from(size_u64)
+            .map_err(|_| SandboxError::StagingError("tar entry size too large".to_owned()))?;
         let typeflag = hdr[156];
 
         let full_rel = if prefix.is_empty() {
@@ -393,15 +495,16 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
         } else {
             format!("{prefix}/{name}")
         };
+        let padding = (TAR_BLOCK - (size % TAR_BLOCK)) % TAR_BLOCK;
         let padded_size = size
-            .checked_add((TAR_BLOCK - (size % TAR_BLOCK)) % TAR_BLOCK)
+            .checked_add(padding)
             .ok_or_else(|| SandboxError::StagingError("tar entry size overflow".to_owned()))?;
         if pos + padded_size > tar_bytes.len() {
             return Err(SandboxError::StagingError(
                 "truncated tar entry payload".to_owned(),
             ));
         }
-        let payload = &tar_bytes[pos..pos + size];
+        let payload_start = pos;
         pos += padded_size;
 
         // Allow only regular files ('0' or '\0') and directories ('5').
@@ -413,10 +516,13 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
         let Some(parts) = validate_sync_rel_path(&full_rel)? else {
             continue;
         };
-
         if typeflag == b'5' {
-            let dest = ensure_dir_components_no_symlinks(&workdir_canon, &parts)?;
-            verify_canonical_sync_target(&workdir_canon, &dest)?;
+            entries.push(ValidatedTarEntry {
+                parts,
+                is_dir: true,
+                payload_start,
+                size: 0,
+            });
             continue;
         }
 
@@ -432,10 +538,41 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
                 "sync-back exceeds byte cap ({MAX_STAGE_BYTES} bytes)"
             )));
         }
+        entries.push(ValidatedTarEntry {
+            parts,
+            is_dir: false,
+            payload_start,
+            size,
+        });
+    }
 
-        let (file_name, parent_parts) = parts
+    Ok(entries)
+}
+
+/// Validates and unpacks a tar stream produced from the staged scratch workdir
+/// back into the host `workdir`. Strictly rejects symlinks, special files,
+/// path traversal, and any Unicode-fold, case-insensitive danger/excluded
+/// filenames. All validation happens before the first host write.
+pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<(), SandboxError> {
+    let workdir_canon = fs::canonicalize(workdir).map_err(|e| {
+        SandboxError::StagingError(format!(
+            "failed to canonicalize workdir '{}': {e}",
+            workdir.display()
+        ))
+    })?;
+    let entries = parse_and_validate_tar(tar_bytes)?;
+
+    for entry in entries {
+        if entry.is_dir {
+            let dest = ensure_dir_components_no_symlinks(&workdir_canon, &entry.parts)?;
+            verify_canonical_sync_target(&workdir_canon, &dest)?;
+            continue;
+        }
+        let payload = &tar_bytes[entry.payload_start..entry.payload_start + entry.size];
+        let (file_name, parent_parts) = entry
+            .parts
             .split_last()
-            .ok_or_else(|| SandboxError::StagingError(format!("empty tar path '{full_rel}'")))?;
+            .ok_or_else(|| SandboxError::StagingError("empty tar path".to_owned()))?;
         let parent = ensure_dir_components_no_symlinks(&workdir_canon, parent_parts)?;
         verify_canonical_sync_target(&workdir_canon, &parent)?;
         let dest = parent.join(file_name);
@@ -480,6 +617,17 @@ mod tests {
         fs::write(root.join("server.PEM"), "pem").unwrap();
         fs::create_dir_all(root.join("sub")).unwrap();
         fs::write(root.join("sub/ok.txt"), "hello world").unwrap();
+        fs::create_dir_all(root.join(".SSH")).unwrap();
+        fs::write(root.join(".SSH/id_rsa"), "ssh private key").unwrap();
+        fs::create_dir_all(root.join("sub/.aws")).unwrap();
+        fs::write(root.join("sub/.aws/credentials"), "aws creds").unwrap();
+        fs::write(root.join("credentials"), "creds").unwrap();
+        fs::write(root.join("known_hosts"), "host key").unwrap();
+        fs::write(root.join(".netrc"), "machine x login y").unwrap();
+        fs::write(root.join("sub/id_ed25519"), "ssh key").unwrap();
+        fs::create_dir_all(root.join(".GİT/hooks")).unwrap();
+        fs::write(root.join(".GİT/hooks/pre-commit"), "evil unicode").unwrap();
+        fs::write(root.join("．ｅｎｖ"), "SECRET=2").unwrap();
 
         let tar = pack_workdir_to_tar(root).unwrap();
         let dst = TempDir::new().unwrap();
@@ -491,11 +639,19 @@ mod tests {
         );
         for excluded in [
             ".GIT",
+            ".GİT",
+            ".SSH",
             "target",
             ".ENV",
+            "．ｅｎｖ",
             "soul.md",
             "VALUES.MD",
             "server.PEM",
+            "credentials",
+            "known_hosts",
+            ".netrc",
+            "sub/.aws",
+            "sub/id_ed25519",
         ] {
             assert!(
                 !dst.path().join(excluded).exists(),
@@ -582,5 +738,94 @@ mod tests {
         tar.resize(TAR_BLOCK * 4, 0);
         assert!(unpack_safe_tar_to_workdir(&tar, dst.path()).is_err());
         assert!(!outside.path().join("escape.txt").exists());
+    }
+
+    fn one_file_tar(name: &str, data: &[u8]) -> Vec<u8> {
+        let mut tar = build_ustar_header(name, data.len() as u64, 0o644, b'0')
+            .unwrap()
+            .to_vec();
+        tar.extend_from_slice(data);
+        let padded = tar.len().div_ceil(TAR_BLOCK) * TAR_BLOCK;
+        tar.resize(padded + TAR_BLOCK * 2, 0);
+        tar
+    }
+
+    #[test]
+    fn pack_sync_back_rejects_dangerous_and_credential_entries() {
+        for bad in [
+            ".git/hooks/pre-commit",
+            ".GİT/hooks/pre-commit",
+            "．ｅｎｖ",
+            ".ssh/id_rsa",
+            "sub/.aws/credentials",
+            "credentials",
+            "known_hosts",
+            "id_ed25519",
+            "target/out.bin",
+        ] {
+            let src = TempDir::new().unwrap();
+            let path = src.path().join(bad);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "bad").unwrap();
+            fs::write(src.path().join("ok.txt"), "ok").unwrap();
+            let err = pack_sync_back_tar(src.path())
+                .expect_err(&format!("expected sync-back rejection for '{bad}'"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains("sync back") && msg.contains("protected/excluded"),
+                "unclear error for '{bad}': {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn unpack_rejects_unicode_credential_aliases_before_any_write() {
+        let dst = TempDir::new().unwrap();
+        for bad in [
+            ".GİT/hooks/pre-commit",
+            "．ｅｎｖ",
+            "ｓｏｕｌ.ｍｄ",
+            ".SSH/id_rsa",
+            "sub/.aws/credentials",
+            "Credentials",
+            "known_hosts",
+            "id_ecdsa",
+        ] {
+            let mut tar = one_file_tar("safe.txt", b"safe");
+            // Append a second entry with the dangerous name.
+            let hdr = build_ustar_header(bad, 3, 0o644, b'0').unwrap();
+            tar.truncate(tar.len() - TAR_BLOCK * 2);
+            tar.extend_from_slice(&hdr);
+            tar.extend_from_slice(b"bad");
+            let pad = (TAR_BLOCK - (3 % TAR_BLOCK)) % TAR_BLOCK;
+            tar.resize(tar.len() + pad + TAR_BLOCK * 2, 0);
+            assert!(
+                unpack_safe_tar_to_workdir(&tar, dst.path()).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+            assert!(
+                !dst.path().join("safe.txt").exists(),
+                "dangerous entry '{bad}' must be rejected before any host write"
+            );
+        }
+    }
+
+    #[test]
+    fn tar_size_cap_returns_clear_error() {
+        assert!(check_tar_size_limit(MAX_TAR_BYTES, "sync-back").is_ok());
+        let err = check_tar_size_limit(MAX_TAR_BYTES + 1, "sync-back").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("sync-back tar exceeds maximum size"),
+            "unexpected error: {err}"
+        );
+        let dst = TempDir::new().unwrap();
+        let oversized = vec![0u8; MAX_TAR_BYTES + 1];
+        let err = unpack_safe_tar_to_workdir(&oversized, dst.path()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("sync-back tar exceeds maximum size"),
+            "unexpected error: {err}"
+        );
     }
 }

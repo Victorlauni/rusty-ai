@@ -7,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 
 pub const DEFAULT_WSL_DISTRO: &str = "FedoraLinux-43";
 pub const ENV_WSL_DISTRO: &str = "RUSTY_AI_SANDBOX_WSL_DISTRO";
@@ -577,7 +578,7 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
 
     // Refuse any path inside sensitive credential/runtime directories on all platforms.
     for seg in cmp.split('/') {
-        let seg_lower = seg.to_ascii_lowercase();
+        let seg_lower = fold_name_for_policy(seg);
         if matches!(
             seg_lower.as_str(),
             ".git" | ".ssh" | ".orca" | ".gnupg" | ".aws" | ".kube" | ".docker"
@@ -592,24 +593,99 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
     Ok(clean)
 }
 
-/// Returns `true` if `name` is a case-insensitive danger filename that must
-/// be masked on Linux or excluded during Windows->WSL2 staging/sync-back.
-pub fn is_danger_filename(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower == ".git"
-        || lower == ".env"
-        || lower.starts_with(".env.")
-        || lower == "soul.md"
-        || lower == "values.md"
-        || is_blocked_filename(&lower).is_some()
+/// Folds a filename for policy comparisons: NFKC compatibility normalization
+/// (so fullwidth/mathematical/compatibility forms collapse to ASCII), Unicode
+/// lowercasing, and removal of combining marks (so e.g. `.GİT` folds to `.git`).
+pub fn fold_name_for_policy(name: &str) -> String {
+    let nfkc: String = name.nfkc().collect();
+    let lower = nfkc.to_lowercase();
+    let mut out = String::with_capacity(lower.len());
+    for ch in lower.chars() {
+        let cp = ch as u32;
+        // Drop combining marks (e.g. the dot left by lowercasing U+0130).
+        if (0x0300..=0x036F).contains(&cp)
+            || (0x1AB0..=0x1AFF).contains(&cp)
+            || (0x1DC0..=0x1DFF).contains(&cp)
+            || (0x20D0..=0x20FF).contains(&cp)
+            || (0xFE20..=0xFE2F).contains(&cp)
+        {
+            continue;
+        }
+        match ch {
+            '\u{017F}' | '\u{03C2}' => out.push('s'),
+            '\u{0131}' => out.push('i'),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
-/// Returns `true` if `name` is a directory skipped during Windows->WSL2 staging
-/// (case-insensitive `.git`, `target`, `node_modules`).
+const CREDENTIAL_DIR_NAMES: [&str; 7] = [
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".docker",
+    ".azure",
+    ".password-store",
+];
+
+fn is_credential_dir_folded(folded: &str) -> bool {
+    CREDENTIAL_DIR_NAMES.contains(&folded)
+}
+
+fn is_credential_filename_folded(folded: &str) -> bool {
+    matches!(
+        folded,
+        ".netrc"
+            | "_netrc"
+            | "credentials"
+            | "credentials.json"
+            | "credentials.yaml"
+            | "credentials.yml"
+            | "credentials.yml.enc"
+            | "known_hosts"
+            | "authorized_keys"
+            | "id_dsa"
+            | "id_ecdsa"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa_sk"
+            | "id_ed25519_sk"
+            | ".git-credentials"
+            | ".npmrc"
+            | ".pypirc"
+            | ".pgpass"
+            | ".htpasswd"
+            | ".dockercfg"
+            | ".vault-token"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+    )
+}
+
+/// Returns `true` if `name` is a Unicode-fold, case-insensitive danger
+/// filename that must be masked or excluded from staging/sync-back.
+pub fn is_danger_filename(name: &str) -> bool {
+    let folded = fold_name_for_policy(name);
+    folded == ".git"
+        || folded == ".env"
+        || folded.starts_with(".env.")
+        || folded == "soul.md"
+        || folded == "values.md"
+        || is_blocked_filename(&folded).is_some()
+        || is_credential_filename_folded(&folded)
+}
+
+/// Returns `true` if `name` is a directory skipped during staging and refused
+/// on sync-back (Unicode-folded `.git`, build dirs, credential stores).
 pub fn is_staging_excluded_dir(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git")
-        || name.eq_ignore_ascii_case("target")
-        || name.eq_ignore_ascii_case("node_modules")
+    let folded = fold_name_for_policy(name);
+    folded == ".git"
+        || folded == "target"
+        || folded == "node_modules"
+        || is_credential_dir_folded(&folded)
 }
 
 /// Bounded walk (max depth 32, never following symlinks) discovering files and
@@ -652,7 +728,8 @@ fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTre
         if ft.is_symlink() {
             continue;
         }
-        if name.eq_ignore_ascii_case(".git") {
+        let folded = fold_name_for_policy(&name);
+        if folded == ".git" {
             if ft.is_file() {
                 out.insert(DangerMask {
                     rel_path: rel,
@@ -664,6 +741,13 @@ fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTre
                     kind: DangerMaskKind::Dir,
                 });
             }
+            continue;
+        }
+        if ft.is_dir() && is_credential_dir_folded(&folded) {
+            out.insert(DangerMask {
+                rel_path: rel,
+                kind: DangerMaskKind::Dir,
+            });
             continue;
         }
         if ft.is_file() && is_danger_filename(&name) {
@@ -851,6 +935,56 @@ mod tests {
         let nested_git = tmp.path().join("repo/.git/hooks");
         fs::create_dir_all(&nested_git).unwrap();
         assert!(validate_workdir(&nested_git).is_err());
+    }
+
+    #[test]
+    fn unicode_compat_and_casefold_aliases_are_dangerous() {
+        for bad in [
+            ".GİT",
+            "．ｇｉｔ",
+            "ｓｏｕｌ.ｍｄ",
+            "𝔰𝔬𝔲𝔩.𝔪𝔡",
+            ".ＥＮＶ",
+            ".env.production",
+            "SOUL.MD",
+            "Values.md",
+            "credentials",
+            "Credentials.json",
+            "known_hosts",
+            "id_ed25519",
+            ".netrc",
+            "server.PEM",
+        ] {
+            assert!(
+                is_danger_filename(bad),
+                "expected danger filename for '{bad}' (folded='{}')",
+                fold_name_for_policy(bad)
+            );
+        }
+        for excluded_dir in [
+            ".GIT",
+            "．ｇｉｔ",
+            ".SSH",
+            ".aws",
+            ".Gnupg",
+            ".kube",
+            ".docker",
+            "target",
+            "node_modules",
+        ] {
+            assert!(
+                is_staging_excluded_dir(excluded_dir),
+                "expected excluded dir for '{excluded_dir}' (folded='{}')",
+                fold_name_for_policy(excluded_dir)
+            );
+        }
+        for safe in ["readme.md", "src", ".github", "credentials_helper.rs"] {
+            assert!(!is_danger_filename(safe), "unexpected danger: {safe}");
+            assert!(
+                !is_staging_excluded_dir(safe),
+                "unexpected excluded dir: {safe}"
+            );
+        }
     }
 
     #[test]

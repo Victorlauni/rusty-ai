@@ -1,5 +1,3 @@
-#[cfg(not(windows))]
-use crate::policy::discover_danger_masks;
 use crate::policy::{DangerMask, DangerMaskKind, SandboxConfig, SandboxError, SandboxProfile};
 use rusty_ai_core::secrets::redact_secret_like;
 use rusty_ai_core::text::{fence_untrusted, FencedContent};
@@ -392,7 +390,7 @@ async fn wsl_push_tar(
 
 #[cfg(windows)]
 async fn wsl_pull_tar(distro: &str, stage_work: &str) -> Result<Vec<u8>, SandboxError> {
-    let out = Command::new("wsl.exe")
+    let mut child = Command::new("wsl.exe")
         .args([
             "-d",
             distro,
@@ -408,16 +406,67 @@ async fn wsl_pull_tar(distro: &str, stage_work: &str) -> Result<Vec<u8>, Sandbox
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
-        .await
+        .spawn()
         .map_err(|e| SandboxError::StagingError(format!("tar -cf failed: {e}")))?;
-    if !out.status.success() {
+    let mut stdout = child.stdout.take().ok_or_else(|| {
+        SandboxError::StagingError("tar -cf did not expose stdout pipe".to_owned())
+    })?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        match stderr_pipe {
+            Some(p) => read_bounded_stream(p, 64 * 1024).await.0,
+            None => String::new(),
+        }
+    });
+
+    let mut out: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut exceeded = false;
+    loop {
+        match stdout.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let fits = out
+                    .len()
+                    .checked_add(n)
+                    .is_some_and(|len| len <= crate::tar_stage::MAX_TAR_BYTES);
+                if !fits {
+                    exceeded = true;
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = stderr_task.await;
+                return Err(SandboxError::StagingError(format!(
+                    "failed reading tar from WSL2: {e}"
+                )));
+            }
+        }
+    }
+    if exceeded {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let _ = stderr_task.await;
         return Err(SandboxError::StagingError(format!(
-            "tar -cf failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            "sync-back tar exceeds maximum size ({} bytes)",
+            crate::tar_stage::MAX_TAR_BYTES
         )));
     }
-    Ok(out.stdout)
+    let status = child
+        .wait()
+        .await
+        .map_err(|e| SandboxError::StagingError(format!("tar -cf wait failed: {e}")))?;
+    let stderr = stderr_task.await.unwrap_or_default();
+    if !status.success() {
+        return Err(SandboxError::StagingError(format!(
+            "tar -cf failed: {}",
+            stderr.trim()
+        )));
+    }
+    Ok(out)
 }
 
 /// Executes a command inside the `bwrap` sandbox (WSL2 on Windows, native on Linux).
@@ -430,23 +479,15 @@ pub async fn run_sandboxed(
     let timeout_dur = cfg.clamped_timeout();
     let max_out = cfg.clamped_max_output_bytes();
 
-    // On Windows we stage into Linux-native ext4 and exclude danger paths before
-    // entering bwrap (never mounting DrvFs directly), so no VFS danger masks are needed.
-    #[cfg(windows)]
-    let danger_masks: Vec<DangerMask> = Vec::new();
-    #[cfg(not(windows))]
-    let danger_masks = canon_workdir
-        .as_deref()
-        .map(discover_danger_masks)
-        .unwrap_or_default();
-
+    // Both Windows (WSL2 ext4 staging) and Linux (private filtered staging copy)
+    // exclude danger paths before entering bwrap and sync back with filters, so
+    // no VFS danger masks over a host bind mount are passed at runtime.
     #[cfg(windows)]
     {
         run_sandboxed_wsl(
             cfg,
             &normalized_hosts,
             canon_workdir.as_deref(),
-            &danger_masks,
             cmd_and_args,
             timeout_dur,
             max_out,
@@ -460,7 +501,6 @@ pub async fn run_sandboxed(
             cfg,
             &normalized_hosts,
             canon_workdir.as_deref(),
-            &danger_masks,
             cmd_and_args,
             timeout_dur,
             max_out,
@@ -470,13 +510,7 @@ pub async fn run_sandboxed(
 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (
-            normalized_hosts,
-            canon_workdir,
-            danger_masks,
-            timeout_dur,
-            max_out,
-        );
+        let _ = (normalized_hosts, canon_workdir, timeout_dur, max_out);
         Err(SandboxError::BwrapUnavailable(
             "bwrap sandbox is only supported on Linux and Windows (via WSL2)".to_owned(),
         ))
@@ -488,7 +522,6 @@ async fn run_sandboxed_wsl(
     cfg: &SandboxConfig,
     normalized_hosts: &[String],
     canon_workdir: Option<&std::path::Path>,
-    danger_masks: &[DangerMask],
     cmd_and_args: &[String],
     timeout_dur: std::time::Duration,
     max_out: usize,
@@ -522,7 +555,6 @@ async fn run_sandboxed_wsl(
             cfg,
             normalized_hosts,
             &workdir_guest,
-            danger_masks,
             cmd_and_args,
             timeout_dur,
             &linux_timeout_secs,
@@ -532,7 +564,7 @@ async fn run_sandboxed_wsl(
         )
         .await
     } else {
-        let bwrap_args = build_bwrap_args(cfg, &workdir_guest, danger_masks, None, cmd_and_args)?;
+        let bwrap_args = build_bwrap_args(cfg, &workdir_guest, &[], None, cmd_and_args)?;
         let mut cmd = Command::new("wsl.exe");
         if staged_dir.is_none() {
             cmd.args([
@@ -570,12 +602,16 @@ async fn run_sandboxed_wsl(
     if let Some((stage_root, stage_work)) = staged_dir {
         if let (Ok(ref res), Some(win_dir)) = (&exec_res, canon_workdir) {
             if cfg.workdir_writable && !res.timed_out {
-                if let Ok(out_tar) = wsl_pull_tar(&cfg.wsl_distro, &stage_work).await {
-                    if let Err(e) = crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, win_dir)
-                    {
+                let out_tar = match wsl_pull_tar(&cfg.wsl_distro, &stage_work).await {
+                    Ok(tar) => tar,
+                    Err(e) => {
                         wsl_remove_stage_dir(&cfg.wsl_distro, &stage_root).await;
                         return Err(e);
                     }
+                };
+                if let Err(e) = crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, win_dir) {
+                    wsl_remove_stage_dir(&cfg.wsl_distro, &stage_root).await;
+                    return Err(e);
                 }
             }
         }
@@ -591,7 +627,6 @@ async fn run_wsl_egress(
     cfg: &SandboxConfig,
     normalized_hosts: &[String],
     workdir_guest: &str,
-    danger_masks: &[DangerMask],
     cmd_and_args: &[String],
     timeout_dur: std::time::Duration,
     linux_timeout_secs: &str,
@@ -618,7 +653,7 @@ async fn run_wsl_egress(
     let bwrap_args = build_bwrap_args(
         cfg,
         workdir_guest,
-        danger_masks,
+        &[],
         Some("__RUSTY_AI_EGRESS_SOCK__"),
         cmd_and_args,
     )?;
@@ -734,7 +769,6 @@ async fn run_sandboxed_linux(
     cfg: &SandboxConfig,
     normalized_hosts: &[String],
     canon_workdir: Option<&std::path::Path>,
-    danger_masks: &[DangerMask],
     cmd_and_args: &[String],
     timeout_dur: std::time::Duration,
     max_out: usize,
@@ -744,19 +778,35 @@ async fn run_sandboxed_linux(
     let backend = "linux:bwrap".to_owned();
     let started = Instant::now();
 
+    // Never bind-mount the host workdir directly: per-path `.git` masks over a
+    // writable host bind can be bypassed by renaming a parent directory. Stage
+    // a filtered private copy (same tar filters as Windows) and sync back with
+    // filters instead.
+    let staged_workdir = match canon_workdir {
+        Some(host_dir) => {
+            let tar_bytes = crate::tar_stage::pack_workdir_to_tar(host_dir)?;
+            let stage = tempfile::TempDir::new()?;
+            std::fs::set_permissions(stage.path(), std::fs::Permissions::from_mode(0o700))?;
+            crate::tar_stage::unpack_safe_tar_to_workdir(&tar_bytes, stage.path())?;
+            Some(stage)
+        }
+        None => None,
+    };
     let scratch_dir = if canon_workdir.is_none() {
-        Some(tempfile::TempDir::new()?)
+        let scratch = tempfile::TempDir::new()?;
+        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))?;
+        Some(scratch)
     } else {
         None
     };
-    let workdir_guest = match canon_workdir {
-        Some(p) => p.to_string_lossy().into_owned(),
-        None => scratch_dir
-            .as_ref()
-            .unwrap()
-            .path()
-            .to_string_lossy()
-            .into_owned(),
+    let workdir_guest = match (&staged_workdir, &scratch_dir) {
+        (Some(stage), _) => stage.path().to_string_lossy().into_owned(),
+        (None, Some(scratch)) => scratch.path().to_string_lossy().into_owned(),
+        (None, None) => {
+            return Err(SandboxError::BwrapUnavailable(
+                "missing staged or scratch workdir".to_owned(),
+            ))
+        }
     };
 
     let mut proxy_guard: Option<(tempfile::TempDir, tokio::task::JoinHandle<()>)> = None;
@@ -793,7 +843,7 @@ async fn run_sandboxed_linux(
     let bwrap_args = build_bwrap_args(
         cfg,
         &workdir_guest,
-        danger_masks,
+        &[],
         egress_sock_host.as_deref(),
         cmd_and_args,
     )?;
@@ -817,7 +867,20 @@ async fn run_sandboxed_linux(
     if let Some((_sock_dir, handle)) = proxy_guard {
         handle.abort();
     }
+
+    // Sync back filtered files ONLY if writable and execution did not time out.
+    if let (Some(host_dir), Some(stage)) = (canon_workdir, staged_workdir.as_ref()) {
+        if cfg.workdir_writable {
+            if let Ok(ref res) = result {
+                if !res.timed_out {
+                    let out_tar = crate::tar_stage::pack_sync_back_tar(stage.path())?;
+                    crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, host_dir)?;
+                }
+            }
+        }
+    }
     drop(scratch_dir);
+    drop(staged_workdir);
     result
 }
 

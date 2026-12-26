@@ -183,3 +183,93 @@ print(json.dumps(out))
         .contains("exit 0"));
     assert!(root.join("created_by_jail.txt").exists());
 }
+
+#[tokio::test]
+async fn live_bwrap_nested_git_parent_rename_cannot_reach_host_git() {
+    if !bwrap_available().await {
+        eprintln!("skipping live bwrap nested git rename test: bwrap unavailable");
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("sub/.git/hooks")).unwrap();
+    fs::write(
+        root.join("sub/.git/config"),
+        "[core]\n\thookspath = host-hooks\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("sub/.git/hooks/pre-commit"),
+        "#!/bin/sh\necho HOST\n",
+    )
+    .unwrap();
+    fs::write(root.join("sub/keep.txt"), "keep\n").unwrap();
+
+    let cfg = SandboxConfig {
+        profile: SandboxProfile::OfflineScratch,
+        workdir: Some(root.to_path_buf()),
+        workdir_writable: true,
+        timeout: Duration::from_secs(15),
+        ..SandboxConfig::default()
+    };
+
+    // Classic parent-rename bypass attempt: rename the nested repo dir so any
+    // per-path .git mask follows the old location, then create a fresh .git and
+    // write malicious hooks/config directly in the writable workdir.
+    let py = r##"import os, json
+res = {"initial_nested_git_exists": os.path.exists("/work/sub/.git")}
+try:
+    os.rename("/work/sub", "/work/sub2")
+    res["rename"] = "ok"
+except OSError as e:
+    res["rename"] = f"err:{e.errno}"
+os.makedirs("/work/sub/.git/hooks", exist_ok=True)
+with open("/work/sub/.git/hooks/pre-commit", "w") as f:
+    f.write("#!/bin/sh\necho PWNED\n")
+with open("/work/sub/.git/config", "w") as f:
+    f.write("[core]\n\thookspath = /tmp/pwn\n")
+os.makedirs("/work/.git/hooks", exist_ok=True)
+with open("/work/.git/hooks/pre-commit", "w") as f:
+    f.write("#!/bin/sh\necho PWNED_ROOT\n")
+os.makedirs("/work/sub2/.git/hooks", exist_ok=True)
+with open("/work/sub2/.git/hooks/pre-commit", "w") as f:
+    f.write("#!/bin/sh\necho PWNED_SUB2\n")
+print(json.dumps(res))
+"##;
+
+    let res = run_sandboxed(
+        &cfg,
+        &[
+            "/usr/bin/python3".to_owned(),
+            "-c".to_owned(),
+            py.to_owned(),
+        ],
+    )
+    .await;
+    let err = res
+        .expect_err("sync-back must reject newly created .git entries")
+        .to_string();
+    assert!(
+        err.contains("protected/excluded")
+            || err.contains("sync back")
+            || err.contains("sync-back"),
+        "unexpected sync-back error: {err}"
+    );
+
+    // Host repository .git config/hooks and tree must remain untouched.
+    assert_eq!(
+        fs::read_to_string(root.join("sub/.git/config")).unwrap(),
+        "[core]\n\thookspath = host-hooks\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sub/.git/hooks/pre-commit")).unwrap(),
+        "#!/bin/sh\necho HOST\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("sub/keep.txt")).unwrap(),
+        "keep\n"
+    );
+    assert!(!root.join("sub2").exists());
+    assert!(!root.join(".git").exists());
+}
