@@ -16,14 +16,19 @@ pub const TMP_SIZE_LIMIT_BYTES: &str = "67108864"; // 64 MiB
 /// Fixed POSIX wrapper executed inside WSL2 for scratch/offline invocations.
 /// Replaces `__RUSTY_AI_SBX_SCRATCH__` ONLY before `--`, runs `bwrap` under
 /// Linux `timeout --kill-after=2s <secs>`, disables globbing (`set -f`), and
-/// cleans up `$SBX_DIR` on `HUP INT TERM EXIT`.
+/// cleans up `$SBX_DIR` then exits with the proper status on `HUP INT TERM EXIT`.
 #[cfg(windows)]
 const WSL_SCRATCH_WRAPPER: &str = r#"set -f
 TIMEOUT_SECS="$1"; shift
 PLACEHOLDER="$1"; shift
 SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
 cleanup() { rm -rf "$SBX_DIR"; }
-trap cleanup HUP INT TERM EXIT
+on_exit() { status=$?; trap - EXIT; cleanup; exit "$status"; }
+on_signal() { status="$1"; trap - HUP INT TERM EXIT; cleanup; exit "$status"; }
+trap on_exit EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 i=0
 n=$#
 seen_sep=0
@@ -634,7 +639,12 @@ cleanup() {
     fi
     rm -rf "$SBX_DIR" "$SOCK_DIR"
 }
-trap cleanup HUP INT TERM EXIT
+on_exit() { status=$?; trap - EXIT; cleanup; exit "$status"; }
+on_signal() { status="$1"; trap - HUP INT TERM EXIT; cleanup; exit "$status"; }
+trap on_exit EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 HELPER="$1"; shift
 N_HOSTS="$1"; shift
 # Collect discrete --allow-host args in a separate subshell to avoid globbing/splitting.

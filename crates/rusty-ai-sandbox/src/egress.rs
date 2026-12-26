@@ -14,6 +14,7 @@ pub const DEFAULT_ALLOWED_PORTS: [u16; 2] = [80, 443];
 pub const DEFAULT_MAX_CONCURRENT_CONNS: usize = 16;
 pub const DEFAULT_MAX_BYTES_PER_CONN: usize = 2 * 1024 * 1024;
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const BUSY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -24,6 +25,7 @@ pub struct EgressPolicy {
     pub max_concurrent_conns: usize,
     pub max_bytes_per_conn: usize,
     pub idle_timeout: Duration,
+    pub total_timeout: Duration,
     #[cfg(test)]
     pub(crate) allow_loopback_for_tests: bool,
 }
@@ -39,6 +41,7 @@ impl EgressPolicy {
             max_concurrent_conns: DEFAULT_MAX_CONCURRENT_CONNS,
             max_bytes_per_conn: DEFAULT_MAX_BYTES_PER_CONN,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            total_timeout: DEFAULT_TOTAL_TIMEOUT,
             #[cfg(test)]
             allow_loopback_for_tests: false,
         }
@@ -211,12 +214,20 @@ async fn send_error_bounded<W: AsyncWrite + Unpin>(
     let _ = timeout(write_timeout, write_error_response(stream, status, reason)).await;
 }
 
+fn operation_deadline(idle_timeout: Duration, total_deadline: Instant) -> Instant {
+    let idle_deadline = Instant::now() + idle_timeout;
+    if idle_deadline < total_deadline {
+        idle_deadline
+    } else {
+        total_deadline
+    }
+}
+
 /// Reads request headers with a strict TOTAL deadline (preventing Slowloris stalls).
 async fn read_request_head<R: AsyncRead + Unpin>(
     stream: &mut R,
-    total_timeout: Duration,
+    deadline: Instant,
 ) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
-    let deadline = Instant::now() + total_timeout;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     loop {
@@ -388,7 +399,9 @@ async fn handle_client<S>(mut client: S, policy: Arc<EgressPolicy>) -> std::io::
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (head_bytes, leftover) = match read_request_head(&mut client, policy.idle_timeout).await {
+    let total_deadline = Instant::now() + policy.total_timeout;
+    let head_deadline = operation_deadline(policy.idle_timeout, total_deadline);
+    let (head_bytes, leftover) = match read_request_head(&mut client, head_deadline).await {
         Ok(v) => v,
         Err(msg) => {
             send_error_bounded(&mut client, 400, msg, policy.idle_timeout).await;
@@ -494,12 +507,15 @@ where
                 return Ok(());
             }
         };
-        if timeout(policy.idle_timeout, async {
-            client
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await?;
-            client.flush().await
-        })
+        if timeout_at(
+            operation_deadline(policy.idle_timeout, total_deadline),
+            async {
+                client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await?;
+                client.flush().await
+            },
+        )
         .await
         .is_err()
         {
@@ -509,9 +525,12 @@ where
         let mut remaining_budget = policy.max_bytes_per_conn;
         if !leftover.is_empty() {
             let keep = leftover.len().min(remaining_budget);
-            if timeout(policy.idle_timeout, upstream.write_all(&leftover[..keep]))
-                .await
-                .is_err()
+            if timeout_at(
+                operation_deadline(policy.idle_timeout, total_deadline),
+                upstream.write_all(&leftover[..keep]),
+            )
+            .await
+            .is_err()
             {
                 return Ok(());
             }
@@ -526,6 +545,7 @@ where
             &mut upstream,
             remaining_budget,
             policy.idle_timeout,
+            total_deadline,
         )
         .await;
         return Ok(());
@@ -668,9 +688,29 @@ where
             "connection" => {
                 for tok in val.split(',') {
                     let t = tok.trim().to_ascii_lowercase();
-                    if !t.is_empty() {
-                        connection_tokens.insert(t);
+                    if t.is_empty() {
+                        continue;
                     }
+                    if matches!(
+                        t.as_str(),
+                        "host"
+                            | "content-length"
+                            | "transfer-encoding"
+                            | "te"
+                            | "trailer"
+                            | "upgrade"
+                            | "connection"
+                    ) {
+                        send_error_bounded(
+                            &mut client,
+                            400,
+                            "Connection header must not nominate framing or routing headers",
+                            policy.idle_timeout,
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                    connection_tokens.insert(t);
                 }
             }
             _ => {}
@@ -736,6 +776,8 @@ where
     }
     for (name, val) in parsed_headers {
         let lower = name.to_ascii_lowercase();
+        let nominated_by_connection =
+            lower != "content-length" && connection_tokens.contains(&lower);
         if lower == "host"
             || lower == "connection"
             || lower == "keep-alive"
@@ -743,7 +785,7 @@ where
             || lower == "trailer"
             || lower == "upgrade"
             || lower.starts_with("proxy-")
-            || connection_tokens.contains(&lower)
+            || nominated_by_connection
         {
             continue;
         }
@@ -754,10 +796,13 @@ where
     }
     forward.push_str("Connection: close\r\n\r\n");
 
-    if timeout(policy.idle_timeout, async {
-        upstream.write_all(forward.as_bytes()).await?;
-        Ok::<(), std::io::Error>(())
-    })
+    if timeout_at(
+        operation_deadline(policy.idle_timeout, total_deadline),
+        async {
+            upstream.write_all(forward.as_bytes()).await?;
+            Ok::<(), std::io::Error>(())
+        },
+    )
     .await
     .is_err()
     {
@@ -770,9 +815,12 @@ where
         let mut remaining_body = content_length;
         if !leftover.is_empty() {
             let take = leftover.len().min(remaining_body).min(budget);
-            if timeout(policy.idle_timeout, upstream.write_all(&leftover[..take]))
-                .await
-                .is_err()
+            if timeout_at(
+                operation_deadline(policy.idle_timeout, total_deadline),
+                upstream.write_all(&leftover[..take]),
+            )
+            .await
+            .is_err()
             {
                 return Ok(());
             }
@@ -782,13 +830,21 @@ where
         let mut buf = [0u8; 8192];
         while remaining_body > 0 && budget > 0 {
             let want = buf.len().min(remaining_body).min(budget);
-            let n = match timeout(policy.idle_timeout, client.read(&mut buf[..want])).await {
+            let n = match timeout_at(
+                operation_deadline(policy.idle_timeout, total_deadline),
+                client.read(&mut buf[..want]),
+            )
+            .await
+            {
                 Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
                 Ok(Ok(n)) => n,
             };
-            if timeout(policy.idle_timeout, upstream.write_all(&buf[..n]))
-                .await
-                .is_err()
+            if timeout_at(
+                operation_deadline(policy.idle_timeout, total_deadline),
+                upstream.write_all(&buf[..n]),
+            )
+            .await
+            .is_err()
             {
                 return Ok(());
             }
@@ -796,27 +852,51 @@ where
             budget -= n;
         }
     }
-    let _ = timeout(policy.idle_timeout, upstream.flush()).await;
-    let _ = timeout(policy.idle_timeout, upstream.shutdown()).await;
+    let _ = timeout_at(
+        operation_deadline(policy.idle_timeout, total_deadline),
+        upstream.flush(),
+    )
+    .await;
+    let _ = timeout_at(
+        operation_deadline(policy.idle_timeout, total_deadline),
+        upstream.shutdown(),
+    )
+    .await;
 
     // One-way bounded response copy (prevents pipelining / Upgrade smuggling).
     let mut resp_buf = [0u8; 8192];
     while budget > 0 {
         let want = resp_buf.len().min(budget);
-        let n = match timeout(policy.idle_timeout, upstream.read(&mut resp_buf[..want])).await {
+        let n = match timeout_at(
+            operation_deadline(policy.idle_timeout, total_deadline),
+            upstream.read(&mut resp_buf[..want]),
+        )
+        .await
+        {
             Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
             Ok(Ok(n)) => n,
         };
-        if timeout(policy.idle_timeout, client.write_all(&resp_buf[..n]))
-            .await
-            .is_err()
+        if timeout_at(
+            operation_deadline(policy.idle_timeout, total_deadline),
+            client.write_all(&resp_buf[..n]),
+        )
+        .await
+        .is_err()
         {
             break;
         }
         budget -= n;
     }
-    let _ = timeout(policy.idle_timeout, client.flush()).await;
-    let _ = timeout(policy.idle_timeout, client.shutdown()).await;
+    let _ = timeout_at(
+        operation_deadline(policy.idle_timeout, total_deadline),
+        client.flush(),
+    )
+    .await;
+    let _ = timeout_at(
+        operation_deadline(policy.idle_timeout, total_deadline),
+        client.shutdown(),
+    )
+    .await;
     Ok(())
 }
 
@@ -825,6 +905,7 @@ async fn relay_bounded<A, B>(
     upstream: &mut B,
     max_bytes: usize,
     idle_timeout: Duration,
+    total_deadline: Instant,
 ) -> std::io::Result<usize>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -838,7 +919,12 @@ where
     let c_to_u = async move {
         let mut buf = [0u8; 8192];
         loop {
-            let n = match timeout(idle_timeout, c_r.read(&mut buf)).await {
+            let n = match timeout_at(
+                operation_deadline(idle_timeout, total_deadline),
+                c_r.read(&mut buf),
+            )
+            .await
+            {
                 Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                 Ok(Ok(n)) => n,
             };
@@ -847,9 +933,12 @@ where
                 break;
             }
             let keep = n.min(max_bytes - prev);
-            if timeout(idle_timeout, u_w.write_all(&buf[..keep]))
-                .await
-                .is_err()
+            if timeout_at(
+                operation_deadline(idle_timeout, total_deadline),
+                u_w.write_all(&buf[..keep]),
+            )
+            .await
+            .is_err()
             {
                 break;
             }
@@ -857,14 +946,23 @@ where
                 break;
             }
         }
-        let _ = timeout(idle_timeout, u_w.shutdown()).await;
+        let _ = timeout_at(
+            operation_deadline(idle_timeout, total_deadline),
+            u_w.shutdown(),
+        )
+        .await;
     };
 
     let t2 = Arc::clone(&total);
     let u_to_c = async move {
         let mut buf = [0u8; 8192];
         loop {
-            let n = match timeout(idle_timeout, u_r.read(&mut buf)).await {
+            let n = match timeout_at(
+                operation_deadline(idle_timeout, total_deadline),
+                u_r.read(&mut buf),
+            )
+            .await
+            {
                 Ok(Ok(0)) | Err(_) | Ok(Err(_)) => break,
                 Ok(Ok(n)) => n,
             };
@@ -873,9 +971,12 @@ where
                 break;
             }
             let keep = n.min(max_bytes - prev);
-            if timeout(idle_timeout, c_w.write_all(&buf[..keep]))
-                .await
-                .is_err()
+            if timeout_at(
+                operation_deadline(idle_timeout, total_deadline),
+                c_w.write_all(&buf[..keep]),
+            )
+            .await
+            .is_err()
             {
                 break;
             }
@@ -883,7 +984,11 @@ where
                 break;
             }
         }
-        let _ = timeout(idle_timeout, c_w.shutdown()).await;
+        let _ = timeout_at(
+            operation_deadline(idle_timeout, total_deadline),
+            c_w.shutdown(),
+        )
+        .await;
     };
 
     tokio::join!(c_to_u, u_to_c);
@@ -996,6 +1101,19 @@ mod tests {
             ),
             // Extra token on request line
             ("GET http://example.com/ HTTP/1.1 EXTRA\r\nHost: example.com\r\n\r\n", "400"),
+            // Connection header nominating framing/routing headers
+            (
+                "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: content-length\r\nContent-Length: 5\r\n\r\nhello",
+                "400",
+            ),
+            (
+                "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: transfer-encoding\r\nContent-Length: 5\r\n\r\nhello",
+                "400",
+            ),
+            (
+                "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: host\r\n\r\n",
+                "400",
+            ),
         ];
 
         for (req, expected_code) in cases {
@@ -1028,9 +1146,15 @@ mod tests {
             got
         });
 
-        let relayed = relay_bounded(&mut c, &mut a, 1024, Duration::from_secs(2))
-            .await
-            .unwrap();
+        let relayed = relay_bounded(
+            &mut c,
+            &mut a,
+            1024,
+            Duration::from_secs(2),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
         assert!(relayed >= 1024);
         let got = reader.await.unwrap();
         writer.abort();
@@ -1038,6 +1162,45 @@ mod tests {
             got.len() <= 1024,
             "expected <=1024 bytes, got {}",
             got.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_enforces_absolute_total_deadline_against_trickling_client() {
+        let (mut a, mut b) = tokio::io::duplex(4096);
+        let (mut c, mut d) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            for _ in 0..500 {
+                if d.write_all(b"X").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let _ = d.shutdown().await;
+        });
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let _ = b.read_to_end(&mut got).await;
+            got
+        });
+
+        let started = Instant::now();
+        let relayed = relay_bounded(
+            &mut c,
+            &mut a,
+            1_000_000,
+            Duration::from_secs(5),
+            started + Duration::from_millis(150),
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        writer.abort();
+        reader.abort();
+        assert!(relayed > 0);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "relay exceeded absolute deadline: elapsed={elapsed:?}"
         );
     }
 }

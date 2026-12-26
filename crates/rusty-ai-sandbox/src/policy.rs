@@ -320,13 +320,27 @@ pub fn validate_allow_host(raw: &str) -> Result<String, SandboxError> {
 }
 
 fn is_secret_like_env_key(upper: &str) -> bool {
-    const MARKERS: [&str; 6] = [
+    const MARKERS: [&str; 20] = [
         "SECRET",
         "TOKEN",
         "API_KEY",
+        "APIKEY",
+        "ACCESS_KEY",
+        "ACCESS_KEY_ID",
+        "PRIVATE_KEY",
         "PASSWORD",
         "PASSWD",
-        "PRIVATE_KEY",
+        "PASSPHRASE",
+        "CREDENTIAL",
+        "CREDENTIALS",
+        "AUTH",
+        "AUTH_KEY",
+        "SIGNING_KEY",
+        "ENCRYPTION_KEY",
+        "MASTER_KEY",
+        "SESSION_KEY",
+        "SESSION_TOKEN",
+        "CONNECTION_STRING",
     ];
     MARKERS.iter().any(|m| {
         upper == *m
@@ -566,7 +580,7 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
         let seg_lower = seg.to_ascii_lowercase();
         if matches!(
             seg_lower.as_str(),
-            ".ssh" | ".orca" | ".gnupg" | ".aws" | ".kube" | ".docker"
+            ".git" | ".ssh" | ".orca" | ".gnupg" | ".aws" | ".kube" | ".docker"
         ) {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
@@ -772,6 +786,14 @@ mod tests {
             "API_KEY",
             "DB_PASSWORD",
             "PRIVATE_KEY_DATA",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_ACCESS_KEY",
+            "ACCESS_KEY_ID",
+            "MY_APIKEY",
+            "GCP_SERVICE_ACCOUNT_CREDENTIALS",
+            "SIGNING_KEY",
+            "DB_PASSPHRASE",
+            "CONNECTION_STRING",
         ] {
             let mut m = BTreeMap::new();
             m.insert(bad_key.to_owned(), "val".to_owned());
@@ -816,7 +838,9 @@ mod tests {
         }
         let tmp = TempDir::new().unwrap();
         assert!(validate_workdir(tmp.path()).is_ok());
-        for sensitive in [".ssh", ".orca", ".gnupg", ".aws", ".kube", ".docker"] {
+        for sensitive in [
+            ".git", ".ssh", ".orca", ".gnupg", ".aws", ".kube", ".docker",
+        ] {
             let dir = tmp.path().join(sensitive);
             fs::create_dir_all(&dir).unwrap();
             assert!(
@@ -824,6 +848,9 @@ mod tests {
                 "expected {sensitive} rejected"
             );
         }
+        let nested_git = tmp.path().join("repo/.git/hooks");
+        fs::create_dir_all(&nested_git).unwrap();
+        assert!(validate_workdir(&nested_git).is_err());
     }
 
     #[test]

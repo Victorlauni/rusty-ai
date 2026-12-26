@@ -88,7 +88,7 @@ fn secret_rules() -> &'static [SecretRule] {
             SecretRule {
                 id: "generic_high_signal_secret",
                 regex: Regex::new(
-                    r#"(?i)\b(?:aws_secret_access_key|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?token|client[_-]?secret)\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{24,})["']?"#,
+                    r#"(?i)\b[A-Za-z0-9_-]*(?:aws_(?:secret_)?access_key(?:_id)?|access[_-]?key(?:_id)?|api[_-]?key|api_?key|secret[_-]?key|(?:access|auth|refresh|session|private|bearer)[_-]?token|client[_-]?secret|credential(?:s)?|signing[_-]?key|encryption[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{20,})["']?"#,
                 )
                 .unwrap(),
                 secret_group: 1,
@@ -343,10 +343,25 @@ mod tests {
                 line_number: idx + 1,
                 content: sample.clone(),
             }]);
-            assert_eq!(findings.len(), 1, "unexpected findings for {expected_rule}: {findings:?}");
+            assert_eq!(
+                findings.len(),
+                1,
+                "unexpected findings for {expected_rule}: {findings:?}"
+            );
             assert_eq!(findings[0].rule_id, *expected_rule);
             assert!(!findings[0].masked_preview.contains(sample));
         }
+    }
+
+    #[test]
+    fn detects_credential_like_key_suffixes_without_prefix_patterns() {
+        let findings = scan_text_strict("AWS_ACCESS_KEY_ID = \"ABCDEFGHIJKLMNOPQRST\"");
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].rule_id, "generic_high_signal_secret");
+
+        let creds = scan_text_strict("GCP_SERVICE_ACCOUNT_CREDENTIALS=abcdefghijklmnopqrst");
+        assert_eq!(creds.len(), 1, "findings: {creds:?}");
+        assert_eq!(creds[0].rule_id, "generic_high_signal_secret");
     }
 
     #[test]
@@ -388,15 +403,20 @@ mod tests {
         let ant = fake_anthropic();
         let hf = fake_hf();
         let gen_line = fake_generic_line();
-        let input = format!("a={ant} b={hf} {gen_line} api_key=your_example_placeholder_value_12345");
+        let input =
+            format!("a={ant} b={hf} {gen_line} api_key=your_example_placeholder_value_12345");
         let res = redact_secret_like(&input);
         assert_eq!(res.redaction_count, 3);
         assert!(!res.redacted_text.contains(&ant));
         assert!(!res.redacted_text.contains(&hf));
         assert!(res.redacted_text.contains("[REDACTED:anthropic_api_key]"));
         assert!(res.redacted_text.contains("[REDACTED:huggingface_token]"));
-        assert!(res.redacted_text.contains("api_key = \"[REDACTED:generic_high_signal_secret]\""));
-        assert!(res.redacted_text.contains("your_example_placeholder_value_12345"));
+        assert!(res
+            .redacted_text
+            .contains("api_key = \"[REDACTED:generic_high_signal_secret]\""));
+        assert!(res
+            .redacted_text
+            .contains("your_example_placeholder_value_12345"));
     }
 
     #[test]

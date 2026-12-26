@@ -1,6 +1,6 @@
 use crate::policy::{is_danger_filename, is_staging_excluded_dir, SandboxError};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 pub const MAX_STAGE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STAGE_FILES: usize = 2_000;
@@ -195,6 +195,81 @@ fn pack_dir_recursive(
     Ok(())
 }
 
+fn is_windows_reserved_device_component(seg: &str) -> bool {
+    let base = seg
+        .split('.')
+        .next()
+        .unwrap_or(seg)
+        .trim_end_matches([' ', '.']);
+    if base.is_empty() {
+        return false;
+    }
+    let upper = base.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) {
+        return true;
+    }
+    if upper.len() == 4 {
+        let bytes = upper.as_bytes();
+        if (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+            && (b'1'..=b'9').contains(&bytes[3])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects conventional 8.3 short-name aliases (e.g. `GIT~1`, `PROGRA~1.TXT`).
+fn is_windows_8_3_alias_component(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg);
+    let Some((base, tail)) = stem.rsplit_once('~') else {
+        return false;
+    };
+    base.chars().count() <= 8
+        && !tail.is_empty()
+        && tail.len() <= 9
+        && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn validate_sync_component(seg: &str, raw: &str) -> Result<(), SandboxError> {
+    if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
+        return Err(SandboxError::StagingError(format!(
+            "unsafe tar path component '{seg}' in '{raw}'"
+        )));
+    }
+    if seg.chars().any(|c| c.is_control()) {
+        return Err(SandboxError::StagingError(format!(
+            "control character in tar path component '{seg}' in '{raw}'"
+        )));
+    }
+    // NTFS silently strips trailing dots/spaces, so `.git.`/`.env ` would alias
+    // the protected host entries on sync-back.
+    if seg.ends_with('.') || seg.ends_with(' ') {
+        return Err(SandboxError::StagingError(format!(
+            "refusing NTFS-aliasing component ending in dot/space '{seg}' in '{raw}'"
+        )));
+    }
+    if is_windows_reserved_device_component(seg) {
+        return Err(SandboxError::StagingError(format!(
+            "refusing Windows reserved device name '{seg}' in '{raw}'"
+        )));
+    }
+    if is_windows_8_3_alias_component(seg) {
+        return Err(SandboxError::StagingError(format!(
+            "refusing Windows 8.3 short-name alias '{seg}' in '{raw}'"
+        )));
+    }
+    if is_danger_filename(seg) || is_staging_excluded_dir(seg) {
+        return Err(SandboxError::StagingError(format!(
+            "refusing to sync back protected/excluded entry '{seg}' in '{raw}'"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_sync_rel_path(raw: &str) -> Result<Option<Vec<String>>, SandboxError> {
     let mut trimmed = raw.trim_end_matches('/');
     while let Some(rest) = trimmed.strip_prefix("./") {
@@ -210,25 +285,90 @@ fn validate_sync_rel_path(raw: &str) -> Result<Option<Vec<String>>, SandboxError
     }
     let mut parts = Vec::new();
     for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
-            return Err(SandboxError::StagingError(format!(
-                "unsafe tar path component '{seg}' in '{raw}'"
-            )));
-        }
-        if is_danger_filename(seg) || is_staging_excluded_dir(seg) {
-            return Err(SandboxError::StagingError(format!(
-                "refusing to sync back protected/excluded entry '{seg}' in '{raw}'"
-            )));
-        }
+        validate_sync_component(seg, raw)?;
         parts.push(seg.to_owned());
     }
     Ok(Some(parts))
+}
+
+/// Creates `parts` under `root` one component at a time, refusing symlinks and
+/// non-directory components at every existing intermediate path.
+fn ensure_dir_components_no_symlinks(
+    root: &Path,
+    parts: &[String],
+) -> Result<std::path::PathBuf, SandboxError> {
+    let mut current = root.to_path_buf();
+    for part in parts {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxError::StagingError(format!(
+                        "refusing to traverse symlink '{}'",
+                        current.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(SandboxError::StagingError(format!(
+                        "refusing path component that is not a directory '{}'",
+                        current.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(current)
+}
+
+/// Verifies the canonical target resides inside `workdir_canon` and that every
+/// resolved component is still safe after NTFS/8.3/case aliasing is resolved.
+fn verify_canonical_sync_target(
+    workdir_canon: &Path,
+    candidate: &Path,
+) -> Result<(), SandboxError> {
+    let canon = fs::canonicalize(candidate).map_err(|e| {
+        SandboxError::StagingError(format!(
+            "failed to canonicalize sync target '{}': {e}",
+            candidate.display()
+        ))
+    })?;
+    let rel = canon.strip_prefix(workdir_canon).map_err(|_| {
+        SandboxError::StagingError(format!(
+            "refusing sync-back path outside workdir: '{}'",
+            canon.display()
+        ))
+    })?;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(os) => {
+                let seg = os.to_string_lossy();
+                validate_sync_component(&seg, &canon.display().to_string())?;
+            }
+            _ => {
+                return Err(SandboxError::StagingError(format!(
+                    "unsafe canonical sync-back path '{}'",
+                    canon.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validates and unpacks a tar stream produced from the WSL2 ext4 scratch workdir
 /// back into the Windows host `workdir`. Strictly rejects symlinks, special files,
 /// path traversal, and any case-insensitive danger/excluded filenames.
 pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<(), SandboxError> {
+    let workdir_canon = fs::canonicalize(workdir).map_err(|e| {
+        SandboxError::StagingError(format!(
+            "failed to canonicalize workdir '{}': {e}",
+            workdir.display()
+        ))
+    })?;
     let mut pos = 0usize;
     let mut total_bytes = 0usize;
     let mut total_files = 0usize;
@@ -274,21 +414,9 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
             continue;
         };
 
-        let mut dest = workdir.to_path_buf();
-        for p in &parts {
-            dest.push(p);
-        }
-
         if typeflag == b'5' {
-            if let Ok(meta) = fs::symlink_metadata(&dest) {
-                if meta.file_type().is_symlink() {
-                    return Err(SandboxError::StagingError(format!(
-                        "refusing to traverse symlink '{}'",
-                        dest.display()
-                    )));
-                }
-            }
-            fs::create_dir_all(&dest)?;
+            let dest = ensure_dir_components_no_symlinks(&workdir_canon, &parts)?;
+            verify_canonical_sync_target(&workdir_canon, &dest)?;
             continue;
         }
 
@@ -305,9 +433,12 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
             )));
         }
 
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let (file_name, parent_parts) = parts
+            .split_last()
+            .ok_or_else(|| SandboxError::StagingError(format!("empty tar path '{full_rel}'")))?;
+        let parent = ensure_dir_components_no_symlinks(&workdir_canon, parent_parts)?;
+        verify_canonical_sync_target(&workdir_canon, &parent)?;
+        let dest = parent.join(file_name);
         if let Ok(meta) = fs::symlink_metadata(&dest) {
             if meta.file_type().is_symlink() {
                 return Err(SandboxError::StagingError(format!(
@@ -315,8 +446,16 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
                     dest.display()
                 )));
             }
+            if meta.is_dir() {
+                return Err(SandboxError::StagingError(format!(
+                    "refusing to overwrite directory with file '{}'",
+                    dest.display()
+                )));
+            }
+            verify_canonical_sync_target(&workdir_canon, &dest)?;
         }
         fs::write(&dest, payload)?;
+        verify_canonical_sync_target(&workdir_canon, &dest)?;
     }
 
     Ok(())
@@ -389,5 +528,59 @@ mod tests {
         env_tar.extend_from_slice(b"a=b");
         env_tar.resize(TAR_BLOCK * 4, 0);
         assert!(unpack_safe_tar_to_workdir(&env_tar, dst.path()).is_err());
+    }
+
+    #[test]
+    fn unpack_rejects_windows_aliases_reserved_devices_and_short_names() {
+        let dst = TempDir::new().unwrap();
+        for bad in [
+            ".git.",
+            ".git ",
+            ".env ",
+            ".env.",
+            "CON",
+            "con.txt",
+            "NUL",
+            "PRN.log",
+            "AUX",
+            "COM1",
+            "com9.txt",
+            "LPT1.log",
+            "GIT~1",
+            "sub/GIT~1/hooks/pre-commit",
+            "PROGRA~1/file.txt",
+        ] {
+            let mut tar = build_ustar_header(bad, 2, 0o644, b'0').unwrap().to_vec();
+            tar.extend_from_slice(b"hi");
+            tar.resize(TAR_BLOCK * 4, 0);
+            assert!(
+                unpack_safe_tar_to_workdir(&tar, dst.path()).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+        assert!(!dst.path().join("GIT~1").exists());
+
+        let mut safe = build_ustar_header("sub/ok~file.txt", 2, 0o644, b'0')
+            .unwrap()
+            .to_vec();
+        safe.extend_from_slice(b"hi");
+        safe.resize(TAR_BLOCK * 4, 0);
+        unpack_safe_tar_to_workdir(&safe, dst.path()).unwrap();
+        assert_eq!(fs::read(dst.path().join("sub/ok~file.txt")).unwrap(), b"hi");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unpack_rejects_intermediate_symlink_component() {
+        let dst = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(outside.path(), dst.path().join("link")).unwrap();
+        let mut tar = build_ustar_header("link/escape.txt", 2, 0o644, b'0')
+            .unwrap()
+            .to_vec();
+        tar.extend_from_slice(b"hi");
+        tar.resize(TAR_BLOCK * 4, 0);
+        assert!(unpack_safe_tar_to_workdir(&tar, dst.path()).is_err());
+        assert!(!outside.path().join("escape.txt").exists());
     }
 }
