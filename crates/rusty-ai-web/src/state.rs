@@ -197,6 +197,7 @@ impl WebConfig {
 #[derive(Clone)]
 pub struct WebState {
     pub config: Arc<WebConfig>,
+    pub avatar: Arc<rusty_ai_avatar::AvatarHost>,
     pub health_client: reqwest::Client,
     pub chat_client: reqwest::Client,
     /// Non-blocking guard (`try_lock_owned`) preventing concurrent explore/heartbeat runs.
@@ -217,6 +218,7 @@ impl WebState {
             .build()?;
         Ok(Self {
             config: Arc::new(config),
+            avatar: rusty_ai_avatar::AvatarHost::new(),
             health_client,
             chat_client,
             action_guard: Arc::new(Mutex::new(())),

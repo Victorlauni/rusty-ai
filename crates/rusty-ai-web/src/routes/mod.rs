@@ -8,9 +8,9 @@ use crate::state::{WebState, MAX_BODY_BYTES};
 use crate::static_files;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::header;
-use axum::middleware;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{middleware, Extension};
 use axum::{Json, Router};
 use rusty_ai_memory::probe_embedder;
 use serde_json::json;
@@ -80,12 +80,36 @@ pub fn build_router(state: WebState) -> Router {
         .route("/explore", post(ops::handle_explore_trigger))
         .route("/heartbeat", post(ops::handle_heartbeat_trigger));
 
+    let avatar_host = state.avatar.clone();
+    let avatar_routes =
+        rusty_ai_avatar::routes::avatar_router().layer(Extension(avatar_host.clone()));
+    // rmcp performs its own loopback Host allow-list check in loopback mode; when remote bind
+    // is explicitly enabled, `host_and_csrf_middleware` is the authoritative Host/Origin guard.
+    let mcp_hosts = if state.config.allow_remote_bind {
+        Vec::new()
+    } else {
+        let mut hosts = vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ];
+        let ip = state.config.bind_addr.ip().to_string();
+        if !hosts.contains(&ip) {
+            hosts.push(ip);
+        }
+        hosts
+    };
+    let mcp_service = rusty_ai_avatar::mcp::http_service(avatar_host, mcp_hosts);
+
     Router::new()
         .route("/", get(handle_index))
         .route("/assets/*path", get(static_files::handle_asset))
+        .route("/avatar/*path", get(static_files::handle_avatar_asset))
         .nest("/api", api)
         .fallback(static_files::handle_fallback)
         .with_state(state)
+        .merge(avatar_routes)
+        .nest_service("/mcp", mcp_service)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             policy,

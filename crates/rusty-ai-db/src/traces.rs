@@ -194,13 +194,7 @@ fn now_ms() -> i64 {
 }
 
 fn non_empty_opt(opt: Option<String>) -> Option<String> {
-    opt.and_then(|s| {
-        if s.trim().is_empty() {
-            None
-        } else {
-            Some(s)
-        }
-    })
+    opt.filter(|s| !s.trim().is_empty())
 }
 
 fn row_to_trace(row: &Row<'_>) -> Result<Trace, DbError> {

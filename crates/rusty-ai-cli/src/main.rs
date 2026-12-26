@@ -1,3 +1,4 @@
+mod avatar_cmd;
 mod curiosity_cmd;
 mod doctor;
 mod explore_cmd;
@@ -51,6 +52,8 @@ enum Commands {
     Trace(trace_cmd::TraceArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server for Git-safe hybrid memory and HITL items.
     McpMemory(memory_cmd::McpMemoryArgs),
+    /// Run the stdio JSON-RPC 2.0 MCP server for avatar motion control (offline/headless; live UI uses `rusty-ai web` `/mcp`).
+    McpAvatar(avatar_cmd::McpAvatarArgs),
     /// Direct CLI helpers for CPU-only hybrid memory indexing, search, read, forget, and migration.
     Memory(memory_cmd::MemoryArgs),
     /// Inspect Rusty's sovereign identity, live mind state, and assembled system prompt.
@@ -91,6 +94,7 @@ fn run() -> anyhow::Result<bool> {
         Commands::Proxy(args) => proxy_cmd::run(args).map(|()| true),
         Commands::Trace(args) => trace_cmd::run(args).map(|()| true),
         Commands::McpMemory(args) => memory_cmd::run_mcp(args).map(|()| true),
+        Commands::McpAvatar(args) => avatar_cmd::run_mcp(args).map(|()| true),
         Commands::Memory(args) => memory_cmd::run_memory(args).map(|()| true),
         Commands::Mind(args) => mind_cmd::run(args).map(|()| true),
         Commands::RenderConfigs(args) => render_cmd::run(args).map(|()| true),

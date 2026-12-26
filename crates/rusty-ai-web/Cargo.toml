@@ -9,6 +9,7 @@ default = []
 onnx-embed = ["rusty-ai-memory/onnx-embed"]
 
 [dependencies]
+rusty-ai-avatar = { path = "../rusty-ai-avatar" }
 rusty-ai-core = { path = "../rusty-ai-core" }
 rusty-ai-db = { path = "../rusty-ai-db" }
 rusty-ai-memory = { path = "../rusty-ai-memory" }

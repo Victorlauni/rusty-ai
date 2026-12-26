@@ -40,6 +40,7 @@ pub fn content_type_for(path: &Path) -> Option<&'static str> {
         "woff" => "font/woff",
         "txt" => "text/plain; charset=utf-8",
         "wasm" => "application/wasm",
+        "vrm" | "vrma" => "model/gltf-binary",
         _ => return None,
     })
 }
@@ -192,6 +193,19 @@ pub async fn serve_index(state: &WebState) -> Option<Response> {
     serve(state, "index.html".to_owned(), "no-cache")
         .await
         .ok()
+}
+
+/// `GET /avatar/*path` — confined local VRM/VRMA avatar assets (`.vrm`/`.vrma` only, 16 MiB
+/// cap, canonical confinement, no-cache so local model replacement is picked up).
+pub async fn handle_avatar_asset(
+    State(state): State<WebState>,
+    AxumPath(path): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    let lower = path.to_ascii_lowercase();
+    if !(lower.ends_with(".vrm") || lower.ends_with(".vrma")) {
+        return Err(ApiError::not_found("not_found", "not found"));
+    }
+    serve(&state, format!("avatar/{path}"), "no-cache").await
 }
 
 /// `GET /assets/*path` — hashed Vite assets, immutable cache.

@@ -62,10 +62,9 @@ impl WebServer {
         if let Some(join) = self.join.take() {
             match join.await {
                 Ok(res) => res,
-                Err(err) => Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("web server task join error: {err}"),
-                )),
+                Err(err) => Err(std::io::Error::other(format!(
+                    "web server task join error: {err}"
+                ))),
             }
         } else {
             Ok(())
