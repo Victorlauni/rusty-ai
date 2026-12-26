@@ -339,8 +339,33 @@ fn ac2_invalid_bounds_and_fields_rejected() {
         "invalid_params",
     );
 
+    // Secret scanning runs after type/enum checks: secret-like text with a bad interrupt type
+    // reports invalid_params, not secret_detected (spec §5.3 validation order).
+    let synthetic = format!("api_key = {}", synthetic_generic_secret_value());
+    assert_error(
+        &call(
+            &host,
+            "speak",
+            json!({"utterance_id": "u1", "text": synthetic, "interrupt": "yes"}),
+        ),
+        "invalid_params",
+    );
+
     // Control characters in text produce a tool error, not a panic; nothing emitted.
     assert_eq!(host.bus().head_seq(), 0);
+}
+
+#[test]
+fn ac2_priority_integral_float_is_accepted() {
+    let (_clock, host) = host_at(TEST_CLOCK);
+    let out = call(
+        &host,
+        "play_gesture",
+        json!({"gesture": "shrug", "priority": 50.0}),
+    );
+    assert!(!out.is_error, "{}", out.result);
+    assert_eq!(out.result["accepted"], true, "{}", out.result);
+    assert_eq!(out.result["scheduled"]["priority"], 50);
 }
 
 #[test]

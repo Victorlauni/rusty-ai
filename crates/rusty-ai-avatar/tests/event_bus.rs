@@ -338,3 +338,46 @@ async fn ac3_rejects_bad_ack_and_bad_last_event_id() {
     assert_eq!(ok.status(), 204);
     assert_eq!(host.last_ack().unwrap()["seq"], 9);
 }
+
+#[tokio::test]
+async fn ac3_sse_lag_recovers_with_gap_snapshot() {
+    let (_clock, host, client, base) = setup().await;
+    let resp = connect_sse(&client, &base, None).await;
+    let mut reader = sse_reader(resp);
+    wait_subscriber_count(&host, 1).await;
+    let snap = reader.next_frame_timeout().await;
+    assert_eq!(snap.event, "avatar_snapshot");
+    assert_eq!(snap.data["payload"]["gap"], false);
+
+    // Overflow both the per-subscriber channel (128) and broadcast buffer (256) while the
+    // client is not reading; the task must recover by emitting a gap snapshot.
+    for i in 1..=500u64 {
+        host.bus().emit(
+            "avatar_command",
+            Some(format!("lag-{i}")),
+            json!({"kind": "motion.look_at", "target": "camera"}),
+            TEST_CLOCK + i,
+        );
+    }
+    let mut frames = 0usize;
+    let gap_snapshot = loop {
+        let frame = reader.next_frame_timeout().await;
+        frames += 1;
+        if frame.event == "avatar_snapshot" && frame.data["payload"]["gap"] == true {
+            break frame;
+        }
+        assert_eq!(
+            frame.event, "avatar_command",
+            "unexpected frame: {}",
+            frame.raw
+        );
+        assert!(frames < 600, "gap snapshot did not arrive");
+    };
+    let _ = frames;
+    assert_eq!(gap_snapshot.data["payload"]["last_seq"], 500);
+    assert!(gap_snapshot.raw_id.is_none());
+    assert_eq!(host.bus().subscriber_count(), 1);
+
+    drop(reader);
+    wait_subscriber_count(&host, 0).await;
+}

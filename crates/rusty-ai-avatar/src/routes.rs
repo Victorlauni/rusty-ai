@@ -147,14 +147,22 @@ async fn handle_events(
         .expect("valid SSE response")
 }
 
-async fn handle_ack(Extension(host): Extension<Arc<AvatarHost>>, body: Bytes) -> Response {
-    if body.len() > max_ack_bytes() {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "body_too_large",
-            "ack body exceeds 4096 bytes",
-        );
-    }
+async fn handle_ack(
+    Extension(host): Extension<Arc<AvatarHost>>,
+    request: axum::extract::Request,
+) -> Response {
+    // Read at most 4096 bytes directly so oversized bodies of any size return our JSON 413
+    // envelope instead of an extractor-level plain-text rejection.
+    let body = match axum::body::to_bytes(request.into_body(), max_ack_bytes()).await {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "body_too_large",
+                "ack body exceeds 4096 bytes",
+            )
+        }
+    };
     let raw: serde_json::Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(_) => {

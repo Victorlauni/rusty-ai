@@ -6,8 +6,10 @@ use crate::error::ApiError;
 use crate::security::{host_and_csrf_middleware, security_headers_middleware, SecurityPolicy};
 use crate::state::{WebState, MAX_BODY_BYTES};
 use crate::static_files;
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::header;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request as AxumRequest, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::Next;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{middleware, Extension};
@@ -100,6 +102,11 @@ pub fn build_router(state: WebState) -> Router {
         hosts
     };
     let mcp_service = rusty_ai_avatar::mcp::http_service(avatar_host, mcp_hosts);
+    // rmcp reads the HTTP body with BodyExt::collect(), which bypasses axum's DefaultBodyLimit;
+    // enforce the same 256 KiB cap in a bounded middleware before rmcp sees the request.
+    let mcp_router = Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(middleware::from_fn(mcp_body_limit));
 
     Router::new()
         .route("/", get(handle_index))
@@ -109,13 +116,44 @@ pub fn build_router(state: WebState) -> Router {
         .fallback(static_files::handle_fallback)
         .with_state(state)
         .merge(avatar_routes)
-        .nest_service("/mcp", mcp_service)
+        .merge(mcp_router)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             policy,
             host_and_csrf_middleware,
         ))
         .layer(middleware::from_fn(security_headers_middleware))
+}
+
+async fn mcp_body_limit(request: AxumRequest, next: Next) -> Response {
+    if let Some(len) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if len > MAX_BODY_BYTES as u64 {
+            return mcp_body_too_large();
+        }
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return mcp_body_too_large(),
+    };
+    next.run(AxumRequest::from_parts(parts, Body::from(bytes)))
+        .await
+}
+
+fn mcp_body_too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "error": format!("request body exceeds {MAX_BODY_BYTES} bytes"),
+            "code": "body_too_large"
+        })),
+    )
+        .into_response()
 }
 
 async fn handle_index(State(state): State<WebState>) -> Response {

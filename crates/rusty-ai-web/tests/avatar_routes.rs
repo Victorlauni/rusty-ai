@@ -314,18 +314,25 @@ async fn ac3_routes_enforce_host_csrf_and_body_limits() {
     let body: Value = unknown_field.json().await.unwrap();
     assert_eq!(body["code"], "invalid_ack");
 
-    let oversized = ts
-        .client
-        .post(format!("{}/api/avatar/ack", ts.base))
-        .header("origin", &origin)
-        .header("content-type", "application/json")
-        .body(vec![b' '; 4097])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), 413);
-    let body: Value = oversized.json().await.unwrap();
-    assert_eq!(body["code"], "body_too_large");
+    for size in [4097usize, 300_000] {
+        let oversized = ts
+            .client
+            .post(format!("{}/api/avatar/ack", ts.base))
+            .header("origin", &origin)
+            .header("content-type", "application/json")
+            .body(vec![b' '; size])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(oversized.status(), 413, "ack size {size}");
+        assert_eq!(
+            oversized.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/json",
+            "ack size {size} must return JSON envelope"
+        );
+        let body: Value = oversized.json().await.unwrap();
+        assert_eq!(body["code"], "body_too_large", "ack size {size}");
+    }
 
     // Cross-origin POST /mcp is rejected by the same CSRF middleware.
     let mcp_bad_origin = ts
@@ -357,6 +364,43 @@ async fn ac3_routes_enforce_host_csrf_and_body_limits() {
     assert_security_headers(&mcp_tools);
     let tools_body: Value = mcp_tools.json().await.unwrap();
     assert_eq!(tools_body["result"]["tools"].as_array().unwrap().len(), 5);
+
+    // /mcp enforces the 256 KiB body cap before rmcp buffers (DefaultBodyLimit does not apply
+    // to rmcp's own BodyExt::collect path).
+    let over_mcp_cap = ts
+        .client
+        .post(format!("{}/mcp", ts.base))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-03-26")
+        .body(vec![b' '; 300_000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_mcp_cap.status(), 413);
+    assert_eq!(
+        over_mcp_cap.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let body: Value = over_mcp_cap.json().await.unwrap();
+    assert_eq!(body["code"], "body_too_large");
+
+    // A body under the cap still reaches rmcp (padded JSON whitespace is valid JSON).
+    let mut padded = String::from(r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#);
+    padded.push_str(&" ".repeat(100_000));
+    let under_cap = ts
+        .client
+        .post(format!("{}/mcp", ts.base))
+        .header("accept", "application/json, text/event-stream")
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", "2025-03-26")
+        .body(padded)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(under_cap.status(), 200);
+    let body: Value = under_cap.json().await.unwrap();
+    assert_eq!(body["result"]["tools"].as_array().unwrap().len(), 5);
 
     let mcp_call = ts
         .client

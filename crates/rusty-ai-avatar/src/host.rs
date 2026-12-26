@@ -416,6 +416,8 @@ impl AvatarHost {
                 guard.desired.hold_sec = 0.0;
                 guard.desired.look_target = "camera";
                 guard.desired.look_duration_sec = DEFAULT_DURATION_SEC;
+                // S1 emits only `motion.idle` (one event per accepted non-interrupting call);
+                // the S2 client must treat `motion.idle` as cancelling non-interrupt speech.
                 if let Some(active) = &guard.active_speech {
                     if active.effective_priority < SPEAK_INTERRUPT_PRIORITY {
                         guard.active_speech = None;

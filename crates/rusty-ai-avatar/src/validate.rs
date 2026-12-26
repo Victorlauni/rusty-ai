@@ -67,14 +67,16 @@ fn enum_field(
 
 fn check_keys(args: &Map<String, Value>, allowed: &[&'static str]) -> Result<(), ToolError> {
     if let Some(extra) = args.keys().find(|k| !allowed.contains(&k.as_str())) {
-        return Err(invalid_params("unknown field in arguments").with_field(leak_str(extra)));
+        return Err(
+            invalid_params("unknown field in arguments").with_field(static_field_name(extra))
+        );
     }
     Ok(())
 }
 
 /// Field names come from the static schema below; unknown keys are only reported when they match
 /// a known schema field, otherwise we keep the static `arguments` field label.
-fn leak_str(s: &str) -> &'static str {
+fn static_field_name(s: &str) -> &'static str {
     match s {
         "emotion" => "emotion",
         "gesture" => "gesture",
@@ -139,20 +141,18 @@ fn optional_priority(args: &Map<String, Value>, default: u8) -> Result<u8, ToolE
     match args.get("priority") {
         None => Ok(default),
         Some(Value::Number(n)) => {
-            if let Some(v) = n.as_i64() {
-                if (1..=100).contains(&v) {
-                    return Ok(v as u8);
-                }
-            } else if let Some(v) = n.as_u64() {
-                if (1..=100).contains(&v) {
-                    return Ok(v as u8);
-                }
+            // JSON Schema `type: integer` accepts integral floats such as 50.0.
+            let valid = n
+                .as_f64()
+                .filter(|v| v.is_finite() && v.fract() == 0.0 && (1.0..=100.0).contains(v));
+            match valid {
+                Some(v) => Ok(v as u8),
+                None => Err(ToolError::new(
+                    "priority_out_of_range",
+                    "priority must be an integer within 1..=100",
+                )
+                .with_field("priority")),
             }
-            Err(ToolError::new(
-                "priority_out_of_range",
-                "priority must be an integer within 1..=100",
-            )
-            .with_field("priority"))
         }
         Some(_) => Err(invalid_params("priority must be a number").with_field("priority")),
     }
@@ -277,8 +277,6 @@ pub fn validate_tool(tool: &str, args: &Value) -> Result<Intent, ToolError> {
                     invalid_params("text must not contain control characters").with_field("text")
                 );
             }
-            check_secret_scan("utterance_id", &utterance_id)?;
-            check_secret_scan("text", &text)?;
             let interrupt = match args.get("interrupt") {
                 None => false,
                 Some(Value::Bool(b)) => *b,
@@ -302,6 +300,9 @@ pub fn validate_tool(tool: &str, args: &Value) -> Result<Intent, ToolError> {
                     )
                 }
             };
+            // Secret scan runs after type/enum/string checks (spec §5.3 validation order).
+            check_secret_scan("utterance_id", &utterance_id)?;
+            check_secret_scan("text", &text)?;
             Ok(Intent::Speak {
                 utterance_id,
                 text,
