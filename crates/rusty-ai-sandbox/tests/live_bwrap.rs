@@ -1,6 +1,4 @@
-use rusty_ai_sandbox::{
-    run_check, run_sandboxed, SandboxConfig, SandboxProfile,
-};
+use rusty_ai_sandbox::{run_check, run_sandboxed, SandboxConfig, SandboxProfile};
 use std::fs;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -15,7 +13,10 @@ async fn live_bwrap_check_and_isolation_smoke() {
     let cfg = SandboxConfig::default();
     let report = run_check(&cfg).await;
     if report.bwrap_version.is_none() {
-        eprintln!("skipping live bwrap test: bwrap unavailable ({:?})", report.errors);
+        eprintln!(
+            "skipping live bwrap test: bwrap unavailable ({:?})",
+            report.errors
+        );
         return;
     }
     assert!(report.offline_ready, "check failed: {report:?}");
@@ -44,7 +45,10 @@ async fn live_bwrap_timeout_and_output_cap() {
     )
     .await
     .unwrap();
-    assert!(t_res.timed_out, "expected runaway sleep to time out: {t_res:?}");
+    assert!(
+        t_res.timed_out,
+        "expected runaway sleep to time out: {t_res:?}"
+    );
 
     let cap_cfg = SandboxConfig {
         profile: SandboxProfile::OfflineScratch,
@@ -62,7 +66,10 @@ async fn live_bwrap_timeout_and_output_cap() {
     )
     .await
     .unwrap();
-    assert!(c_res.stdout_truncated, "expected stdout truncation: {c_res:?}");
+    assert!(
+        c_res.stdout_truncated,
+        "expected stdout truncation: {c_res:?}"
+    );
     assert_eq!(c_res.stdout.len(), 1024);
 }
 
@@ -76,7 +83,11 @@ async fn live_bwrap_danger_masks_protect_secrets_identity_and_git_hooks() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     fs::create_dir_all(root.join(".git/hooks")).unwrap();
-    fs::write(root.join(".git/config"), "[core]\nrepositoryformatversion = 0\n").unwrap();
+    fs::write(
+        root.join(".git/config"),
+        "[core]\nrepositoryformatversion = 0\n",
+    )
+    .unwrap();
     fs::write(root.join(".git/hooks/pre-commit"), "#!/bin/sh\nexit 0\n").unwrap();
     fs::write(root.join(".env"), "TOP_SECRET=should_never_be_readable\n").unwrap();
     fs::write(root.join("SOUL.md"), "sovereign soul content\n").unwrap();
@@ -122,7 +133,11 @@ print(json.dumps(out))
 
     let res = run_sandboxed(
         &cfg,
-        &["/usr/bin/python3".to_owned(), "-c".to_owned(), py.to_owned()],
+        &[
+            "/usr/bin/python3".to_owned(),
+            "-c".to_owned(),
+            py.to_owned(),
+        ],
     )
     .await
     .unwrap();
@@ -143,7 +158,10 @@ print(json.dumps(out))
         let val = v[p].as_str().unwrap_or("");
         if cfg!(windows) {
             // Staged ext4 copy excludes all danger paths completely!
-            assert_eq!(val, "missing", "expected '{p}' absent in WSL2 ext4 stage, got '{val}'");
+            assert_eq!(
+                val, "missing",
+                "expected '{p}' absent in WSL2 ext4 stage, got '{val}'"
+            );
         } else {
             let masked = val == "missing" || val == "len:0" || val.starts_with("errno:");
             assert!(masked, "expected '{p}' masked on Linux, got '{val}'");

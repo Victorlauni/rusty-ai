@@ -135,7 +135,9 @@ pub enum SandboxError {
     SecretInEnv { key: String },
     #[error("invalid command: {0}")]
     InvalidCommand(String),
-    #[error("egress proxy helper binary is not configured or missing inside WSL2 ({0}); failing closed")]
+    #[error(
+        "egress proxy helper binary is not configured or missing inside WSL2 ({0}); failing closed"
+    )]
     EgressHelperMissing(String),
     #[error("bwrap runtime unavailable: {0}")]
     BwrapUnavailable(String),
@@ -272,8 +274,7 @@ pub fn validate_allow_host(raw: &str) -> Result<String, SandboxError> {
         return Err(SandboxError::InvalidHost {
             host: raw.to_owned(),
             reason: if is_wildcard {
-                "wildcard suffix must include at least two labels (e.g. '*.example.com')"
-                    .to_owned()
+                "wildcard suffix must include at least two labels (e.g. '*.example.com')".to_owned()
             } else {
                 "hostname must include at least two labels (e.g. 'example.com')".to_owned()
             },
@@ -491,8 +492,8 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
         if let Ok(home_raw) = std::env::var(var) {
             if !home_raw.trim().is_empty() {
                 let home_path = Path::new(&home_raw);
-                let home_canon = std::fs::canonicalize(home_path)
-                    .unwrap_or_else(|_| home_path.to_path_buf());
+                let home_canon =
+                    std::fs::canonicalize(home_path).unwrap_or_else(|_| home_path.to_path_buf());
                 let home_cmp = normalize_cmp(&home_canon);
                 if !home_cmp.is_empty() && cmp == home_cmp {
                     return Err(SandboxError::InvalidWorkdir {
@@ -683,10 +684,7 @@ mod tests {
     #[test]
     fn validates_allow_hosts_strictly() {
         assert_eq!(validate_allow_host("Example.COM").unwrap(), "example.com");
-        assert_eq!(
-            validate_allow_host("*.github.com").unwrap(),
-            "*.github.com"
-        );
+        assert_eq!(validate_allow_host("*.github.com").unwrap(), "*.github.com");
         for bad in [
             "",
             "*",
@@ -713,7 +711,10 @@ mod tests {
             "0x01010101",
             "1.0x01",
         ] {
-            assert!(validate_allow_host(bad).is_err(), "expected '{bad}' rejected");
+            assert!(
+                validate_allow_host(bad).is_err(),
+                "expected '{bad}' rejected"
+            );
         }
     }
 

@@ -241,9 +241,7 @@ async fn read_request_head<R: AsyncRead + Unpin>(
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
 fn is_valid_header_name(name: &str) -> bool {
@@ -399,22 +397,31 @@ where
     };
 
     // Strip only the trailing \r\n\r\n terminator before splitting header lines.
-    let head_trimmed = head_bytes
-        .strip_suffix(b"\r\n\r\n")
-        .unwrap_or(&head_bytes);
+    let head_trimmed = head_bytes.strip_suffix(b"\r\n\r\n").unwrap_or(&head_bytes);
 
     let head_str = match std::str::from_utf8(head_trimmed) {
         Ok(s) => s,
         Err(_) => {
-            send_error_bounded(&mut client, 400, "non-UTF8 request headers", policy.idle_timeout)
-                .await;
+            send_error_bounded(
+                &mut client,
+                400,
+                "non-UTF8 request headers",
+                policy.idle_timeout,
+            )
+            .await;
             return Ok(());
         }
     };
 
     let mut lines = head_str.split("\r\n");
     let Some(req_line) = lines.next() else {
-        send_error_bounded(&mut client, 400, "missing request line", policy.idle_timeout).await;
+        send_error_bounded(
+            &mut client,
+            400,
+            "missing request line",
+            policy.idle_timeout,
+        )
+        .await;
         return Ok(());
     };
     let (method, target, _version) = match parse_request_line(req_line) {
@@ -487,15 +494,12 @@ where
                 return Ok(());
             }
         };
-        if timeout(
-            policy.idle_timeout,
-            async {
-                client
-                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                    .await?;
-                client.flush().await
-            },
-        )
+        if timeout(policy.idle_timeout, async {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            client.flush().await
+        })
         .await
         .is_err()
         {
@@ -750,13 +754,10 @@ where
     }
     forward.push_str("Connection: close\r\n\r\n");
 
-    if timeout(
-        policy.idle_timeout,
-        async {
-            upstream.write_all(forward.as_bytes()).await?;
-            Ok::<(), std::io::Error>(())
-        },
-    )
+    if timeout(policy.idle_timeout, async {
+        upstream.write_all(forward.as_bytes()).await?;
+        Ok::<(), std::io::Error>(())
+    })
     .await
     .is_err()
     {
@@ -1033,6 +1034,10 @@ mod tests {
         assert!(relayed >= 1024);
         let got = reader.await.unwrap();
         writer.abort();
-        assert!(got.len() <= 1024, "expected <=1024 bytes, got {}", got.len());
+        assert!(
+            got.len() <= 1024,
+            "expected <=1024 bytes, got {}",
+            got.len()
+        );
     }
 }

@@ -148,7 +148,14 @@ pub fn build_bwrap_args(
     args.extend(["--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache"].map(str::to_owned));
     args.extend(["--ro-bind-try", "/etc/pki", "/etc/pki"].map(str::to_owned));
     args.extend(["--ro-bind-try", "/etc/ssl", "/etc/ssl"].map(str::to_owned));
-    args.extend(["--ro-bind-try", "/etc/ca-certificates", "/etc/ca-certificates"].map(str::to_owned));
+    args.extend(
+        [
+            "--ro-bind-try",
+            "/etc/ca-certificates",
+            "/etc/ca-certificates",
+        ]
+        .map(str::to_owned),
+    );
     args.extend(["--ro-bind-try", "/etc/alternatives", "/etc/alternatives"].map(str::to_owned));
     args.extend(["--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"].map(str::to_owned));
 
@@ -346,7 +353,11 @@ async fn wsl_remove_stage_dir(distro: &str, stage_dir: &str) {
 }
 
 #[cfg(windows)]
-async fn wsl_push_tar(distro: &str, stage_work: &str, tar_bytes: &[u8]) -> Result<(), SandboxError> {
+async fn wsl_push_tar(
+    distro: &str,
+    stage_work: &str,
+    tar_bytes: &[u8],
+) -> Result<(), SandboxError> {
     use tokio::io::AsyncWriteExt;
     let mut child = Command::new("wsl.exe")
         .args(["-d", distro, "--exec", "tar", "-xf", "-", "-C", stage_work])
@@ -356,10 +367,9 @@ async fn wsl_push_tar(distro: &str, stage_work: &str, tar_bytes: &[u8]) -> Resul
         .spawn()
         .map_err(|e| SandboxError::StagingError(format!("failed to spawn tar -xf: {e}")))?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(tar_bytes)
-            .await
-            .map_err(|e| SandboxError::StagingError(format!("failed to stream tar into WSL2: {e}")))?;
+        stdin.write_all(tar_bytes).await.map_err(|e| {
+            SandboxError::StagingError(format!("failed to stream tar into WSL2: {e}"))
+        })?;
         let _ = stdin.shutdown().await;
     }
     let out = child
@@ -455,7 +465,13 @@ pub async fn run_sandboxed(
 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (normalized_hosts, canon_workdir, danger_masks, timeout_dur, max_out);
+        let _ = (
+            normalized_hosts,
+            canon_workdir,
+            danger_masks,
+            timeout_dur,
+            max_out,
+        );
         Err(SandboxError::BwrapUnavailable(
             "bwrap sandbox is only supported on Linux and Windows (via WSL2)".to_owned(),
         ))
@@ -550,7 +566,8 @@ async fn run_sandboxed_wsl(
         if let (Ok(ref res), Some(win_dir)) = (&exec_res, canon_workdir) {
             if cfg.workdir_writable && !res.timed_out {
                 if let Ok(out_tar) = wsl_pull_tar(&cfg.wsl_distro, &stage_work).await {
-                    if let Err(e) = crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, win_dir) {
+                    if let Err(e) = crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, win_dir)
+                    {
                         wsl_remove_stage_dir(&cfg.wsl_distro, &stage_root).await;
                         return Err(e);
                     }
@@ -677,7 +694,16 @@ done
 timeout --kill-after=2s "$TIMEOUT_SECS" bwrap "$@""#;
 
     let mut cmd = Command::new("wsl.exe");
-    cmd.args(["-d", &cfg.wsl_distro, "--exec", "sh", "-eu", "-c", script, "_"]);
+    cmd.args([
+        "-d",
+        &cfg.wsl_distro,
+        "--exec",
+        "sh",
+        "-eu",
+        "-c",
+        script,
+        "_",
+    ]);
     cmd.arg(linux_timeout_secs);
     cmd.arg(helper_bin);
     cmd.arg(normalized_hosts.len().to_string());
@@ -732,9 +758,12 @@ async fn run_sandboxed_linux(
         let policy = crate::egress::EgressPolicy::new(normalized_hosts.to_vec());
         let (tx, rx) = tokio::sync::oneshot::channel();
         let handle = tokio::spawn(async move {
-            let _ =
-                crate::egress::EgressProxy::serve_unix_socket_with_ready(&sock_path, policy, Some(tx))
-                    .await;
+            let _ = crate::egress::EgressProxy::serve_unix_socket_with_ready(
+                &sock_path,
+                policy,
+                Some(tx),
+            )
+            .await;
         });
         match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
             Ok(Ok(())) => {}
@@ -906,7 +935,14 @@ mod tests {
         assert!(path_env_idx > user_env_idx);
 
         // Never mount /mnt, /run/WSL, /home, /root, or /etc/resolv.conf.
-        for forbidden in ["/mnt", "/mnt/c", "/run/WSL", "/home", "/root", "/etc/resolv.conf"] {
+        for forbidden in [
+            "/mnt",
+            "/mnt/c",
+            "/run/WSL",
+            "/home",
+            "/root",
+            "/etc/resolv.conf",
+        ] {
             assert!(
                 !args.iter().any(|a| a == forbidden),
                 "forbidden mount path '{forbidden}' found in {args:?}"

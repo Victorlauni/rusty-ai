@@ -124,12 +124,13 @@ fn pack_dir_recursive(
     } else {
         root.join(rel_prefix)
     };
-    let entries = fs::read_dir(&dir)
-        .map_err(|e| SandboxError::StagingError(format!("failed to read '{}': {e}", dir.display())))?;
+    let entries = fs::read_dir(&dir).map_err(|e| {
+        SandboxError::StagingError(format!("failed to read '{}': {e}", dir.display()))
+    })?;
     let mut sorted = Vec::new();
     for entry in entries {
-        let entry = entry
-            .map_err(|e| SandboxError::StagingError(format!("read_dir entry error: {e}")))?;
+        let entry =
+            entry.map_err(|e| SandboxError::StagingError(format!("read_dir entry error: {e}")))?;
         sorted.push(entry);
     }
     sorted.sort_by_key(|e| e.file_name());
@@ -178,9 +179,8 @@ fn pack_dir_recursive(
                 "workdir exceeds staging byte cap ({MAX_STAGE_BYTES} bytes)"
             )));
         }
-        let data = fs::read(entry.path()).map_err(|e| {
-            SandboxError::StagingError(format!("failed to read '{}': {e}", name))
-        })?;
+        let data = fs::read(entry.path())
+            .map_err(|e| SandboxError::StagingError(format!("failed to read '{}': {e}", name)))?;
         let rel = if rel_prefix.is_empty() {
             name.to_string()
         } else {
@@ -350,7 +350,14 @@ mod tests {
             fs::read_to_string(dst.path().join("sub/ok.txt")).unwrap(),
             "hello world"
         );
-        for excluded in [".GIT", "target", ".ENV", "soul.md", "VALUES.MD", "server.PEM"] {
+        for excluded in [
+            ".GIT",
+            "target",
+            ".ENV",
+            "soul.md",
+            "VALUES.MD",
+            "server.PEM",
+        ] {
             assert!(
                 !dst.path().join(excluded).exists(),
                 "expected '{excluded}' to be excluded"
@@ -363,13 +370,17 @@ mod tests {
         let dst = TempDir::new().unwrap();
 
         // Path traversal
-        let mut tar = build_ustar_header("../escape.txt", 2, 0o644, b'0').unwrap().to_vec();
+        let mut tar = build_ustar_header("../escape.txt", 2, 0o644, b'0')
+            .unwrap()
+            .to_vec();
         tar.extend_from_slice(b"hi");
         tar.resize(TAR_BLOCK * 4, 0);
         assert!(unpack_safe_tar_to_workdir(&tar, dst.path()).is_err());
 
         // Symlink entry
-        let mut sym = build_ustar_header("evil_link", 0, 0o777, b'2').unwrap().to_vec();
+        let mut sym = build_ustar_header("evil_link", 0, 0o777, b'2')
+            .unwrap()
+            .to_vec();
         sym.resize(TAR_BLOCK * 3, 0);
         assert!(unpack_safe_tar_to_workdir(&sym, dst.path()).is_err());
 

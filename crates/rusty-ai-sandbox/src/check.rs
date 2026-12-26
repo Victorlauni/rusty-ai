@@ -148,7 +148,11 @@ pub async fn run_check(cfg: &SandboxConfig) -> CheckReport {
 
     let socat_version = run_host_cmd(&cfg.wsl_distro, "socat", &["-V"])
         .await
-        .and_then(|s| s.lines().find(|l| l.contains("socat version")).map(str::to_owned));
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.contains("socat version"))
+                .map(str::to_owned)
+        });
 
     let max_user_namespaces = run_host_cmd(
         &cfg.wsl_distro,
@@ -219,7 +223,9 @@ pub async fn run_check(cfg: &SandboxConfig) -> CheckReport {
                 } else {
                     (
                         false,
-                        format!("WSL2 proxy helper '{bin}' missing/not executable or socat missing"),
+                        format!(
+                            "WSL2 proxy helper '{bin}' missing/not executable or socat missing"
+                        ),
                     )
                 }
             }
