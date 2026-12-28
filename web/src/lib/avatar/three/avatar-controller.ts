@@ -266,8 +266,8 @@ export class AvatarController {
       scene = new THREE.Scene();
       const createdScene = scene;
       const camera = new THREE.PerspectiveCamera(28, 1, 0.1, 30);
-      camera.position.set(0, 1.38, 2.6);
-      camera.lookAt(0, 1.12, 0);
+      camera.position.set(0, 1.44, 2.35);
+      camera.lookAt(0, 1.28, 0);
 
       const ambient = new THREE.AmbientLight(0xffffff, 1.5);
       const key = new THREE.DirectionalLight(0xffffff, 2.2);
@@ -305,7 +305,7 @@ export class AvatarController {
         throw new Error('asset did not contain a VRM model');
       }
       VRMUtils.removeUnnecessaryVertices(gltf.scene);
-      VRMUtils.removeUnnecessaryJoints(gltf.scene);
+      VRMUtils.combineSkeletons(gltf.scene);
       vrm.scene.position.set(0, 0, 0);
       createdScene.add(vrm.scene);
 
@@ -452,12 +452,30 @@ export class AvatarController {
       0
     );
 
-    // Gestures (procedural bone overrides; S4 can layer authored .vrma clips through the mixer).
+    // Natural arms-down rest pose offset from VRM 1.0 T-pose (normalized bones: +X char left,
+    // +Y up, +Z forward, XYZ Euler: +Z raises left / lowers right; -X swings lowered arms forward;
+    // +Y swings right arm forward). Gesture offsets below blend relative to this rest pose.
+    const restArmZ = 1.24;
+    let leftUpperArmZ = -restArmZ;
+    let leftUpperArmX = -0.04;
+    let leftUpperArmY = 0;
+    let leftLowerArmZ = -0.14;
+    let leftLowerArmX = -0.08;
+    let leftLowerArmY = 0;
+    let rightUpperArmZ = restArmZ;
+    let rightUpperArmX = -0.04;
+    let rightUpperArmY = 0;
+    let rightLowerArmZ = 0.14;
+    let rightLowerArmX = -0.08;
+    let rightLowerArmY = 0;
+
+    // Gestures (procedural bone overrides; optional .vrma clips can be layered through the mixer).
     const gesture = snapshot.gesture;
     if (gesture) {
       const p = clamp(gesture.progress, 0, 1);
       const env = smoothstep(0, 0.16, p) * (1 - smoothstep(0.84, 1, p));
       const sign = gesture.variant % 2 === 0 ? 1 : -1;
+      const lerpTo = (from: number, to: number): number => from + (to - from) * env;
       switch (gesture.name) {
         case 'nod':
           add('head', Math.sin(p * Math.PI * 4) * 0.14 * env, 0, 0);
@@ -466,44 +484,75 @@ export class AvatarController {
           add('head', 0, Math.sin(p * Math.PI * 4) * 0.22 * env, 0);
           break;
         case 'wave': {
-          const osc = Math.sin(p * Math.PI * 6) * 0.18 * env;
-          add('rightShoulder', 0, 0, -0.15 * env);
-          add('rightUpperArm', 0, 0, (-1.65 - osc) * env);
-          add('rightLowerArm', 0, 0, -0.35 * env);
+          const osc = Math.sin(p * Math.PI * 6) * 0.22 * env;
+          add('rightShoulder', 0, 0, -0.1 * env);
+          rightUpperArmZ = lerpTo(rightUpperArmZ, -0.22);
+          rightUpperArmX = lerpTo(rightUpperArmX, -0.08);
+          rightUpperArmY = lerpTo(rightUpperArmY, 0.15);
+          rightLowerArmZ = lerpTo(rightLowerArmZ, -1.25) + osc;
+          rightLowerArmX = lerpTo(rightLowerArmX, -0.08);
+          rightLowerArmY = lerpTo(rightLowerArmY, 0.15);
           add('head', -0.02 * env, 0, 0.05 * env * sign);
           break;
         }
         case 'shrug':
-          add('leftUpperArm', 0, 0, 0.55 * env);
-          add('rightUpperArm', 0, 0, -0.55 * env);
-          add('leftLowerArm', 0, 0, 0.35 * env);
-          add('rightLowerArm', 0, 0, -0.35 * env);
-          add('head', -0.04 * env, 0, 0);
+          add('leftShoulder', 0, 0, 0.18 * env);
+          add('rightShoulder', 0, 0, -0.18 * env);
+          leftUpperArmZ = lerpTo(leftUpperArmZ, -0.95);
+          leftUpperArmX = lerpTo(leftUpperArmX, -0.15);
+          leftUpperArmY = lerpTo(leftUpperArmY, -0.2);
+          leftLowerArmZ = lerpTo(leftLowerArmZ, 0.35);
+          leftLowerArmX = lerpTo(leftLowerArmX, -0.25);
+          leftLowerArmY = lerpTo(leftLowerArmY, -0.45);
+          rightUpperArmZ = lerpTo(rightUpperArmZ, 0.95);
+          rightUpperArmX = lerpTo(rightUpperArmX, -0.15);
+          rightUpperArmY = lerpTo(rightUpperArmY, 0.2);
+          rightLowerArmZ = lerpTo(rightLowerArmZ, -0.35);
+          rightLowerArmX = lerpTo(rightLowerArmX, -0.25);
+          rightLowerArmY = lerpTo(rightLowerArmY, 0.45);
+          add('head', -0.04 * env, 0, 0.06 * env * sign);
           break;
         case 'think':
-          add('rightUpperArm', 0.35 * env, 0, -0.75 * env);
-          add('rightLowerArm', 0.4 * env, 0, -0.95 * env);
-          add('head', 0.02 * env, 0, 0.12 * env * sign);
+          rightUpperArmZ = lerpTo(rightUpperArmZ, 0.85);
+          rightUpperArmX = lerpTo(rightUpperArmX, -0.25);
+          rightUpperArmY = lerpTo(rightUpperArmY, 0.85);
+          rightLowerArmZ = lerpTo(rightLowerArmZ, -1.25);
+          rightLowerArmX = lerpTo(rightLowerArmX, -0.15);
+          rightLowerArmY = lerpTo(rightLowerArmY, 0.95);
+          add('head', 0.05 * env, 0, 0.12 * env * sign);
           break;
         case 'present':
-          add('rightUpperArm', 0, -0.45 * env, -0.55 * env);
-          add('rightLowerArm', 0, -0.25 * env, 0);
+          rightUpperArmZ = lerpTo(rightUpperArmZ, 0.52);
+          rightUpperArmX = lerpTo(rightUpperArmX, -0.15);
+          rightUpperArmY = lerpTo(rightUpperArmY, 0.45);
+          rightLowerArmZ = lerpTo(rightLowerArmZ, -0.35);
+          rightLowerArmX = lerpTo(rightLowerArmX, -0.15);
+          rightLowerArmY = lerpTo(rightLowerArmY, 0.25);
           add('head', 0, 0.1 * env, -0.03 * env);
           break;
         case 'thumbs_up':
-          add('rightUpperArm', 0.2 * env, 0, -0.85 * env);
-          add('rightLowerArm', 0.15 * env, 0, -0.65 * env);
+          rightUpperArmZ = lerpTo(rightUpperArmZ, 0.65);
+          rightUpperArmX = lerpTo(rightUpperArmX, -0.18);
+          rightUpperArmY = lerpTo(rightUpperArmY, 0.8);
+          rightLowerArmZ = lerpTo(rightLowerArmZ, -0.95);
+          rightLowerArmX = lerpTo(rightLowerArmX, -0.1);
+          rightLowerArmY = lerpTo(rightLowerArmY, 0.55);
           add('head', -0.03 * env, 0, 0.04 * env);
           break;
         case 'celebrate':
-          add('leftUpperArm', 0, 0, 1.9 * env);
-          add('rightUpperArm', 0, 0, -1.9 * env);
-          add('leftLowerArm', 0, 0, 0.3 * env);
-          add('rightLowerArm', 0, 0, -0.3 * env);
+          leftUpperArmZ = lerpTo(leftUpperArmZ, 0.72);
+          rightUpperArmZ = lerpTo(rightUpperArmZ, -0.72);
+          leftLowerArmZ = lerpTo(leftLowerArmZ, 0.25);
+          rightLowerArmZ = lerpTo(rightLowerArmZ, -0.25);
           add('head', -0.08 * env, 0, 0);
           break;
       }
     }
+
+    add('leftUpperArm', leftUpperArmX, leftUpperArmY, leftUpperArmZ);
+    add('leftLowerArm', leftLowerArmX, leftLowerArmY, leftLowerArmZ);
+    add('rightUpperArm', rightUpperArmX, rightUpperArmY, rightUpperArmZ);
+    add('rightLowerArm', rightLowerArmX, rightLowerArmY, rightLowerArmZ);
 
     // Apply accumulated offsets on top of the current post-mixer base pose.
     for (const [name, offset] of offsets) {

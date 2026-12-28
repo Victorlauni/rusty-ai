@@ -1,6 +1,6 @@
 # MCP-Controlled VRM Avatar Motion Layer — Technical Spec & Acceptance Criteria
 
-**Status:** design draft for owner approval (no implementation yet)
+**Status:** S1–S4 implemented on `Victorlauni/avatar-motion-spec` (ready for owner merge review; AC1–AC8 unchanged)
 **Branch:** `feat/avatar-motion-spec` (worktree branch `Victorlauni/avatar-motion-spec`)
 **Source research:** `/home/ubuntu/.orca/bots/rambo/memory/rusty-ai/avatar-motion-research.md` (2026-12-26)
 **Interactive UX mockup:** [`docs/mockups/avatar-motion-mockup.html`](mockups/avatar-motion-mockup.html)
@@ -1152,23 +1152,13 @@ Open it by double-clicking the file (`file://`) — it must not require a server
 
 ## 9. Assets & Licensing Strategy
 
-- **No `.vrm`/`.vrma` binary is committed in the design slice.** The mockup uses a stylized
-  Canvas 2D placeholder and needs no assets.
-- **S2/S3/S4 default:** if no owner-approved model exists, the stage runs with the 2D SVG
-  fallback and all controls/bus/logs fully functional. This keeps the feature shippable without
-  third-party licensing risk.
-- **Placeholder VRM:** prefer an in-repo, original low-poly humanoid VRM 1.0 model authored
-  for this project (or a truly CC0 model) placed at `web/public/avatar/placeholder.vrm`, with
-  a provenance entry in `web/public/avatar/ASSETS.md` (source URL, license, author, date,
-  SHA-256, permitted redistribution). Do **not** vendor VRoid sample models or any asset whose
-  license restricts redistribution/commercial use without explicit owner approval; verify
-  license text before committing. `.vrma` gesture clips likewise must be original, CC0, or
-  licensed with attribution, 2 variants per gesture family, and listed with SHA-256 in
-  `ASSETS.md`.
-- If binaries should stay out of Git (repo already treats large datasets/models via DVC),
-  `.vrm`/`.vrma` can be gitignored under `web/public/avatar/` with only `ASSETS.md` and
-  `.gitkeep` committed; the stage then uses the 2D fallback until the owner drops a model in
-  locally. **Owner decision O4.**
+- **Placeholder VRM:** committed at `web/public/avatar/placeholder.vrm` (2.82 MiB, CC0 1.0
+  Universal MakeHuman assets assembled into VRM 1.0 with VRM Avatar Maker, MIT) with full
+  provenance and SHA-256 in `web/public/avatar/ASSETS.md`. No `.vrma` clip binaries are
+  committed in v1: all 8 gesture families × 2 variants are driven procedurally on the
+  normalized VRM 1.0 humanoid rig in `web/src/lib/avatar/three/avatar-controller.ts`, with
+  `VRMAnimationLoaderPlugin` registered for optional future `.vrma` layering. Missing/corrupt
+  models still trigger the 2D SVG fallback banner (AC8).
 - Every asset request goes through `asset-policy.ts`; a missing/corrupt model triggers the
   fallback banner (AC8) rather than a broken canvas.
 

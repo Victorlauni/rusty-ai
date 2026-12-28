@@ -301,4 +301,49 @@ describe('MotionArbiter replay, speech seam and snapshot reconciliation', () => 
       reason: 'lower_priority'
     });
   });
+
+  it('applies speak.emotion_hint at priority 35 while speaking and releases back', () => {
+    const arbiter = new MotionArbiter();
+    expect(arbiter.applyExpress('sad', 0.6, 5000, 1000, 1000).status).toBe('applied');
+    expect(
+      arbiter.applyCommand(
+        {
+          kind: 'speech.speak',
+          utterance_id: 'hint-1',
+          text: 'hello',
+          estimated_ms: 1200,
+          interrupt: false,
+          effective_priority: 40,
+          emotion_hint: 'happy',
+          visemes: [{ t_ms: 0, viseme: 'aa', weight: 0.8 }]
+        },
+        1100,
+        1100
+      ).status
+    ).toBe('applied');
+    let snap = arbiter.snapshot(1100);
+    expect(snap.emotion.name).toBe('happy');
+    expect(snap.emotion.priority).toBe(35);
+    expect(snap.emotion.targetIntensity).toBeCloseTo(0.7, 5);
+
+    // Step forward while speaking -> happy rises.
+    for (let t = 1116; t <= 1600; t += 16) arbiter.step(0.016, t);
+    expect(arbiter.snapshot(1600).emotion.weights.happy).toBeGreaterThan(0.5);
+
+    // After estimated_ms expires -> falls back to still-held sad expression at priority 30.
+    arbiter.step(0.016, 2350);
+    snap = arbiter.snapshot(2350);
+    expect(snap.emotion.name).toBe('sad');
+    expect(snap.emotion.priority).toBe(30);
+
+    // Cancel clears hint immediately too.
+    expect(
+      arbiter.applySpeech('hint-2', 2000, true, 90, 2400, undefined, 'surprised').status
+    ).toBe('applied');
+    expect(arbiter.snapshot(2400).emotion.name).toBe('surprised');
+    expect(arbiter.snapshot(2400).emotion.priority).toBe(35);
+    arbiter.cancelSpeech('interrupt', 2500);
+    expect(arbiter.snapshot(2500).emotion.name).toBe('sad');
+    expect(arbiter.snapshot(2500).emotion.priority).toBe(30);
+  });
 });

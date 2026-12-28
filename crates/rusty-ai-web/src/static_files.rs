@@ -152,6 +152,7 @@ async fn serve(
         return Err(ApiError::not_found("not_found", "not found"));
     };
     // Reject unknown extensions before touching the disk.
+    let is_avatar = rel.starts_with("avatar/");
     if content_type_for(Path::new(&rel)).is_none() {
         return Err(ApiError::not_found("not_found", "not found"));
     }
@@ -163,6 +164,15 @@ async fn serve(
 
     // Open the already-confined canonical path and trust the open handle for metadata so the
     // size cap cannot be raced by swapping the file after this check.
+    if is_avatar {
+        let resolved_ext = resolved
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if !matches!(resolved_ext.as_deref(), Some("vrm" | "vrma")) {
+            return Err(StaticReject::NotFound.into_api_error());
+        }
+    }
     let file = tokio::fs::File::open(&resolved)
         .await
         .map_err(|_| StaticReject::NotFound.into_api_error())?;

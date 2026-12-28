@@ -139,6 +139,8 @@ export class MotionArbiter {
   private activeEmotion: Emotion = 'neutral';
   private emotionTargetIntensity = 0;
   private emotionHoldUntilMs = 0;
+  /** Temporary `speak.emotion_hint` override at priority 35 while utterance is active (spec §5.2/§5.5). */
+  private speechEmotionHint: { emotion: Emotion; intensity: number; endsAtMs: number; priority: number } | null = null;
   private readonly defaultIntensity: number;
   private gesture: ActiveGesture | null = null;
   private readonly lastGestureVariant: Partial<Record<Gesture, number>> = {};
@@ -171,15 +173,20 @@ export class MotionArbiter {
       this.gesture = null;
     }
     this.lipSync.step(now);
+    if (
+      this.speechEmotionHint &&
+      (now >= this.speechEmotionHint.endsAtMs || !this.lipSync.sample(now).active)
+    ) {
+      this.speechEmotionHint = null;
+    }
 
     const attackK = finiteOr(this.capabilities.expressions.attack_k, 8);
     const releaseK = finiteOr(this.capabilities.expressions.release_k, 5);
-    const holdActive =
-      this.activeEmotion !== 'neutral' && now < this.emotionHoldUntilMs;
+    const effective = this.effectiveEmotion(now);
     for (const emotion of EMOTIONS) {
       const target =
-        emotion === this.activeEmotion && holdActive
-          ? clamp(this.emotionTargetIntensity, 0, 1)
+        emotion === effective.emotion && effective.holdActive
+          ? clamp(effective.intensity, 0, 1)
           : 0;
       const current = finiteOr(this.emotionWeights[emotion], 0);
       const k = target > current ? attackK : releaseK;
@@ -279,7 +286,8 @@ export class MotionArbiter {
           interrupt,
           priority,
           now,
-          Array.isArray(payload.visemes) ? payload.visemes : undefined
+          Array.isArray(payload.visemes) ? payload.visemes : undefined,
+          payload.emotion_hint
         );
       }
       case 'speech.cancel': {
@@ -398,6 +406,7 @@ export class MotionArbiter {
     clearLookAt(this.lookAt, now);
     if (this.lipSync.isBusy(now) && this.lipSync.effectivePriority < PRIORITY.speakInterrupt) {
       this.lipSync.cancel('idle', now);
+      this.speechEmotionHint = null;
     }
     return { status: 'applied' };
   }
@@ -408,7 +417,8 @@ export class MotionArbiter {
     interrupt: boolean,
     effectivePriority: number,
     nowMs: number,
-    visemes?: readonly unknown[]
+    visemes?: readonly unknown[],
+    emotionHint?: unknown
   ): ApplyAck {
     const now = this.touchNow(nowMs);
     if (typeof utteranceId !== 'string' || utteranceId.length === 0) {
@@ -434,6 +444,16 @@ export class MotionArbiter {
       return { status: 'ignored' };
     }
     if (interrupt) this.cancelLowerPriorityGestures(PRIORITY.speakInterrupt);
+    if (isEmotion(emotionHint)) {
+      this.speechEmotionHint = {
+        emotion: emotionHint,
+        intensity: emotionHint === 'neutral' ? 0 : this.defaultIntensity,
+        endsAtMs: now + Math.max(0, finiteOr(estimatedMs, 1000)),
+        priority: 35
+      };
+    } else if (interrupt) {
+      this.speechEmotionHint = null;
+    }
     return { status: 'applied' };
   }
 
@@ -441,6 +461,7 @@ export class MotionArbiter {
     const now = this.touchNow(nowMs);
     if (reason === 'interrupt') this.cancelLowerPriorityGestures(PRIORITY.speakInterrupt);
     this.lipSync.cancel(reason, now);
+    this.speechEmotionHint = null;
     return { status: 'applied' };
   }
 
@@ -508,12 +529,13 @@ export class MotionArbiter {
   snapshot(nowMs?: number): ArbiterSnapshot {
     const rawNow = nowMs === undefined ? this.nowMs : sanitizeNow(nowMs, this.nowMs);
     const now = Math.max(rawNow, 0);
-    const active = this.activeEmotion;
+    const effective = this.effectiveEmotion(now);
+    const active = effective.emotion;
     const weights = {} as Record<Emotion, number>;
     for (const emotion of EMOTIONS) {
       weights[emotion] = clamp(finiteOr(this.emotionWeights[emotion], 0), 0, 1);
     }
-    const releasing = active !== 'neutral' && now >= this.emotionHoldUntilMs;
+    const releasing = active !== 'neutral' && !effective.holdActive;
     const weight = active === 'neutral' ? 0 : weights[active] ?? 0;
 
     let gestureSnap: GestureSnapshot | null = null;
@@ -539,11 +561,11 @@ export class MotionArbiter {
             ? 0
             : releasing
               ? 0
-              : clamp(this.emotionTargetIntensity, 0, 1),
+              : clamp(effective.intensity, 0, 1),
         weight,
-        priority: PRIORITY.emotion,
+        priority: effective.priority,
         holdRemainingMs: active !== 'neutral' && !releasing
-          ? Math.max(0, this.emotionHoldUntilMs - now)
+          ? Math.max(0, effective.endsAtMs - now)
           : 0,
         releasing,
         weights
@@ -582,6 +604,35 @@ export class MotionArbiter {
     const now = Math.max(safe, this.nowMs);
     this.nowMs = now;
     return now;
+  }
+
+  private effectiveEmotion(now: number): {
+    emotion: Emotion;
+    intensity: number;
+    endsAtMs: number;
+    priority: number;
+    holdActive: boolean;
+  } {
+    if (
+      this.speechEmotionHint &&
+      now < this.speechEmotionHint.endsAtMs &&
+      this.lipSync.sample(now).active
+    ) {
+      return {
+        emotion: this.speechEmotionHint.emotion,
+        intensity: this.speechEmotionHint.intensity,
+        endsAtMs: this.speechEmotionHint.endsAtMs,
+        priority: this.speechEmotionHint.priority,
+        holdActive: this.speechEmotionHint.emotion !== 'neutral'
+      };
+    }
+    return {
+      emotion: this.activeEmotion,
+      intensity: this.emotionTargetIntensity,
+      endsAtMs: this.emotionHoldUntilMs,
+      priority: PRIORITY.emotion,
+      holdActive: this.activeEmotion !== 'neutral' && now < this.emotionHoldUntilMs
+    };
   }
 
   private cancelLowerPriorityGestures(threshold: number): void {
