@@ -1040,6 +1040,29 @@ impl<'a> LoopEngine<'a> {
         state.version = finished.version as u32;
         state.status = finished.status;
 
+        // Opt-in best-effort OTLP/HTTP JSON span emission (no-op when RUSTY_AI_OTLP_ENDPOINT is unset).
+        let start_ns = finished.created_at_ms.max(0) as u64 * 1_000_000;
+        let end_ns = finished
+            .finished_at_ms
+            .map(|ms| ms.max(0) as u64 * 1_000_000)
+            .unwrap_or_else(crate::loop_engine::otlp::now_unix_nano);
+        let _ = crate::loop_engine::otlp::emit_loop_span_from_env(
+            &crate::loop_engine::otlp::LoopSpanPayload {
+                run_id: state.run_id.clone(),
+                mode: finished.mode,
+                status: finished.status,
+                rot_score,
+                avg_kv_hit_rate_bps,
+                total_retries: state.total_retries,
+                total_spillovers: state.total_spillovers,
+                steps_executed,
+                halt_reason: halt_reason.clone(),
+                start_time_unix_nano: start_ns,
+                end_time_unix_nano: end_ns,
+            },
+        )
+        .await;
+
         Ok(LoopRunReport {
             run_id: state.run_id.clone(),
             status: finished.status,

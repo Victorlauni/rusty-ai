@@ -29,7 +29,7 @@ pub enum TraceCommands {
     Show(ShowArgs),
     /// Tag a trace for SFT/DPO curation (gold, edited, rejected).
     Tag(TagArgs),
-    /// Export traces to append-only JSONL deduplicated by trace_id.
+    /// Export traces to append-only JSONL or promptfoo YAML deduplicated by trace_id.
     Export(ExportArgs),
 }
 
@@ -66,13 +66,13 @@ pub struct TagArgs {
 
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Output JSONL file path (append-only, deduplicated by trace_id).
+    /// Output file path (append-only, deduplicated by trace_id).
     #[arg(long)]
     pub out: PathBuf,
     /// Filter exported traces by tag (gold, edited, rejected).
     #[arg(long)]
     pub tag: Option<String>,
-    /// Export format: jsonl, sft, or dpo.
+    /// Export format: jsonl, sft, dpo, or promptfoo.
     #[arg(long, default_value = "jsonl")]
     pub format: String,
 }

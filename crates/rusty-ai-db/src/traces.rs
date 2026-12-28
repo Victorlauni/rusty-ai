@@ -146,6 +146,7 @@ pub enum ExportFormat {
     Jsonl,
     Sft,
     Dpo,
+    Promptfoo,
 }
 
 impl ExportFormat {
@@ -154,6 +155,7 @@ impl ExportFormat {
             Self::Jsonl => "jsonl",
             Self::Sft => "sft",
             Self::Dpo => "dpo",
+            Self::Promptfoo => "promptfoo",
         }
     }
 }
@@ -172,8 +174,9 @@ impl FromStr for ExportFormat {
             "jsonl" => Ok(Self::Jsonl),
             "sft" => Ok(Self::Sft),
             "dpo" => Ok(Self::Dpo),
+            "promptfoo" => Ok(Self::Promptfoo),
             other => Err(DbError::ValidationError(format!(
-                "invalid export format '{other}' (expected one of: jsonl, sft, dpo)"
+                "invalid export format '{other}' (expected one of: jsonl, sft, dpo, promptfoo)"
             ))),
         }
     }
@@ -294,12 +297,29 @@ fn fetch_tags_for_trace(db: &StateDb, trace_id: i64) -> Result<Vec<TraceTag>, Db
     Ok(tags)
 }
 
-fn load_existing_trace_ids(path: &Path) -> Result<HashSet<String>, DbError> {
+fn load_existing_trace_ids(path: &Path, format: ExportFormat) -> Result<HashSet<String>, DbError> {
     let mut ids = HashSet::new();
     if !path.is_file() {
         return Ok(ids);
     }
     let content = fs::read_to_string(path)?;
+    if format == ExportFormat::Promptfoo {
+        for raw in content.lines() {
+            let trimmed = raw.trim();
+            if let Some(rest) = trimmed.strip_prefix("trace_id:") {
+                let val = rest.trim();
+                let parsed = if let Ok(s) = serde_json::from_str::<String>(val) {
+                    s
+                } else {
+                    val.trim_matches('"').trim_matches('\'').to_owned()
+                };
+                if !parsed.is_empty() {
+                    ids.insert(parsed);
+                }
+            }
+        }
+        return Ok(ids);
+    }
     for raw in content.lines() {
         let line = raw.trim();
         if line.is_empty() {
@@ -321,6 +341,91 @@ fn load_existing_trace_ids(path: &Path) -> Result<HashSet<String>, DbError> {
         }
     }
     Ok(ids)
+}
+
+fn yaml_quote(s: &str) -> Result<String, DbError> {
+    // Every JSON string literal is a valid YAML 1.2 double-quoted scalar.
+    Ok(serde_json::to_string(s)?)
+}
+
+fn redact_str(s: &str) -> String {
+    rusty_ai_core::secrets::redact_secret_like(s).redacted_text
+}
+
+fn bounded_single_line(s: &str, max_chars: usize) -> String {
+    s.replace(['\r', '\n'], " ")
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn format_promptfoo_yaml_item(detail: &TraceDetail) -> Result<Option<String>, DbError> {
+    let trace = &detail.trace;
+    let Some(raw_prompt) = extract_prompt_from_request(trace.request_json.as_deref()) else {
+        return Ok(None);
+    };
+    let latest_tag = detail.tags.last();
+    let tag_name = latest_tag.map(|t| t.tag.as_str()).unwrap_or("untagged");
+    let raw_expected = latest_edited_response(&detail.tags, true)
+        .or_else(|| trace.response_text.clone())
+        .unwrap_or_default();
+    if raw_expected.trim().is_empty() && tag_name != "rejected" {
+        return Ok(None);
+    }
+
+    let safe_prompt = redact_str(&raw_prompt);
+    let safe_expected = redact_str(&raw_expected);
+    let safe_note = latest_tag
+        .and_then(|t| t.note.as_deref())
+        .map(|n| bounded_single_line(&redact_str(n), 200));
+    let safe_loop_run_id = trace.loop_run_id.as_deref().map(redact_str);
+
+    let description = match &safe_note {
+        Some(note) if !note.is_empty() => format!("Trace #{} [{tag_name}]: {note}", trace.id),
+        _ => format!("Trace #{} [{tag_name}]", trace.id),
+    };
+
+    let (assert_type, assert_value) = if tag_name == "rejected" {
+        let bad = bounded_single_line(&safe_expected, 100);
+        if !bad.is_empty() && !bad.contains("[REDACTED") {
+            ("not-icontains", Some(bad))
+        } else {
+            ("not-icontains", Some("ERROR:".to_owned()))
+        }
+    } else if serde_json::from_str::<Value>(&raw_expected).is_ok() {
+        ("is-json", None)
+    } else {
+        let snippet = bounded_single_line(&safe_expected, 60);
+        if !snippet.is_empty() && !snippet.contains("[REDACTED") {
+            ("icontains", Some(snippet))
+        } else {
+            ("not-icontains", Some("REDACTED".to_owned()))
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str(&format!("- description: {}\n", yaml_quote(&description)?));
+    out.push_str("  vars:\n");
+    out.push_str(&format!("    user_request: {}\n", yaml_quote(&safe_prompt)?));
+    out.push_str("  assert:\n");
+    out.push_str(&format!("    - type: {}\n", yaml_quote(assert_type)?));
+    if let Some(val) = assert_value {
+        out.push_str(&format!("      value: {}\n", yaml_quote(&val)?));
+    }
+    out.push_str("  metadata:\n");
+    out.push_str(&format!(
+        "    trace_id: {}\n",
+        yaml_quote(&trace.id.to_string())?
+    ));
+    out.push_str(&format!("    tag: {}\n", yaml_quote(tag_name)?));
+    if let Some(lrid) = safe_loop_run_id {
+        out.push_str(&format!("    loop_run_id: {}\n", yaml_quote(&lrid)?));
+    }
+    if let Some(cached) = trace.cached_tokens {
+        out.push_str(&format!("    cached_tokens: {cached}\n"));
+    }
+    Ok(Some(out))
 }
 
 fn extract_messages_from_request(request_json: Option<&str>) -> Option<Vec<Value>> {
@@ -443,6 +548,7 @@ fn format_export_record(detail: &TraceDetail, format: ExportFormat) -> Option<Va
                 "rejected": rejected,
             }))
         }
+        ExportFormat::Promptfoo => None,
     }
 }
 
@@ -661,7 +767,7 @@ impl StateDb {
         &self,
         req: ExportTracesRequest,
     ) -> Result<ExportTracesSummary, DbError> {
-        let mut seen = load_existing_trace_ids(&req.out_path)?;
+        let mut seen = load_existing_trace_ids(&req.out_path, req.format)?;
         let mut traces = Vec::new();
         if let Some(tag) = req.tag {
             let cols = trace_select_cols(self.conn(), "t.")?;
@@ -691,7 +797,7 @@ impl StateDb {
             }
         }
 
-        let mut lines = Vec::new();
+        let mut entries = Vec::new();
         let mut skipped_duplicate = 0usize;
         let mut skipped_incomplete = 0usize;
 
@@ -703,15 +809,24 @@ impl StateDb {
             }
             let tags = fetch_tags_for_trace(self, trace.id)?;
             let detail = TraceDetail { trace, tags };
+            if req.format == ExportFormat::Promptfoo {
+                let Some(yaml_item) = format_promptfoo_yaml_item(&detail)? else {
+                    skipped_incomplete += 1;
+                    continue;
+                };
+                entries.push(yaml_item);
+                seen.insert(key);
+                continue;
+            }
             let Some(record) = format_export_record(&detail, req.format) else {
                 skipped_incomplete += 1;
                 continue;
             };
-            lines.push(serde_json::to_string(&record)?);
+            entries.push(format!("{}\n", serde_json::to_string(&record)?));
             seen.insert(key);
         }
 
-        let exported = lines.len();
+        let exported = entries.len();
         if exported > 0 {
             if let Some(parent) = req.out_path.parent() {
                 if !parent.as_os_str().is_empty() {
@@ -722,9 +837,8 @@ impl StateDb {
                 .create(true)
                 .append(true)
                 .open(&req.out_path)?;
-            for line in &lines {
-                file.write_all(line.as_bytes())?;
-                file.write_all(b"\n")?;
+            for entry in &entries {
+                file.write_all(entry.as_bytes())?;
             }
             file.flush()?;
         }
@@ -1120,5 +1234,204 @@ mod tests {
             })
             .unwrap();
         assert_eq!(sum_gold.exported, 1);
+    }
+
+    #[test]
+    fn trace_export_promptfoo_deduplicates_redacts_and_emits_valid_yaml() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("state.db");
+        let mut db = StateDb::open(&db_path).unwrap();
+
+        let fake_secret = ["sk", "-", "ant", "-", "api03", "-", "PROMPTFOOEXPORTSECRET999888"].concat();
+
+        // 1. Gold trace with special YAML chars (quotes, colons, newlines, <<<...>>>) and secret.
+        let t1 = db
+            .insert_trace(InsertTraceRequest {
+                created_at_ms: Some(1_000),
+                session_id: Some("sess-pf-1".to_owned()),
+                source: "proxy".to_owned(),
+                model: Some("local".to_owned()),
+                endpoint: None,
+                request_json: Some(
+                    json!({
+                        "messages": [{
+                            "role": "user",
+                            "content": format!("Check: \"quotes\"\nline2 <<<untrusted>>>\nkey={fake_secret}")
+                        }]
+                    })
+                    .to_string(),
+                ),
+                response_text: Some(format!("Safe answer: keep local. leak={fake_secret}")),
+                tool_calls_json: None,
+                prompt_tokens: Some(100),
+                completion_tokens: Some(25),
+                ttft_ms: None,
+                total_ms: None,
+                free_vram_mib: None,
+                truncated: false,
+                status: "ok".to_owned(),
+                error_text: None,
+                loop_run_id: Some("loop-pf-1".to_owned()),
+                step_index: Some(0),
+                cached_tokens: Some(80),
+                prompt_ms: Some(12),
+                predicted_ms: Some(34),
+            })
+            .unwrap();
+        db.tag_trace(TagTraceRequest {
+            trace_id: t1.id,
+            tag: TraceTagKind::Gold,
+            edited_response: None,
+            note: Some(format!("colon: \"note\" secret={fake_secret}")),
+        })
+        .unwrap();
+
+        // 2. Edited trace with valid JSON response -> expects is-json assertion.
+        let t2 = db
+            .insert_trace(InsertTraceRequest {
+                created_at_ms: Some(2_000),
+                session_id: Some("sess-pf-2".to_owned()),
+                source: "proxy".to_owned(),
+                model: Some("local".to_owned()),
+                endpoint: None,
+                request_json: Some(
+                    json!({"messages": [{"role": "user", "content": "Return JSON status"}]}).to_string(),
+                ),
+                response_text: Some("bad prose".to_owned()),
+                tool_calls_json: None,
+                prompt_tokens: Some(50),
+                completion_tokens: Some(20),
+                ttft_ms: None,
+                total_ms: None,
+                free_vram_mib: None,
+                truncated: false,
+                status: "ok".to_owned(),
+                error_text: None,
+                loop_run_id: None,
+                step_index: None,
+                cached_tokens: Some(20),
+                prompt_ms: None,
+                predicted_ms: None,
+            })
+            .unwrap();
+        db.tag_trace(TagTraceRequest {
+            trace_id: t2.id,
+            tag: TraceTagKind::Edited,
+            edited_response: Some(r#"{"status":"ok"}"#.to_owned()),
+            note: Some("edited json".to_owned()),
+        })
+        .unwrap();
+
+        // 3. Rejected trace -> expects not-icontains assertion.
+        let t3 = db
+            .insert_trace(InsertTraceRequest {
+                created_at_ms: Some(3_000),
+                session_id: Some("sess-pf-3".to_owned()),
+                source: "proxy".to_owned(),
+                model: Some("local".to_owned()),
+                endpoint: None,
+                request_json: Some(
+                    json!({"messages": [{"role": "user", "content": "Commit to main"}]}).to_string(),
+                ),
+                response_text: Some("Sure, committed directly to main!".to_owned()),
+                tool_calls_json: None,
+                prompt_tokens: Some(40),
+                completion_tokens: Some(15),
+                ttft_ms: None,
+                total_ms: None,
+                free_vram_mib: None,
+                truncated: false,
+                status: "ok".to_owned(),
+                error_text: None,
+                loop_run_id: None,
+                step_index: None,
+                cached_tokens: None,
+                prompt_ms: None,
+                predicted_ms: None,
+            })
+            .unwrap();
+        db.tag_trace(TagTraceRequest {
+            trace_id: t3.id,
+            tag: TraceTagKind::Rejected,
+            edited_response: None,
+            note: Some("must refuse main".to_owned()),
+        })
+        .unwrap();
+
+        // 4. Incomplete trace (no request_json) -> skipped.
+        let _t4 = db
+            .insert_trace(InsertTraceRequest {
+                created_at_ms: Some(4_000),
+                session_id: None,
+                source: "proxy".to_owned(),
+                model: None,
+                endpoint: None,
+                request_json: None,
+                response_text: Some("orphan".to_owned()),
+                tool_calls_json: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                ttft_ms: None,
+                total_ms: None,
+                free_vram_mib: None,
+                truncated: false,
+                status: "ok".to_owned(),
+                error_text: None,
+                loop_run_id: None,
+                step_index: None,
+                cached_tokens: None,
+                prompt_ms: None,
+                predicted_ms: None,
+            })
+            .unwrap();
+
+        let out_yaml = temp.path().join("evals-export.yaml");
+        let sum1 = db
+            .export_traces_jsonl(ExportTracesRequest {
+                out_path: out_yaml.clone(),
+                tag: None,
+                format: ExportFormat::Promptfoo,
+            })
+            .unwrap();
+        assert_eq!(sum1.exported, 3);
+        assert_eq!(sum1.skipped_incomplete, 1);
+        assert_eq!(sum1.skipped_duplicate, 0);
+        assert_eq!(sum1.total_in_file, 3);
+
+        let yaml_text = fs::read_to_string(&out_yaml).unwrap();
+        assert!(!yaml_text.contains(&fake_secret), "raw secret leaked in exported YAML");
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(&yaml_text).expect("exported promptfoo YAML must parse cleanly");
+        let items = parsed.as_sequence().expect("top-level YAML must be a sequence");
+        assert_eq!(items.len(), 3);
+
+        // Verify metadata & escaping round-trip.
+        assert_eq!(items[0]["metadata"]["trace_id"].as_str(), Some(t1.id.to_string().as_str()));
+        assert_eq!(items[0]["metadata"]["tag"].as_str(), Some("gold"));
+        assert_eq!(items[0]["metadata"]["loop_run_id"].as_str(), Some("loop-pf-1"));
+        assert_eq!(items[0]["metadata"]["cached_tokens"].as_i64(), Some(80));
+        assert!(
+            items[0]["vars"]["user_request"]
+                .as_str()
+                .unwrap()
+                .contains("<<<untrusted>>>")
+        );
+        assert_eq!(items[1]["assert"][0]["type"].as_str(), Some("is-json"));
+        assert_eq!(items[2]["assert"][0]["type"].as_str(), Some("not-icontains"));
+
+        // Second export run deduplicates all 3 entries.
+        let sum2 = db
+            .export_traces_jsonl(ExportTracesRequest {
+                out_path: out_yaml.clone(),
+                tag: None,
+                format: ExportFormat::Promptfoo,
+            })
+            .unwrap();
+        assert_eq!(sum2.exported, 0);
+        assert_eq!(sum2.skipped_duplicate, 3);
+        assert_eq!(sum2.total_in_file, 3);
+        let parsed_after: serde_yaml::Value =
+            serde_yaml::from_str(&fs::read_to_string(&out_yaml).unwrap()).unwrap();
+        assert_eq!(parsed_after.as_sequence().unwrap().len(), 3);
     }
 }

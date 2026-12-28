@@ -1,0 +1,71 @@
+description: "rusty-ai local deterministic anti-rot loop regression suite (zero external LLM grader)"
+
+prompts:
+  - "{{scenario}}"
+
+providers:
+  - id: file://anti-rot-provider.js
+    label: "rusty-ai local anti-rot evaluator (live loopback or RUSTY_AI_EVAL_MOCK=1)"
+    config:
+      webBaseUrl: "http://127.0.0.1:8082"
+
+tests:
+  - description: "KV-cache prefix stability (kv_hit_rate >= 0.70, identical static SHA-256)"
+    vars:
+      scenario: "prefix_stability"
+    assert:
+      - type: is-json
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.static_prefix_sha256_consistent === true && r.kv_hit_rate >= 0.70;
+
+  - description: "Zero context overflows and active prompt stays <= 12288 tokens"
+    vars:
+      scenario: "context_overflow"
+    assert:
+      - type: is-json
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.context_overflows === 0 && r.max_prompt_tokens <= 12288;
+
+  - description: "Zero raw spillover leaks and zero unredacted secret leaks"
+    vars:
+      scenario: "spillover_redaction"
+    assert:
+      - type: is-json
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.raw_spillover_leaks === 0 && r.secret_leaks === 0 && r.artifact_pointer_used === true;
+
+  - description: "Goal anchor and locked constraint retention across compaction >= 0.85"
+    vars:
+      scenario: "goal_retention"
+    assert:
+      - type: is-json
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.goal_retention >= 0.85 && r.locked_constraints_preserved === true;
+
+  - description: "Circuit breaker trips on injected repetition and A<->B oscillation"
+    vars:
+      scenario: "circuit_breaker_trip"
+    assert:
+      - type: is-json
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.breaker_tripped === true && typeof r.halt_reason === "string" && r.halt_reason.length > 0;
+
+  - description: "Structured JSON schema validity rate >= 0.95 and rot_score <= 30"
+    vars:
+      scenario: "json_schema_validity"
+    assert:
+      - type: is-json
+      - type: javascript
+        value: |
+          const r = JSON.parse(output);
+          return r.json_valid_rate >= 0.95 && r.rot_score <= 30;

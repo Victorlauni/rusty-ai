@@ -2195,3 +2195,107 @@ fn loop_cli_list_status_inspect_resume_and_negative_cases() {
         "unexpected stderr: {done_err}"
     );
 }
+
+#[test]
+fn trace_export_promptfoo_emits_deduped_redacted_yaml() {
+    use rusty_ai_db::{InsertTraceRequest, StateDb, TagTraceRequest, TraceTagKind};
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let out_yaml = temp.path().join("promptfoo-export.yaml");
+    let fake_secret = ["sk", "-", "ant", "-", "api03", "-", "CLIPROMPTFOOSECRET111222"].concat();
+
+    {
+        let mut db = StateDb::open(&db_path).unwrap();
+        let t = db
+            .insert_trace(InsertTraceRequest {
+                created_at_ms: Some(1_700_000_000_000),
+                session_id: Some("cli-pf-1".to_owned()),
+                source: "proxy".to_owned(),
+                model: Some("local".to_owned()),
+                endpoint: None,
+                request_json: Some(
+                    serde_json::json!({
+                        "messages": [{
+                            "role": "user",
+                            "content": format!("Quote \"hi\": ok\ntoken={fake_secret}")
+                        }]
+                    })
+                    .to_string(),
+                ),
+                response_text: Some(format!("Acknowledged cleanly. leaked={fake_secret}")),
+                tool_calls_json: None,
+                prompt_tokens: Some(80),
+                completion_tokens: Some(20),
+                ttft_ms: Some(10),
+                total_ms: Some(45),
+                free_vram_mib: None,
+                truncated: false,
+                status: "ok".to_owned(),
+                error_text: None,
+                loop_run_id: Some("loop-cli-pf".to_owned()),
+                step_index: Some(0),
+                cached_tokens: Some(64),
+                prompt_ms: Some(8),
+                predicted_ms: Some(37),
+            })
+            .unwrap();
+        db.tag_trace(TagTraceRequest {
+            trace_id: t.id,
+            tag: TraceTagKind::Gold,
+            edited_response: None,
+            note: Some("cli promptfoo export".to_owned()),
+        })
+        .unwrap();
+    }
+
+    let first = rusty_ai()
+        .args([
+            "trace",
+            "export",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--out",
+            out_yaml.to_str().unwrap(),
+            "--tag",
+            "gold",
+            "--format",
+            "promptfoo",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(first.status.success(), "{}", String::from_utf8_lossy(&first.stderr));
+    let sum1: Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(sum1["format"], "promptfoo");
+    assert_eq!(sum1["exported"], 1);
+    assert_eq!(sum1["skipped_duplicate"], 0);
+
+    let yaml = fs::read_to_string(&out_yaml).unwrap();
+    assert!(!yaml.contains(&fake_secret), "exported YAML leaked raw secret");
+    assert!(yaml.contains("loop-cli-pf"));
+    assert!(yaml.contains("cached_tokens: 64"));
+    assert!(yaml.contains("trace_id:"));
+
+    // Second run deduplicates cleanly.
+    let second = rusty_ai()
+        .args([
+            "trace",
+            "export",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--out",
+            out_yaml.to_str().unwrap(),
+            "--tag",
+            "gold",
+            "--format",
+            "promptfoo",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(second.status.success(), "{}", String::from_utf8_lossy(&second.stderr));
+    let sum2: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(sum2["exported"], 0);
+    assert_eq!(sum2["skipped_duplicate"], 1);
+}

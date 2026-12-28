@@ -2,6 +2,7 @@ pub mod artifacts;
 pub mod breakers;
 pub mod engine;
 pub mod eval;
+pub mod otlp;
 pub mod roles;
 pub mod state;
 
@@ -24,6 +25,10 @@ pub use engine::{
 pub use eval::{
     compute_avg_kv_hit_rate_bps, compute_rot_score_0_100, compute_step_eval, extract_citations,
     four_gram_jaccard, goal_anchor_overlap, ratio_to_bps, tokenize_words, StepEvalMetrics,
+};
+pub use otlp::{
+    build_otlp_span_json, emit_loop_span_from_env, emit_loop_span_to, normalize_otlp_traces_url,
+    LoopSpanPayload, OtlpEmitResult, OTLP_ENDPOINT_ENV, OTLP_HTTP_TIMEOUT_MS,
 };
 pub use roles::{
     strip_think_blocks, BoxFuture, HttpRoleClient, LlmRole, LlmRoleClient, RoleRequest,

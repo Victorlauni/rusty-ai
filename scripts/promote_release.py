@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -23,9 +24,98 @@ from _common import (  # noqa: E402
 )
 
 
+def _extract_stats(report: object) -> dict | None:
+    if not isinstance(report, dict):
+        return None
+    if isinstance(report.get("results"), dict) and isinstance(report["results"].get("stats"), dict):
+        return report["results"]["stats"]
+    if isinstance(report.get("stats"), dict):
+        return report["stats"]
+    return None
+
+
+def _extract_rot_score(report: object) -> float | None:
+    if not isinstance(report, dict):
+        return None
+    for candidate in (
+        report.get("rot_score"),
+        report.get("metrics", {}).get("rot_score") if isinstance(report.get("metrics"), dict) else None,
+        (
+            report.get("results", {}).get("stats", {}).get("rot_score")
+            if isinstance(report.get("results"), dict) and isinstance(report["results"].get("stats"), dict)
+            else None
+        ),
+    ):
+        if candidate is not None:
+            return float(candidate)
+
+    # Check per-case JSON outputs if aggregate rot_score is absent.
+    results = report.get("results", {})
+    rows = results.get("results") if isinstance(results, dict) else None
+    if isinstance(rows, list):
+        scores: list[float] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            resp = row.get("response")
+            raw_out = resp.get("output") if isinstance(resp, dict) else None
+            if isinstance(raw_out, str):
+                try:
+                    parsed = json.loads(raw_out)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and parsed.get("rot_score") is not None:
+                    scores.append(float(parsed["rot_score"]))
+            elif isinstance(raw_out, dict) and raw_out.get("rot_score") is not None:
+                scores.append(float(raw_out["rot_score"]))
+        if scores:
+            return max(scores)
+    return None
+
+
+def evaluate_anti_rot_gate(
+    eval_path: Path, min_pass_rate: float, max_rot_score: float
+) -> tuple[bool, float, float | None, str]:
+    if not eval_path.is_file():
+        return (False, 0.0, None, f"Anti-rot eval report not found: {eval_path}")
+    report = json.loads(eval_path.read_text(encoding="utf-8"))
+    stats = _extract_stats(report)
+    if not stats:
+        return (False, 0.0, None, f"Could not find stats block in anti-rot report: {eval_path}")
+    successes = float(stats.get("successes", 0))
+    failures = float(stats.get("failures", 0))
+    total = successes + failures
+    if total <= 0:
+        return (False, 0.0, None, "Anti-rot eval report has 0 completed test cases.")
+    pass_rate = successes / total
+    if pass_rate < min_pass_rate:
+        return (
+            False,
+            pass_rate,
+            _extract_rot_score(report),
+            f"Anti-rot eval gate FAILED: pass rate {pass_rate:.1%} ({int(successes)}/{int(total)}) "
+            f"is below required {min_pass_rate:.0%}.",
+        )
+    rot_score = _extract_rot_score(report)
+    if rot_score is not None:
+        if not math.isfinite(rot_score) or rot_score < 0:
+            return (False, pass_rate, rot_score, f"Anti-rot eval gate FAILED: invalid rot_score {rot_score}.")
+        if rot_score > max_rot_score:
+            return (
+                False,
+                pass_rate,
+                rot_score,
+                f"Anti-rot eval gate FAILED: rot_score {rot_score:.2f} exceeds max allowed {max_rot_score:.2f}.",
+            )
+    return (True, pass_rate, rot_score, "")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Gate release with promptfoo report and pin agent-release.yaml")
     parser.add_argument("--eval-report", required=True, help="Path to promptfoo JSON evaluation report")
+    parser.add_argument("--anti-rot-eval", default="", help="Optional path to anti-rot promptfoo JSON report")
+    parser.add_argument("--min-pass-rate", type=float, default=0.90, help="Minimum required pass rate (default 0.90)")
+    parser.add_argument("--max-rot-score", type=float, default=30.0, help="Maximum allowed rot_score (default 30.0)")
     parser.add_argument("--agent-root", default=str(AGENT_ROOT))
     parser.add_argument("--memory-root", default=None)
     parser.add_argument("--release-id", default="")
@@ -52,12 +142,7 @@ def main() -> int:
         return 1
 
     report = json.loads(eval_path.read_text(encoding="utf-8"))
-    stats = None
-    if isinstance(report, dict):
-        if isinstance(report.get("results"), dict) and isinstance(report["results"].get("stats"), dict):
-            stats = report["results"]["stats"]
-        elif isinstance(report.get("stats"), dict):
-            stats = report["stats"]
+    stats = _extract_stats(report)
     if not stats:
         print(f"ERROR: Could not find stats block in promptfoo report: {eval_path}", file=sys.stderr)
         return 1
@@ -69,7 +154,7 @@ def main() -> int:
         print("ERROR: Eval report has 0 completed test cases.", file=sys.stderr)
         return 1
 
-    min_pass_rate = 0.90
+    min_pass_rate = float(args.min_pass_rate)
     pass_rate = successes / total
     if pass_rate < min_pass_rate:
         print(
@@ -78,6 +163,25 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    anti_rot_yaml = ""
+    if args.anti_rot_eval:
+        ok, ar_rate, ar_rot, ar_err = evaluate_anti_rot_gate(
+            Path(args.anti_rot_eval), min_pass_rate, float(args.max_rot_score)
+        )
+        if not ok:
+            print(f"ERROR: {ar_err}", file=sys.stderr)
+            return 1
+        rot_yaml = f"{ar_rot:.2f}" if ar_rot is not None else "null"
+        anti_rot_yaml = (
+            f"\nanti_rot_gate:\n"
+            f'  suite: "evals/anti-rot.promptfooconfig.yaml"\n'
+            f"  min_pass_rate: {min_pass_rate:.2f}\n"
+            f"  max_rot_score: {float(args.max_rot_score):.2f}\n"
+            f"  last_pass_rate: {round(ar_rate, 4)}\n"
+            f"  last_rot_score: {rot_yaml}\n"
+            f"  passed: true\n"
+        )
 
     base_model = agent_root / "models" / "base" / "Qwen3.5-9B-Q5_K_M.gguf"
     base_sha = sha256_file(base_model) if base_model.is_file() else "PENDING_PHASE2_DOWNLOAD"
@@ -176,7 +280,7 @@ eval_gate:
   last_run_id: "{eval_run_id}"
   last_pass_rate: {round(pass_rate, 4)}
   passed: true
-"""
+{anti_rot_yaml}"""
 
     target = agent_root / "agent-release.yaml"
     tmp = target.with_suffix(".yaml.tmp")
