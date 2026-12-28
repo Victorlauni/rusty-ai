@@ -43,6 +43,13 @@ fn is_q8_kv(cache_type: &str) -> bool {
     )
 }
 
+fn is_known_quantized_kv(cache_type: &str) -> bool {
+    matches!(
+        cache_type.trim().to_ascii_lowercase().as_str(),
+        "q8_0" | "q8_1" | "q5_0" | "q5_1" | "q4_0" | "q4_1"
+    )
+}
+
 /// Conservative GPU footprint estimate for `Qwen3.5-9B-Q5_K_M` hybrid architecture
 /// (weights + fixed recurrent/compute overhead + K/V cache across `--parallel`).
 pub fn estimate_gpu_footprint_mib(inference: &InferenceConfig) -> (u64, u64) {
@@ -96,6 +103,10 @@ pub fn evaluate_context_vram_guardrails_for_platform(
     }
 
     let is_12gb_class = total_vram_mib.is_some_and(|t| t <= TWELVE_GB_GPU_CEILING_MIB);
+    let tight_win11 = is_windows && estimated_total_mib > WIN11_SAFE_USABLE_VRAM_MIB;
+    let exceeds_budget = estimated_total_mib > inference.vram_budget_mib;
+    let exceeds_free = free_vram_mib.is_some_and(|free| estimated_total_mib > free);
+
     if is_12gb_class && inference.ctx_size > HIGH_CTX_QUANT_THRESHOLD {
         let k = inference.cache_type_k.trim();
         let v = inference.cache_type_v.trim();
@@ -112,23 +123,33 @@ pub fn evaluate_context_vram_guardrails_for_platform(
                 )),
             };
         }
+        if !is_known_quantized_kv(k) || !is_known_quantized_kv(v) {
+            return ContextGuardrailOutcome {
+                allowed: false,
+                estimated_total_mib,
+                estimated_kv_mib,
+                warnings,
+                error: Some(format!(
+                    "unsupported KV cache quant for <=12 GB high-context profile: ctx_size={} with k={k}/v={v} (allowed: q4_0, q4_1, q5_0, q5_1, q8_0, q8_1; est. {estimated_total_mib} MiB)",
+                    inference.ctx_size
+                )),
+            };
+        }
+        if tight_win11 || exceeds_budget || exceeds_free {
+            return ContextGuardrailOutcome {
+                allowed: false,
+                estimated_total_mib,
+                estimated_kv_mib,
+                warnings,
+                error: Some(format!(
+                    "unsafe context profile for <=12 GB GPU: ctx_size={} parallel={} with KV cache k={k}/v={v} est. {estimated_total_mib} MiB exceeds safe budget (vram_budget_mib={}, free_mib={free_vram_mib:?}, windows={is_windows}); switch to q4_0, reduce parallel, or lower ctx_size",
+                    inference.ctx_size,
+                    inference.parallel,
+                    inference.vram_budget_mib
+                )),
+            };
+        }
         if is_q8_kv(k) || is_q8_kv(v) {
-            let tight_win11 = is_windows && estimated_total_mib > WIN11_SAFE_USABLE_VRAM_MIB;
-            let exceeds_budget = estimated_total_mib > inference.vram_budget_mib;
-            let exceeds_free = free_vram_mib.is_some_and(|free| estimated_total_mib > free);
-            if tight_win11 || exceeds_budget || exceeds_free {
-                return ContextGuardrailOutcome {
-                    allowed: false,
-                    estimated_total_mib,
-                    estimated_kv_mib,
-                    warnings,
-                    error: Some(format!(
-                        "unsafe context profile for <=12 GB GPU: ctx_size={} with KV cache k={k}/v={v} est. {estimated_total_mib} MiB exceeds safe budget (vram_budget_mib={}, free_mib={free_vram_mib:?}, windows={is_windows}); switch to q4_0 or lower ctx_size",
-                        inference.ctx_size,
-                        inference.vram_budget_mib
-                    )),
-                };
-            }
             warnings.push(format!(
                 "ctx_size={} with q8_0 KV is tight on <=12 GB VRAM (est. {estimated_total_mib} MiB)",
                 inference.ctx_size
@@ -140,6 +161,24 @@ pub fn evaluate_context_vram_guardrails_for_platform(
                 inference.effective_active_step_token_cap()
             ));
         }
+    } else if is_12gb_class
+        && inference.parallel > 1
+        && (tight_win11 || exceeds_budget || exceeds_free)
+    {
+        return ContextGuardrailOutcome {
+            allowed: false,
+            estimated_total_mib,
+            estimated_kv_mib,
+            warnings,
+            error: Some(format!(
+                "unsafe multi-slot context profile for <=12 GB GPU: ctx_size={} parallel={} with KV cache k={}/v={} est. {estimated_total_mib} MiB exceeds safe budget (vram_budget_mib={}, free_mib={free_vram_mib:?}, windows={is_windows}); reduce parallel to 1 or lower ctx_size",
+                inference.ctx_size,
+                inference.parallel,
+                inference.cache_type_k.trim(),
+                inference.cache_type_v.trim(),
+                inference.vram_budget_mib
+            )),
+        };
     }
 
     if is_12gb_class && inference.parallel > 1 && inference.ctx_size > 32_768 {
@@ -481,7 +520,56 @@ mod tests {
         assert!(ok_128k_q8_linux.allowed);
         assert!(!ok_128k_q8_linux.warnings.is_empty());
 
+        // Unknown KV quant strings on <=12 GB high-context profile: rejected.
+        inf.ctx_size = 131_072;
+        inf.parallel = 1;
+        for bad_quant in ["q8", "iq4_nl", "q6_k", "f64"] {
+            inf.cache_type_k = bad_quant.to_owned();
+            inf.cache_type_v = bad_quant.to_owned();
+            let bad = evaluate_context_vram_guardrails_for_platform(
+                &inf,
+                Some(12_282),
+                Some(11_500),
+                false,
+            );
+            assert!(
+                !bad.allowed,
+                "expected unknown KV quant {bad_quant:?} to be rejected on <=12 GB 128k"
+            );
+        }
+
+        // Oversized multi-slot q4_0 at 128k (parallel=4 -> 12,008 MiB): rejected.
+        inf.ctx_size = 131_072;
+        inf.parallel = 4;
+        inf.cache_type_k = "q4_0".to_owned();
+        inf.cache_type_v = "q4_0".to_owned();
+        let bad_128k_q4_p4 =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(11_500), false);
+        assert!(!bad_128k_q4_p4.allowed);
+        assert_eq!(bad_128k_q4_p4.estimated_total_mib, 12_008);
+
+        // Oversized multi-slot q5_0 at 128k (parallel=2 -> 10,472 MiB): rejected on Win11 (>9,500 MiB).
+        inf.ctx_size = 131_072;
+        inf.parallel = 2;
+        inf.cache_type_k = "q5_0".to_owned();
+        inf.cache_type_v = "q5_0".to_owned();
+        let bad_128k_q5_p2 =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(11_500), true);
+        assert!(!bad_128k_q5_p2.allowed);
+        assert_eq!(bad_128k_q5_p2.estimated_total_mib, 10_472);
+
+        // Oversized multi-slot q8_0 at 64k (ctx_size <= 65,536, parallel=4 -> 11,752 MiB): rejected.
+        inf.ctx_size = 65_536;
+        inf.parallel = 4;
+        inf.cache_type_k = "q8_0".to_owned();
+        inf.cache_type_v = "q8_0".to_owned();
+        let bad_64k_q8_p4 =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(11_500), false);
+        assert!(!bad_64k_q8_p4.allowed);
+        assert_eq!(bad_64k_q8_p4.estimated_total_mib, 11_752);
+
         // >128k rejected on any GPU.
+        inf.parallel = 1;
         inf.ctx_size = rusty_ai_core::release::MAX_CTX_SIZE + 1;
         inf.cache_type_k = "q4_0".to_owned();
         inf.cache_type_v = "q4_0".to_owned();

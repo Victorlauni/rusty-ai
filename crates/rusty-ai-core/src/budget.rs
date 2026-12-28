@@ -72,6 +72,14 @@ struct ParsedLoopbackEndpoint {
 
 fn parse_loopback_tokenize_url(raw: &str) -> Result<ParsedLoopbackEndpoint, String> {
     let trimmed = raw.trim();
+    if trimmed
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
+        return Err(format!(
+            "tokenize endpoint must not contain control characters or whitespace, got '{trimmed}'"
+        ));
+    }
     if !is_loopback_http_url(trimmed) {
         return Err(format!(
             "tokenize endpoint must be a strict loopback HTTP URL, got '{trimmed}'"
@@ -403,14 +411,16 @@ fn decode_chunked_body(mut input: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
-        if input.len() < size + 2 || out.len().saturating_add(size) > MAX_TOKENIZE_RESPONSE_BYTES {
+        let chunk_total = size.checked_add(2)?;
+        if input.len() < chunk_total || out.len().saturating_add(size) > MAX_TOKENIZE_RESPONSE_BYTES
+        {
             return None;
         }
         out.extend_from_slice(&input[..size]);
-        if &input[size..size + 2] != b"\r\n" {
+        if &input[size..chunk_total] != b"\r\n" {
             return None;
         }
-        input = &input[size + 2..];
+        input = &input[chunk_total..];
     }
 }
 
@@ -661,6 +671,14 @@ mod tests {
         assert!(TokenEstimator::with_loopback_url("https://example.com/tokenize").is_err());
         assert!(TokenEstimator::with_loopback_url("http://127.0.0.1.evil.com:8080").is_err());
         assert!(TokenEstimator::with_loopback_url("http://user:pass@127.0.0.1:8080").is_err());
+        assert!(TokenEstimator::with_loopback_url(
+            "http://127.0.0.1:8080/x\r\nX-Injected: 1\r\n\r\nGET /tokenize"
+        )
+        .is_err());
+        assert!(TokenEstimator::with_loopback_url("http://127.0.0.1:8080/bad\npath").is_err());
+        assert!(TokenEstimator::with_loopback_url("http://127.0.0.1:8080/bad\0path").is_err());
+        assert!(TokenEstimator::with_loopback_url("http://127.0.0.1:8080/bad path").is_err());
+        assert!(TokenEstimator::with_loopback_url("http://127.0.0.1:8080/bad\tpath").is_err());
         assert!(TokenEstimator::with_loopback_url("http://127.0.0.1:8080").is_ok());
         assert!(TokenEstimator::with_loopback_url("http://localhost:8080/tokenize").is_ok());
         assert!(TokenEstimator::with_loopback_url("http://[::1]:8080").is_ok());
@@ -750,6 +768,18 @@ mod tests {
         let body = parse_http_200_body(raw).unwrap();
         let parsed: TokenizeResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed.tokens.len(), 4);
+    }
+
+    #[test]
+    fn chunked_decode_rejects_overflow_sizes_without_panicking() {
+        for size_hex in ["ffffffffffffffff", "fffffffffffffffe"] {
+            let raw =
+                format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size_hex}\r\n");
+            assert!(
+                parse_http_200_body(raw.as_bytes()).is_none(),
+                "expected None for overflowing chunk size {size_hex}"
+            );
+        }
     }
 
     #[test]

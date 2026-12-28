@@ -95,7 +95,11 @@ fn default_worker_role() -> LoopRoleConfig {
 /// loopback host (`127.0.0.1`, `localhost`, or `::1`) without userinfo or backslashes.
 pub fn is_loopback_http_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
-    if trimmed.contains('\\') {
+    if trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_ascii_whitespace())
+    {
         return false;
     }
     let rest = if let Some(r) = trimmed.strip_prefix("http://") {
@@ -757,6 +761,11 @@ orchestrator:
         assert!(!is_loopback_http_url("http://127.0.0.1.evil.com:8080"));
         assert!(!is_loopback_http_url("http://user:pass@127.0.0.1:8080"));
         assert!(!is_loopback_http_url("http://127.0.0.1:8080\\evil"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:8080/x\r\nX-Injected: 1"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:8080/bad\npath"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:8080/bad\0path"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:8080/bad path"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:8080/bad\tpath"));
     }
 
     #[test]
