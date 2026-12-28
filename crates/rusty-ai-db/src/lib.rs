@@ -2,6 +2,7 @@ pub mod curiosity;
 pub mod db;
 pub mod error;
 pub mod items;
+pub mod loops;
 pub mod outbox;
 pub mod proactive;
 pub mod schema;
@@ -19,6 +20,11 @@ pub use error::DbError;
 pub use items::{
     AddItemRequest, Item, ItemDetail, ItemEvent, ItemLink, ItemQuestion, ItemStatus,
     LinkItemRequest, ListItemsFilter, SetItemRequest,
+};
+pub use loops::{
+    CheckpointLoopRunRequest, CreateLoopRunRequest, FinishLoopRunRequest,
+    InsertLoopArtifactRequest, InsertLoopStepRequest, ListLoopRunsFilter, LoopArtifact, LoopMode,
+    LoopRun, LoopStatus, LoopStep, MAX_LOOP_LIST_LIMIT,
 };
 pub use outbox::{
     NewOutboxMessage, OutboxMessage, OutboxStatus, OutboxTriggerKind, RhythmProfile,

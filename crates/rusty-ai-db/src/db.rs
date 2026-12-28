@@ -1,6 +1,7 @@
 use crate::error::DbError;
 use crate::schema::{
-    MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, SUPPORTED_SCHEMA_VERSION, WRITE_FLOOR_KEY,
+    MIGRATION_V1_SQL, MIGRATION_V2_SQL, MIGRATION_V3_SQL, MIGRATION_V4_SQL,
+    SUPPORTED_SCHEMA_VERSION, TRACES_V4_COLUMNS, WRITE_FLOOR_KEY,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -205,6 +206,18 @@ pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbErro
     Ok(count > 0)
 }
 
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name.eq_ignore_ascii_case(column) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn read_write_floor(conn: &Connection) -> Result<Option<i64>, DbError> {
     if !table_exists(conn, "schema_meta")? {
         return Ok(None);
@@ -259,6 +272,24 @@ fn run_migrations(conn: &mut Connection) -> Result<(i64, i64, bool), DbError> {
 
     if version < 3 {
         tx.execute_batch(MIGRATION_V3_SQL)?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES (?1, '3')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            params![WRITE_FLOOR_KEY],
+        )?;
+        tx.pragma_update(None, "user_version", 3i64)?;
+        version = 3;
+    }
+
+    if version < 4 {
+        tx.execute_batch(MIGRATION_V4_SQL)?;
+        for (col_name, col_type) in TRACES_V4_COLUMNS {
+            if !column_exists(&tx, "traces", col_name)? {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE traces ADD COLUMN {col_name} {col_type};"
+                ))?;
+            }
+        }
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
@@ -385,6 +416,9 @@ mod tests {
             "curiosity_items",
             "exploration_runs",
             "outbox_messages",
+            "loop_runs",
+            "loop_steps",
+            "loop_artifacts",
         ];
         for table in expected {
             let count: i64 = db
@@ -398,9 +432,33 @@ mod tests {
             assert_eq!(count, 1, "missing table {table}");
         }
 
+        for (col_name, _) in TRACES_V4_COLUMNS {
+            assert!(
+                column_exists(db.conn(), "traces", col_name).unwrap(),
+                "missing traces column {col_name}"
+            );
+        }
+
+        for idx in [
+            "idx_loop_runs_session",
+            "idx_loop_runs_status",
+            "idx_loop_steps_run",
+            "idx_loop_artifacts_run",
+        ] {
+            let count: i64 = db
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1;",
+                    params![idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing index {idx}");
+        }
+
         let info = StateDb::inspect_read_only(&db_path).unwrap().unwrap();
-        assert_eq!(info.user_version, 3);
-        assert_eq!(info.write_floor, Some(3));
+        assert_eq!(info.user_version, 4);
+        assert_eq!(info.write_floor, Some(4));
         assert!(info.writable);
     }
 
@@ -438,8 +496,8 @@ mod tests {
         }
 
         let mut db = StateDb::open(&db_path).unwrap();
-        assert_eq!(db.user_version(), 3);
-        assert_eq!(db.write_floor(), 3);
+        assert_eq!(db.user_version(), 4);
+        assert_eq!(db.write_floor(), 4);
         assert!(!db.is_read_only());
 
         let items = db
@@ -525,8 +583,8 @@ mod tests {
         }
 
         let mut db = StateDb::open(&db_path).unwrap();
-        assert_eq!(db.user_version(), 3);
-        assert_eq!(db.write_floor(), 3);
+        assert_eq!(db.user_version(), 4);
+        assert_eq!(db.write_floor(), 4);
         assert!(!db.is_read_only());
 
         let items = db
@@ -559,6 +617,62 @@ mod tests {
         assert_eq!(msg.status, crate::outbox::OutboxStatus::Pending);
         assert_eq!(db.outbox_pending_count().unwrap(), 1);
         assert!(db.exploration_recent_unpinged(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migration_v3_to_v4_preserves_existing_data_and_adds_loop_tables() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("legacy-v3.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(MIGRATION_V1_SQL).unwrap();
+            conn.execute_batch(MIGRATION_V2_SQL).unwrap();
+            conn.execute_batch(MIGRATION_V3_SQL).unwrap();
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, '3');",
+                params![WRITE_FLOOR_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO traces (created_at_ms, source, status, truncated, response_text)
+                 VALUES (300, 'proxy', 'ok', 0, 'legacy v3 response');",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3i64).unwrap();
+        }
+
+        let mut db = StateDb::open(&db_path).unwrap();
+        assert_eq!(db.user_version(), 4);
+        assert_eq!(db.write_floor(), 4);
+        assert!(!db.is_read_only());
+
+        let existing = db.get_trace(1).unwrap().trace;
+        assert_eq!(existing.response_text.as_deref(), Some("legacy v3 response"));
+        assert_eq!(existing.loop_run_id, None);
+        assert_eq!(existing.step_index, None);
+        assert_eq!(existing.cached_tokens, None);
+        assert_eq!(existing.prompt_ms, None);
+        assert_eq!(existing.predicted_ms, None);
+
+        for (col_name, _) in TRACES_V4_COLUMNS {
+            assert!(column_exists(db.conn(), "traces", col_name).unwrap());
+        }
+
+        let run = db
+            .create_loop_run(crate::loops::CreateLoopRunRequest {
+                run_id: "v4-run-1".to_owned(),
+                session_id: Some("sess-v4".to_owned()),
+                mode: crate::loops::LoopMode::Chat,
+                status: None,
+                max_steps: 2,
+                active_step_token_cap: 16_384,
+                static_prefix_sha256: "f".repeat(64),
+                working_memory_json: "{}".to_owned(),
+                created_at_ms: Some(400),
+            })
+            .unwrap();
+        assert_eq!(run.version, 1);
     }
 
     #[test]

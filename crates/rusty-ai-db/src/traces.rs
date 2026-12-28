@@ -69,6 +69,11 @@ pub struct Trace {
     pub truncated: bool,
     pub status: String,
     pub error_text: Option<String>,
+    pub loop_run_id: Option<String>,
+    pub step_index: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub prompt_ms: Option<i64>,
+    pub predicted_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +110,11 @@ pub struct InsertTraceRequest {
     pub truncated: bool,
     pub status: String,
     pub error_text: Option<String>,
+    pub loop_run_id: Option<String>,
+    pub step_index: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub prompt_ms: Option<i64>,
+    pub predicted_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +227,11 @@ fn row_to_trace(row: &Row<'_>) -> Result<Trace, DbError> {
         truncated: truncated_int != 0,
         status: row.get(15)?,
         error_text: row.get(16)?,
+        loop_run_id: row.get(17)?,
+        step_index: row.get(18)?,
+        cached_tokens: row.get(19)?,
+        prompt_ms: row.get(20)?,
+        predicted_ms: row.get(21)?,
     })
 }
 
@@ -237,7 +252,8 @@ fn fetch_trace_tx(tx: &Transaction<'_>, id: i64) -> Result<Trace, DbError> {
         "SELECT id, created_at_ms, session_id, source, model, endpoint,
                 request_json, response_text, tool_calls_json, prompt_tokens,
                 completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                truncated, status, error_text
+                truncated, status, error_text,
+                loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
          FROM traces WHERE id = ?1;",
     )?;
     let mut rows = stmt.query(params![id])?;
@@ -375,6 +391,11 @@ fn format_export_record(detail: &TraceDetail, format: ExportFormat) -> Option<Va
             "truncated": trace.truncated,
             "status": trace.status,
             "error_text": trace.error_text,
+            "loop_run_id": trace.loop_run_id,
+            "step_index": trace.step_index,
+            "cached_tokens": trace.cached_tokens,
+            "prompt_ms": trace.prompt_ms,
+            "predicted_ms": trace.predicted_ms,
             "tags": detail.tags,
         })),
         ExportFormat::Sft => {
@@ -432,8 +453,9 @@ impl StateDb {
                 created_at_ms, session_id, source, model, endpoint,
                 request_json, response_text, tool_calls_json, prompt_tokens,
                 completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                truncated, status, error_text
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16);",
+                truncated, status, error_text,
+                loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21);",
             params![
                 created_at_ms,
                 req.session_id,
@@ -451,6 +473,11 @@ impl StateDb {
                 if req.truncated { 1 } else { 0 },
                 req.status.trim(),
                 req.error_text,
+                req.loop_run_id,
+                req.step_index,
+                req.cached_tokens,
+                req.prompt_ms,
+                req.predicted_ms,
             ],
         )?;
         let id = tx.last_insert_rowid();
@@ -468,7 +495,8 @@ impl StateDb {
                 "SELECT t.id, t.created_at_ms, t.session_id, t.source, t.model, t.endpoint,
                         t.request_json, t.response_text, t.tool_calls_json, t.prompt_tokens,
                         t.completion_tokens, t.ttft_ms, t.total_ms, t.free_vram_mib,
-                        t.truncated, t.status, t.error_text
+                        t.truncated, t.status, t.error_text,
+                        t.loop_run_id, t.step_index, t.cached_tokens, t.prompt_ms, t.predicted_ms
                  FROM traces t
                  WHERE EXISTS (
                      SELECT 1 FROM trace_tags tt
@@ -486,7 +514,8 @@ impl StateDb {
                 "SELECT id, created_at_ms, session_id, source, model, endpoint,
                         request_json, response_text, tool_calls_json, prompt_tokens,
                         completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                        truncated, status, error_text
+                        truncated, status, error_text,
+                        loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
                  FROM traces
                  ORDER BY created_at_ms DESC, id DESC
                  LIMIT ?1;",
@@ -516,7 +545,8 @@ impl StateDb {
             "SELECT id, created_at_ms, session_id, source, model, endpoint,
                     request_json, response_text, tool_calls_json, prompt_tokens,
                     completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                    truncated, status, error_text
+                    truncated, status, error_text,
+                    loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
              FROM traces
              WHERE created_at_ms >= ?1 AND created_at_ms < ?2
              ORDER BY created_at_ms ASC, id ASC
@@ -553,7 +583,8 @@ impl StateDb {
             "SELECT id, created_at_ms, session_id, source, model, endpoint,
                     request_json, response_text, tool_calls_json, prompt_tokens,
                     completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                    truncated, status, error_text
+                    truncated, status, error_text,
+                    loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
              FROM traces WHERE id = ?1;",
         )?;
         let trace_opt = stmt.query(params![id])?.next()?.map(row_to_trace).transpose()?;
@@ -637,7 +668,8 @@ impl StateDb {
                 "SELECT t.id, t.created_at_ms, t.session_id, t.source, t.model, t.endpoint,
                         t.request_json, t.response_text, t.tool_calls_json, t.prompt_tokens,
                         t.completion_tokens, t.ttft_ms, t.total_ms, t.free_vram_mib,
-                        t.truncated, t.status, t.error_text
+                        t.truncated, t.status, t.error_text,
+                        t.loop_run_id, t.step_index, t.cached_tokens, t.prompt_ms, t.predicted_ms
                  FROM traces t
                  WHERE EXISTS (
                      SELECT 1 FROM trace_tags tt
@@ -654,7 +686,8 @@ impl StateDb {
                 "SELECT id, created_at_ms, session_id, source, model, endpoint,
                         request_json, response_text, tool_calls_json, prompt_tokens,
                         completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                        truncated, status, error_text
+                        truncated, status, error_text,
+                        loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
                  FROM traces
                  ORDER BY id ASC;",
             )?;
@@ -746,6 +779,11 @@ mod tests {
             truncated: false,
             status: "ok".to_owned(),
             error_text: None,
+            loop_run_id: None,
+            step_index: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            predicted_ms: None,
         }
     }
 

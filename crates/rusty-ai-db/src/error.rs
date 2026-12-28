@@ -23,6 +23,12 @@ pub enum DbError {
         expected: i64,
         actual: i64,
     },
+    #[error("version conflict for loop run '{run_id}': expected version {expected}, actual version {actual}")]
+    LoopVersionConflict {
+        run_id: String,
+        expected: i64,
+        actual: i64,
+    },
     #[error("invalid transition from '{from}' to '{to}': {reason}")]
     InvalidTransition {
         from: String,

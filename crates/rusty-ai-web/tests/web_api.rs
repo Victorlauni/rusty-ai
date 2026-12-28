@@ -815,6 +815,11 @@ async fn outbox_curiosity_explorations_journal_diffs_and_traces_work() {
             truncated: false,
             status: "ok".to_owned(),
             error_text: None,
+            loop_run_id: None,
+            step_index: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            predicted_ms: None,
         })
         .unwrap();
     drop(db);
@@ -1077,6 +1082,11 @@ async fn trace_tag_accepts_uuid_reference_and_numeric_id_and_rejects_invalid() {
             truncated: false,
             status: "ok".to_owned(),
             error_text: None,
+            loop_run_id: None,
+            step_index: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            predicted_ms: None,
         })
         .unwrap()
     };
@@ -1503,6 +1513,11 @@ async fn journal_read_is_bounded_and_error_text_is_redacted() {
         truncated: false,
         status: "error".to_owned(),
         error_text: Some(format!("upstream failed with {secret}")),
+        loop_run_id: None,
+        step_index: None,
+        cached_tokens: None,
+        prompt_ms: None,
+        predicted_ms: None,
     })
     .unwrap();
     drop(db);

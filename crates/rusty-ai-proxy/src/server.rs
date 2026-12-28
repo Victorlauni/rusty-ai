@@ -29,6 +29,28 @@ use uuid::Uuid;
 pub const DEFAULT_PROXY_BIND: &str = "127.0.0.1:8081";
 pub const DEFAULT_UPSTREAM_URL: &str = "http://127.0.0.1:8080";
 pub const TRACE_ID_HEADER: &str = "x-rusty-ai-trace-id";
+pub const LOOP_RUN_ID_HEADER: &str = "x-rusty-ai-loop-run-id";
+pub const STEP_INDEX_HEADER: &str = "x-rusty-ai-step-index";
+pub const MAX_LOOP_RUN_ID_LEN: usize = 128;
+
+pub fn parse_loop_run_id_header(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(LOOP_RUN_ID_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > MAX_LOOP_RUN_ID_LEN {
+        return None;
+    }
+    if !raw.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return None;
+    }
+    Some(raw.to_owned())
+}
+
+pub fn parse_step_index_header(headers: &HeaderMap) -> Option<i64> {
+    let raw = headers.get(STEP_INDEX_HEADER)?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse::<u32>().ok().map(|v| v as i64)
+}
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -281,6 +303,8 @@ async fn handle_completions(
 struct SseTraceRecorder {
     writer: TraceWriter,
     session_id: String,
+    loop_run_id: Option<String>,
+    step_index: Option<i64>,
     endpoint: String,
     request_model: Option<String>,
     request_json: Option<String>,
@@ -323,6 +347,11 @@ impl SseTraceRecorder {
             tool_calls_json,
             prompt_tokens: self.accumulator.prompt_tokens,
             completion_tokens: self.accumulator.completion_tokens,
+            cached_tokens: self.accumulator.cached_tokens,
+            prompt_ms: self.accumulator.prompt_ms,
+            predicted_ms: self.accumulator.predicted_ms,
+            loop_run_id: self.loop_run_id.take(),
+            step_index: self.step_index.take(),
             ttft_ms: self.ttft_ms,
             total_ms,
             free_vram_mib: self.free_vram_mib,
@@ -379,6 +408,8 @@ async fn forward_completion(
     body: Bytes,
 ) -> Response {
     let trace_uuid = Uuid::new_v4().to_string();
+    let loop_run_id = parse_loop_run_id_header(&headers);
+    let step_index = parse_step_index_header(&headers);
     let started_at = Instant::now();
     let free_vram_mib = sample_free_vram(&state.vram_sampler);
 
@@ -413,6 +444,11 @@ async fn forward_completion(
                 tool_calls_json: None,
                 prompt_tokens: None,
                 completion_tokens: None,
+                cached_tokens: None,
+                prompt_ms: None,
+                predicted_ms: None,
+                loop_run_id,
+                step_index,
                 ttft_ms: None,
                 total_ms,
                 free_vram_mib,
@@ -443,6 +479,8 @@ async fn forward_completion(
         let recorder = SseTraceRecorder {
             writer: state.writer.clone(),
             session_id: trace_uuid.clone(),
+            loop_run_id,
+            step_index,
             endpoint: endpoint.to_owned(),
             request_model,
             request_json,
@@ -486,6 +524,11 @@ async fn forward_completion(
                 tool_calls_json: None,
                 prompt_tokens: None,
                 completion_tokens: None,
+                cached_tokens: None,
+                prompt_ms: None,
+                predicted_ms: None,
+                loop_run_id,
+                step_index,
                 ttft_ms: None,
                 total_ms,
                 free_vram_mib,
@@ -522,6 +565,11 @@ async fn forward_completion(
         tool_calls_json: parsed.tool_calls_json,
         prompt_tokens: parsed.prompt_tokens,
         completion_tokens: parsed.completion_tokens,
+        cached_tokens: parsed.cached_tokens,
+        prompt_ms: parsed.prompt_ms,
+        predicted_ms: parsed.predicted_ms,
+        loop_run_id,
+        step_index,
         ttft_ms: if is_error { None } else { Some(total_ms) },
         total_ms,
         free_vram_mib,
@@ -762,5 +810,46 @@ mod tests {
             resolve_upstream_auth(&headers, None).as_deref(),
             Some("Bearer local-no-auth")
         );
+    }
+
+    #[test]
+    fn parses_and_sanitizes_loop_linkage_headers() {
+        let mut h = HeaderMap::new();
+        h.insert(LOOP_RUN_ID_HEADER, HeaderValue::from_static("run-abc_123"));
+        h.insert(STEP_INDEX_HEADER, HeaderValue::from_static("7"));
+        assert_eq!(parse_loop_run_id_header(&h).as_deref(), Some("run-abc_123"));
+        assert_eq!(parse_step_index_header(&h), Some(7));
+
+        // Oversized (>128) or space/non-ASCII run ID -> None.
+        let mut bad = HeaderMap::new();
+        bad.insert(
+            LOOP_RUN_ID_HEADER,
+            HeaderValue::from_str(&"a".repeat(MAX_LOOP_RUN_ID_LEN + 1)).unwrap(),
+        );
+        bad.insert(STEP_INDEX_HEADER, HeaderValue::from_static("-3"));
+        assert_eq!(parse_loop_run_id_header(&bad), None);
+        assert_eq!(parse_step_index_header(&bad), None);
+
+        let mut bad2 = HeaderMap::new();
+        bad2.insert(LOOP_RUN_ID_HEADER, HeaderValue::from_static("bad run id"));
+        bad2.insert(STEP_INDEX_HEADER, HeaderValue::from_static("not-a-number"));
+        assert_eq!(parse_loop_run_id_header(&bad2), None);
+        assert_eq!(parse_step_index_header(&bad2), None);
+
+        let mut bad3 = HeaderMap::new();
+        bad3.insert(
+            LOOP_RUN_ID_HEADER,
+            HeaderValue::from_bytes(b"bad\x80id").unwrap(),
+        );
+        bad3.insert(STEP_INDEX_HEADER, HeaderValue::from_static("999999999999"));
+        assert_eq!(parse_loop_run_id_header(&bad3), None);
+        assert_eq!(parse_step_index_header(&bad3), None);
+
+        let mut bad4 = HeaderMap::new();
+        bad4.insert(
+            LOOP_RUN_ID_HEADER,
+            HeaderValue::from_bytes(b"bad\tid").unwrap(),
+        );
+        assert_eq!(parse_loop_run_id_header(&bad4), None);
     }
 }

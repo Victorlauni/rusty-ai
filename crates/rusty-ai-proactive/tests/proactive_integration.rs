@@ -128,6 +128,11 @@ async fn reflect_live_applies_memory_first_on_non_main_branch_and_opens_item() {
             truncated: false,
             status: "ok".to_owned(),
             error_text: None,
+            loop_run_id: None,
+            step_index: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            predicted_ms: None,
         })
         .unwrap();
     }

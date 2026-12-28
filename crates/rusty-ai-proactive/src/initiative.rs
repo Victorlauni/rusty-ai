@@ -1267,6 +1267,11 @@ mod tests {
                 truncated: false,
                 status: "ok".to_owned(),
                 error_text: None,
+                loop_run_id: None,
+                step_index: None,
+                cached_tokens: None,
+                prompt_ms: None,
+                predicted_ms: None,
             })
             .unwrap();
         }

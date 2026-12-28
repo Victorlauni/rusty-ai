@@ -56,6 +56,16 @@ async fn mock_chat(State(state): State<MockState>, Json(payload): Json<Value>) -
                 )),
                 Ok(Bytes::from("data: [DONE]\n\n")),
             ]
+        } else if user_msg.contains("KV_STREAM") {
+            vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from(
+                    "data: {\"id\":\"cmpl-kv\",\"model\":\"mock-qwen\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Cached \"}}]}\n\n",
+                )),
+                Ok(Bytes::from(
+                    "data: {\"id\":\"cmpl-kv\",\"model\":\"mock-qwen\",\"choices\":[],\"usage\":{\"prompt_tokens\":300,\"completion_tokens\":6},\"timings\":{\"cache_n\":225,\"prompt_ms\":18.6,\"predicted_ms\":74.2}}\n\n",
+                )),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ]
         } else {
             vec![
                 Ok::<Bytes, std::io::Error>(Bytes::from(
@@ -109,6 +119,46 @@ async fn mock_chat(State(state): State<MockState>, Json(payload): Json<Value>) -
     } else {
         "pong from mock".to_owned()
     };
+
+    if user_msg.contains("KV_USAGE") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "id": "chatcmpl-kv-usage",
+                "model": "mock-qwen",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "kv usage reply" },
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 500,
+                    "completion_tokens": 20,
+                    "prompt_tokens_details": { "cached_tokens": 410 }
+                },
+                "timings": { "cache_n": 390, "prompt_ms": 11.4, "predicted_ms": 95.8 }
+            })),
+        )
+            .into_response();
+    }
+
+    if user_msg.contains("KV_TIMINGS") {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "id": "chatcmpl-kv-timings",
+                "model": "mock-qwen",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": "kv timings reply" },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 400, "completion_tokens": 12 },
+                "timings": { "cache_n": 300, "prompt_ms": 22.9, "predicted_ms": 60.1 }
+            })),
+        )
+            .into_response();
+    }
 
     (
         StatusCode::OK,
@@ -533,4 +583,159 @@ async fn redacts_multiline_pem_blocks_and_boundary_secrets_in_traces() {
     assert!(!resp_saved.contains(b64_line), "PEM body leaked in response: {resp_saved}");
     assert!(req_saved.contains("[REDACTED:private_key_block]"));
     assert!(resp_saved.contains("[REDACTED:private_key_block]"));
+}
+
+#[tokio::test]
+async fn captures_kv_timings_and_loop_linkage_headers_with_safe_fallback() {
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let shutdown_token = "tok-kv-shutdown-123".to_owned();
+
+    let (upstream_url, mock_handle) = spawn_mock_upstream("unused".to_owned()).await;
+    let mut cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        upstream_url,
+        db_path.clone(),
+    );
+    cfg.shutdown_token = Some(shutdown_token.clone());
+
+    let server = ProxyServer::bind(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr());
+    let proxy_task = tokio::spawn(async move { server.run_until_shutdown().await });
+    let client = reqwest::Client::new();
+
+    // 1. Non-streaming with usage.prompt_tokens_details.cached_tokens + valid loop headers.
+    let r1 = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-rusty-ai-loop-run-id", "run-kv-001")
+        .header("x-rusty-ai-step-index", "3")
+        .json(&json!({
+            "model": "mock-qwen",
+            "messages": [{ "role": "user", "content": "KV_USAGE" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let tid1 = r1
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r1.text().await.unwrap();
+
+    // 2. Non-streaming with timings.cache_n fallback + malformed/negative headers (must succeed & store None).
+    let r2 = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-rusty-ai-loop-run-id", "bad run id with spaces")
+        .header("x-rusty-ai-step-index", "-2")
+        .json(&json!({
+            "model": "mock-qwen",
+            "messages": [{ "role": "user", "content": "KV_TIMINGS" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let tid2 = r2
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r2.text().await.unwrap();
+
+    // 3. Streaming SSE with timings chunk (no choices) + valid loop headers.
+    let r3 = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-rusty-ai-loop-run-id", "run-kv-002")
+        .header("x-rusty-ai-step-index", "0")
+        .json(&json!({
+            "model": "mock-qwen",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "KV_STREAM" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let tid3 = r3
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r3.text().await.unwrap();
+
+    // 4. Non-streaming without timings + oversized run_id (>128) (must succeed & store None).
+    let r4 = client
+        .post(format!("{base}/v1/chat/completions"))
+        .header("x-rusty-ai-loop-run-id", "x".repeat(129))
+        .header("x-rusty-ai-step-index", "abc")
+        .json(&json!({
+            "model": "mock-qwen",
+            "messages": [{ "role": "user", "content": "plain" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), StatusCode::OK);
+    let tid4 = r4
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let _ = r4.text().await.unwrap();
+
+    let stop = client
+        .post(format!("{base}/_internal/shutdown"))
+        .header("Authorization", format!("Bearer {shutdown_token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stop.status(), StatusCode::OK);
+    let stats = proxy_task.await.unwrap().unwrap();
+    assert_eq!(stats.written, 4);
+    assert_eq!(stats.failed, 0);
+    mock_handle.abort();
+
+    let db = StateDb::open(&db_path).unwrap();
+    let get = |sid: &str| {
+        let id = db.resolve_trace_id(sid).unwrap();
+        db.get_trace(id).unwrap().trace
+    };
+
+    let t1 = get(&tid1);
+    assert_eq!(t1.loop_run_id.as_deref(), Some("run-kv-001"));
+    assert_eq!(t1.step_index, Some(3));
+    assert_eq!(t1.cached_tokens, Some(410));
+    assert_eq!(t1.prompt_ms, Some(11));
+    assert_eq!(t1.predicted_ms, Some(96));
+
+    let t2 = get(&tid2);
+    assert_eq!(t2.loop_run_id, None);
+    assert_eq!(t2.step_index, None);
+    assert_eq!(t2.cached_tokens, Some(300));
+    assert_eq!(t2.prompt_ms, Some(23));
+    assert_eq!(t2.predicted_ms, Some(60));
+
+    let t3 = get(&tid3);
+    assert_eq!(t3.loop_run_id.as_deref(), Some("run-kv-002"));
+    assert_eq!(t3.step_index, Some(0));
+    assert_eq!(t3.cached_tokens, Some(225));
+    assert_eq!(t3.prompt_ms, Some(19));
+    assert_eq!(t3.predicted_ms, Some(74));
+
+    let t4 = get(&tid4);
+    assert_eq!(t4.loop_run_id, None);
+    assert_eq!(t4.step_index, None);
+    assert_eq!(t4.cached_tokens, None);
+    assert_eq!(t4.prompt_ms, None);
+    assert_eq!(t4.predicted_ms, None);
 }

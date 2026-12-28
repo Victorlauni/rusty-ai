@@ -106,9 +106,23 @@ pub struct SseAccumulator {
     tool_calls: BTreeMap<usize, ToolCallAcc>,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    cached_tokens_from_usage: bool,
+    pub prompt_ms: Option<i64>,
+    pub predicted_ms: Option<i64>,
     pub saw_first_output: bool,
     pub tool_calls_truncated: bool,
     limit_bytes: usize,
+}
+
+fn parse_non_neg_i64(val: Option<&Value>) -> Option<i64> {
+    val?.as_i64().filter(|&n| n >= 0)
+}
+
+fn parse_rounded_ms(val: Option<&Value>) -> Option<i64> {
+    val?.as_f64()
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .map(|x| x.round() as i64)
 }
 
 pub fn combine_reasoning_and_content(
@@ -143,6 +157,10 @@ impl SseAccumulator {
             tool_calls: BTreeMap::new(),
             prompt_tokens: None,
             completion_tokens: None,
+            cached_tokens: None,
+            cached_tokens_from_usage: false,
+            prompt_ms: None,
+            predicted_ms: None,
             saw_first_output: false,
             tool_calls_truncated: false,
             limit_bytes,
@@ -224,6 +242,27 @@ impl SseAccumulator {
             }
             if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_i64) {
                 self.completion_tokens = Some(ct);
+            }
+            if let Some(cached) = parse_non_neg_i64(
+                usage
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens")),
+            ) {
+                self.cached_tokens = Some(cached);
+                self.cached_tokens_from_usage = true;
+            }
+        }
+        if let Some(timings) = value.get("timings") {
+            if !self.cached_tokens_from_usage {
+                if let Some(cache_n) = parse_non_neg_i64(timings.get("cache_n")) {
+                    self.cached_tokens = Some(cache_n);
+                }
+            }
+            if let Some(pm) = parse_rounded_ms(timings.get("prompt_ms")) {
+                self.prompt_ms = Some(pm);
+            }
+            if let Some(pred) = parse_rounded_ms(timings.get("predicted_ms")) {
+                self.predicted_ms = Some(pred);
             }
         }
         let Some(choice) = value
@@ -318,6 +357,9 @@ pub struct ParsedNonStreamingResponse {
     pub tool_calls_json: Option<String>,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub prompt_ms: Option<i64>,
+    pub predicted_ms: Option<i64>,
     pub truncated: bool,
 }
 
@@ -328,12 +370,21 @@ pub fn parse_non_streaming_response(
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
         let model = value.get("model").and_then(Value::as_str).map(str::to_owned);
         let usage = value.get("usage");
+        let timings = value.get("timings");
         let prompt_tokens = usage
             .and_then(|u| u.get("prompt_tokens"))
             .and_then(Value::as_i64);
         let completion_tokens = usage
             .and_then(|u| u.get("completion_tokens"))
             .and_then(Value::as_i64);
+        let cached_tokens = parse_non_neg_i64(
+            usage
+                .and_then(|u| u.get("prompt_tokens_details"))
+                .and_then(|d| d.get("cached_tokens")),
+        )
+        .or_else(|| parse_non_neg_i64(timings.and_then(|t| t.get("cache_n"))));
+        let prompt_ms = parse_rounded_ms(timings.and_then(|t| t.get("prompt_ms")));
+        let predicted_ms = parse_rounded_ms(timings.and_then(|t| t.get("predicted_ms")));
 
         let choice = value
             .get("choices")
@@ -372,6 +423,9 @@ pub fn parse_non_streaming_response(
             tool_calls_json,
             prompt_tokens,
             completion_tokens,
+            cached_tokens,
+            prompt_ms,
+            predicted_ms,
             truncated,
         };
     }
@@ -384,6 +438,9 @@ pub fn parse_non_streaming_response(
         tool_calls_json: None,
         prompt_tokens: None,
         completion_tokens: None,
+        cached_tokens: None,
+        prompt_ms: None,
+        predicted_ms: None,
         truncated,
     }
 }
@@ -397,6 +454,11 @@ pub struct TraceBuildParams<'a> {
     pub tool_calls_json: Option<String>,
     pub prompt_tokens: Option<i64>,
     pub completion_tokens: Option<i64>,
+    pub cached_tokens: Option<i64>,
+    pub prompt_ms: Option<i64>,
+    pub predicted_ms: Option<i64>,
+    pub loop_run_id: Option<String>,
+    pub step_index: Option<i64>,
     pub ttft_ms: Option<i64>,
     pub total_ms: i64,
     pub free_vram_mib: Option<i64>,
@@ -428,6 +490,11 @@ pub fn build_redacted_trace_request(p: TraceBuildParams<'_>) -> InsertTraceReque
         truncated: p.truncated,
         status: p.status.to_owned(),
         error_text: redact_opt(p.error_text),
+        loop_run_id: p.loop_run_id,
+        step_index: p.step_index,
+        cached_tokens: p.cached_tokens,
+        prompt_ms: p.prompt_ms,
+        predicted_ms: p.predicted_ms,
     }
 }
 
@@ -549,5 +616,55 @@ mod tests {
         assert!(!cap.as_str().contains("boundarySECRET"));
         assert!(cap.as_str().starts_with(&prefix));
         assert!(cap.as_str().contains("[REDACTED:"));
+    }
+
+    #[test]
+    fn captures_llama_timings_and_cached_tokens_usage_precedence() {
+        // Non-streaming with timings.cache_n fallback (no usage.prompt_tokens_details).
+        let ns_timings = json!({
+            "model": "qwen3.5",
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }],
+            "usage": { "prompt_tokens": 200, "completion_tokens": 10 },
+            "timings": { "cache_n": 150, "prompt_ms": 42.7, "predicted_ms": 118.2 }
+        });
+        let p1 = parse_non_streaming_response(ns_timings.to_string().as_bytes(), 1024);
+        assert_eq!(p1.cached_tokens, Some(150));
+        assert_eq!(p1.prompt_ms, Some(43));
+        assert_eq!(p1.predicted_ms, Some(118));
+
+        // Non-streaming with explicit usage.prompt_tokens_details.cached_tokens wins over cache_n.
+        let ns_usage = json!({
+            "model": "qwen3.5",
+            "choices": [{ "message": { "role": "assistant", "content": "ok" } }],
+            "usage": {
+                "prompt_tokens": 200,
+                "completion_tokens": 10,
+                "prompt_tokens_details": { "cached_tokens": 180 }
+            },
+            "timings": { "cache_n": 150, "prompt_ms": 10.4, "predicted_ms": 50.6 }
+        });
+        let p2 = parse_non_streaming_response(ns_usage.to_string().as_bytes(), 1024);
+        assert_eq!(p2.cached_tokens, Some(180));
+        assert_eq!(p2.prompt_ms, Some(10));
+        assert_eq!(p2.predicted_ms, Some(51));
+
+        // SSE chunk without choices still records timings & cached_tokens.
+        let mut acc = SseAccumulator::new(1024);
+        acc.feed_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        acc.feed_bytes(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":2},\"timings\":{\"cache_n\":77,\"prompt_ms\":19.6,\"predicted_ms\":88.1}}\n\ndata: [DONE]\n\n");
+        acc.finish();
+        assert_eq!(acc.cached_tokens, Some(77));
+        assert_eq!(acc.prompt_ms, Some(20));
+        assert_eq!(acc.predicted_ms, Some(88));
+
+        // Explicit usage.cached_tokens overrides prior timings.cache_n; later timings.cache_n does not overwrite usage.
+        let mut acc2 = SseAccumulator::new(1024);
+        acc2.feed_bytes(b"data: {\"choices\":[],\"timings\":{\"cache_n\":50}}\n\n");
+        acc2.feed_bytes(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":88}}}\n\n");
+        acc2.feed_bytes(b"data: {\"choices\":[],\"timings\":{\"cache_n\":12,\"prompt_ms\":-5.0,\"predicted_ms\":12.0}}\n\n");
+        acc2.finish();
+        assert_eq!(acc2.cached_tokens, Some(88));
+        assert_eq!(acc2.prompt_ms, None); // negative ignored
+        assert_eq!(acc2.predicted_ms, Some(12));
     }
 }

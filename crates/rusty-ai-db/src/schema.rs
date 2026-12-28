@@ -1,4 +1,4 @@
-pub const SUPPORTED_SCHEMA_VERSION: i64 = 3;
+pub const SUPPORTED_SCHEMA_VERSION: i64 = 4;
 pub const WRITE_FLOOR_KEY: &str = "write_floor";
 
 pub const MIGRATION_V1_SQL: &str = r#"
@@ -163,3 +163,87 @@ CREATE INDEX IF NOT EXISTS idx_outbox_messages_status_created
 CREATE INDEX IF NOT EXISTS idx_outbox_messages_exploration_run_id
     ON outbox_messages(exploration_run_id);
 "#;
+
+pub const MIGRATION_V4_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS loop_runs (
+    run_id                TEXT PRIMARY KEY,
+    session_id            TEXT,
+    mode                  TEXT NOT NULL CHECK (mode IN ('chat','explore','heartbeat','reflect','brief','task')),
+    status                TEXT NOT NULL CHECK (status IN (
+                              'running','waiting_user','paused_hitl','completed',
+                              'skipped_precheck','halted_budget','halted_breaker','failed')),
+    version               INTEGER NOT NULL DEFAULT 1,
+    step_index            INTEGER NOT NULL DEFAULT 0,
+    max_steps             INTEGER NOT NULL,
+    active_step_token_cap INTEGER NOT NULL,
+    static_prefix_sha256  TEXT NOT NULL,
+    working_memory_json   TEXT NOT NULL,
+    rot_score             INTEGER CHECK (rot_score IS NULL OR (rot_score >= 0 AND rot_score <= 100)),
+    avg_kv_hit_rate_bps   INTEGER CHECK (avg_kv_hit_rate_bps IS NULL OR (avg_kv_hit_rate_bps >= 0 AND avg_kv_hit_rate_bps <= 10000)),
+    total_spillovers      INTEGER NOT NULL DEFAULT 0,
+    total_retries         INTEGER NOT NULL DEFAULT 0,
+    halt_reason           TEXT,
+    hitl_item_id          INTEGER REFERENCES items(id) ON DELETE SET NULL,
+    created_at_ms         INTEGER NOT NULL,
+    updated_at_ms         INTEGER NOT NULL,
+    finished_at_ms        INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS idx_loop_runs_session
+    ON loop_runs(session_id, updated_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_loop_runs_status
+    ON loop_runs(status, updated_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS loop_steps (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id             TEXT NOT NULL REFERENCES loop_runs(run_id) ON DELETE CASCADE,
+    step_index         INTEGER NOT NULL,
+    stage              TEXT NOT NULL,
+    action_sig         TEXT,
+    outcome            TEXT NOT NULL,
+    trace_id           INTEGER REFERENCES traces(id) ON DELETE SET NULL,
+    prompt_tokens      INTEGER,
+    completion_tokens  INTEGER,
+    cached_tokens      INTEGER,
+    kv_hit_rate_bps    INTEGER,
+    prefix_stable      INTEGER NOT NULL DEFAULT 1 CHECK (prefix_stable IN (0, 1)),
+    context_fill_bps   INTEGER,
+    ttft_ms            INTEGER,
+    total_ms           INTEGER,
+    free_vram_mib      INTEGER,
+    spillover_count    INTEGER NOT NULL DEFAULT 0,
+    truncated_bytes    INTEGER NOT NULL DEFAULT 0,
+    repetition_bps     INTEGER,
+    goal_retention_bps INTEGER,
+    grounding_ok       INTEGER NOT NULL DEFAULT 1 CHECK (grounding_ok IN (0, 1)),
+    digest_text        TEXT,
+    created_at_ms      INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_loop_steps_run
+    ON loop_steps(run_id, step_index ASC, id ASC);
+
+CREATE TABLE IF NOT EXISTS loop_artifacts (
+    artifact_id   TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL REFERENCES loop_runs(run_id) ON DELETE CASCADE,
+    step_index    INTEGER NOT NULL,
+    kind          TEXT NOT NULL,
+    rel_path      TEXT NOT NULL,
+    sha256        TEXT NOT NULL,
+    total_bytes   INTEGER NOT NULL,
+    total_lines   INTEGER NOT NULL,
+    summary_1line TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_loop_artifacts_run
+    ON loop_artifacts(run_id, step_index ASC);
+"#;
+
+pub const TRACES_V4_COLUMNS: [(&str, &str); 5] = [
+    ("loop_run_id", "TEXT"),
+    ("step_index", "INTEGER"),
+    ("cached_tokens", "INTEGER"),
+    ("prompt_ms", "INTEGER"),
+    ("predicted_ms", "INTEGER"),
+];

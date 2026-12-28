@@ -334,6 +334,11 @@ fn trace_cli_list_show_tag_and_deduped_export() {
             truncated: false,
             status: "ok".to_owned(),
             error_text: None,
+            loop_run_id: None,
+            step_index: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            predicted_ms: None,
         })
         .unwrap();
     }
@@ -1443,6 +1448,11 @@ fn trace_tag_redacts_secrets_in_edited_response_and_note() {
             truncated: false,
             status: "ok".to_owned(),
             error_text: None,
+            loop_run_id: None,
+            step_index: None,
+            cached_tokens: None,
+            prompt_ms: None,
+            predicted_ms: None,
         })
         .unwrap()
         .id
