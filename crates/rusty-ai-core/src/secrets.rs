@@ -79,16 +79,25 @@ fn secret_rules() -> &'static [SecretRule] {
             SecretRule {
                 id: "private_key_header",
                 regex: Regex::new(
-                    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----",
+                    r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY-----(?:(?:\r?\n[A-Za-z0-9-]+:[ \t][^\r\n]+)+(?:\r?\n)?(?:\r?\n[A-Za-z0-9+/=]+[ \t]*)+|(?:\r?\n[A-Za-z0-9-]+:[ \t][^\r\n]+)+|(?:\r?\n[A-Za-z0-9+/=]+[ \t]*)*)",
                 )
                 .unwrap(),
                 secret_group: 0,
                 filter_placeholders: false,
             },
             SecretRule {
+                id: "url_credentials",
+                regex: Regex::new(
+                    r#"(?i)\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^/\s:@"'<>?#]*:([^/\s@"'<>?#]+)@[A-Za-z0-9._\-\[\]:]+"#,
+                )
+                .unwrap(),
+                secret_group: 1,
+                filter_placeholders: false,
+            },
+            SecretRule {
                 id: "generic_high_signal_secret",
                 regex: Regex::new(
-                    r#"(?i)\b(?:aws_secret_access_key|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?token|client[_-]?secret)\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{24,})["']?"#,
+                    r#"(?i)\b[A-Za-z0-9_-]*(?:aws_(?:secret_)?access_key(?:_id)?|access[_-]?key(?:_id)?|api[_-]?key|api_?key|secret[_-]?key|(?:access|auth|refresh|session|private|bearer)[_-]?token|client[_-]?secret|credential(?:s)?|signing[_-]?key|encryption[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{20,})["']?"#,
                 )
                 .unwrap(),
                 secret_group: 1,
@@ -343,10 +352,25 @@ mod tests {
                 line_number: idx + 1,
                 content: sample.clone(),
             }]);
-            assert_eq!(findings.len(), 1, "unexpected findings for {expected_rule}: {findings:?}");
+            assert_eq!(
+                findings.len(),
+                1,
+                "unexpected findings for {expected_rule}: {findings:?}"
+            );
             assert_eq!(findings[0].rule_id, *expected_rule);
             assert!(!findings[0].masked_preview.contains(sample));
         }
+    }
+
+    #[test]
+    fn detects_credential_like_key_suffixes_without_prefix_patterns() {
+        let findings = scan_text_strict("AWS_ACCESS_KEY_ID = \"ABCDEFGHIJKLMNOPQRST\"");
+        assert_eq!(findings.len(), 1, "findings: {findings:?}");
+        assert_eq!(findings[0].rule_id, "generic_high_signal_secret");
+
+        let creds = scan_text_strict("GCP_SERVICE_ACCOUNT_CREDENTIALS=abcdefghijklmnopqrst");
+        assert_eq!(creds.len(), 1, "findings: {creds:?}");
+        assert_eq!(creds[0].rule_id, "generic_high_signal_secret");
     }
 
     #[test]
@@ -388,15 +412,20 @@ mod tests {
         let ant = fake_anthropic();
         let hf = fake_hf();
         let gen_line = fake_generic_line();
-        let input = format!("a={ant} b={hf} {gen_line} api_key=your_example_placeholder_value_12345");
+        let input =
+            format!("a={ant} b={hf} {gen_line} api_key=your_example_placeholder_value_12345");
         let res = redact_secret_like(&input);
         assert_eq!(res.redaction_count, 3);
         assert!(!res.redacted_text.contains(&ant));
         assert!(!res.redacted_text.contains(&hf));
         assert!(res.redacted_text.contains("[REDACTED:anthropic_api_key]"));
         assert!(res.redacted_text.contains("[REDACTED:huggingface_token]"));
-        assert!(res.redacted_text.contains("api_key = \"[REDACTED:generic_high_signal_secret]\""));
-        assert!(res.redacted_text.contains("your_example_placeholder_value_12345"));
+        assert!(res
+            .redacted_text
+            .contains("api_key = \"[REDACTED:generic_high_signal_secret]\""));
+        assert!(res
+            .redacted_text
+            .contains("your_example_placeholder_value_12345"));
     }
 
     #[test]
@@ -441,6 +470,106 @@ mod tests {
         assert_eq!(
             red.redacted_text,
             "before\n[REDACTED:private_key_block]\nmiddle\n[REDACTED:private_key_block]\nafter"
+        );
+    }
+
+    #[test]
+    fn detects_and_redacts_url_credentials_without_false_positives() {
+        let pg = ["postgres://", "user", ":", "pass", "@host/db"].concat();
+        let redis = ["redis://", ":", "mysecret99", "@127.0.0.1:6379/0"].concat();
+        let https = [
+            "https://",
+            "alice",
+            ":",
+            "tok12345secret",
+            "@github.com/org/repo.git",
+        ]
+        .concat();
+        let mongo = [
+            "mongodb+srv://",
+            "admin",
+            ":",
+            "s3cr3t!",
+            "@cluster0.example.net/app",
+        ]
+        .concat();
+
+        for sample in [&pg, &redis, &https, &mongo] {
+            let findings = scan_text_strict(sample);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected 1 finding for {sample:?}, got {findings:?}"
+            );
+            assert_eq!(findings[0].rule_id, "url_credentials");
+        }
+
+        let red = redact_secret_like(&format!("DATABASE_URL={pg}"));
+        assert_eq!(red.redaction_count, 1);
+        assert_eq!(
+            red.redacted_text,
+            "DATABASE_URL=postgres://user:[REDACTED:url_credentials]@host/db"
+        );
+
+        for safe in [
+            "postgres://localhost:5432/mydb",
+            "https://example.com:8080/users/a@b.com",
+            "https://example.com:8080?email=a@b.com",
+            "https://example.com:8080#a@b.com",
+            "ssh://git@github.com/org/repo.git",
+            "mailto:user@example.com",
+        ] {
+            let findings = scan_text_strict(safe);
+            assert!(
+                findings.is_empty(),
+                "unexpected finding for safe URL {safe:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_pem_private_keys_redact_contiguous_body_and_headers() {
+        let rsa_begin = ["-----BEGIN ", "RSA ", "PRIVATE KEY-----"].concat();
+        let openssh_begin = ["-----BEGIN ", "OPENSSH ", "PRIVATE KEY-----"].concat();
+        let body_a = "MIIEowIBAAKCAQEAtestbase64bodylineONE";
+        let body_b = "MIIFDjBABgkqhkiG9w0BBQ0wMzAbtestTWO";
+        let frag = "MI";
+
+        // Truncated right at EOF with a short trailing fragment (e.g. output cap cutoff).
+        let truncated_eof = format!("before\n{rsa_begin}\n{body_a}\n{body_b}\n{frag}");
+        let red_eof = redact_secret_like(&truncated_eof);
+        assert_eq!(red_eof.redaction_count, 1);
+        assert_eq!(red_eof.rule_ids, vec!["private_key_header"]);
+        assert!(!red_eof.redacted_text.contains(body_a));
+        assert!(!red_eof.redacted_text.contains(body_b));
+        assert_eq!(
+            red_eof.redacted_text,
+            "before\n[REDACTED:private_key_header]"
+        );
+
+        // Truncated before a blank line + trailing normal log text.
+        let truncated_blank = format!("lead\n{openssh_begin}\n{body_a}\n\nafter normal log line");
+        let red_blank = redact_secret_like(&truncated_blank);
+        assert_eq!(red_blank.redaction_count, 1);
+        assert!(!red_blank.redacted_text.contains(body_a));
+        assert_eq!(
+            red_blank.redacted_text,
+            "lead\n[REDACTED:private_key_header]\n\nafter normal log line"
+        );
+
+        // Truncated encrypted PEM with Proc-Type / DEK-Info headers + blank line + base64 body.
+        let dek = "DEK-Info: AES-128-CBC,0123456789ABCDEF";
+        let truncated_enc = format!(
+            "hdr\n{rsa_begin}\nProc-Type: 4,ENCRYPTED\n{dek}\n\n{body_a}\n{body_b}\n\ntail"
+        );
+        let red_enc = redact_secret_like(&truncated_enc);
+        assert_eq!(red_enc.redaction_count, 1);
+        assert!(!red_enc.redacted_text.contains(dek));
+        assert!(!red_enc.redacted_text.contains(body_a));
+        assert!(!red_enc.redacted_text.contains(body_b));
+        assert_eq!(
+            red_enc.redacted_text,
+            "hdr\n[REDACTED:private_key_header]\n\ntail"
         );
     }
 }

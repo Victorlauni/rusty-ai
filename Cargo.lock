@@ -1815,6 +1815,7 @@ dependencies = [
  "rusty-ai-memory",
  "rusty-ai-proactive",
  "rusty-ai-proxy",
+ "rusty-ai-sandbox",
  "rusty-ai-supervisor",
  "rusty-ai-web",
  "serde",
@@ -1912,6 +1913,21 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "uuid",
+]
+
+[[package]]
+name = "rusty-ai-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusty-ai-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "unicode-normalization",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2512,6 +2528,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-normalization-alignments"
