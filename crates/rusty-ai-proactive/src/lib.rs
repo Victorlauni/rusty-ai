@@ -4,6 +4,7 @@ pub mod error;
 pub mod explore;
 pub mod heartbeat;
 pub mod initiative;
+pub mod loop_engine;
 pub mod precheck;
 pub mod reflect;
 pub mod sandbox_fetch;
