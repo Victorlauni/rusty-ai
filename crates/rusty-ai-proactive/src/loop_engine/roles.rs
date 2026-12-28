@@ -143,7 +143,7 @@ impl LlmRoleClient for HttpRoleClient {
             let url = normalize_chat_completions_url(&cfg.base_url);
             let thinking = req.thinking_enabled.unwrap_or(cfg.thinking_enabled);
             let temperature = req.temperature.unwrap_or(cfg.temperature);
-            let max_tokens = req.max_tokens.min(cfg.max_tokens.max(req.max_tokens));
+            let max_tokens = req.max_tokens.min(cfg.max_tokens).max(1);
 
             let body = json!({
                 "model": cfg.model,
@@ -399,5 +399,73 @@ mod tests {
 
         orch_srv.abort();
         work_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn http_role_client_caps_max_tokens_and_respects_orchestrator_thinking_false() {
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<Value>>>);
+
+        async fn mock_handler(State(cap): State<Capture>, Json(body): Json<Value>) -> Json<Value> {
+            cap.0.lock().unwrap().push(body);
+            Json(json!({
+                "choices": [{ "message": { "content": "ok" } }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 2 }
+            }))
+        }
+
+        let cap = Capture::default();
+        let state = cap.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route("/v1/chat/completions", post(mock_handler))
+            .with_state(state);
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let roles = InferenceRolesConfig {
+            orchestrator: LoopRoleConfig {
+                base_url: format!("http://{addr}/v1"),
+                model: "orch-no-think".to_owned(),
+                thinking_enabled: false,
+                temperature: 0.1,
+                max_tokens: 256,
+                active_step_token_cap: 16_384,
+            },
+            worker: LoopRoleConfig {
+                base_url: format!("http://{addr}/v1"),
+                model: "worker".to_owned(),
+                thinking_enabled: false,
+                temperature: 0.0,
+                max_tokens: 128,
+                active_step_token_cap: 8_192,
+            },
+        };
+        let client = HttpRoleClient::new(roles).unwrap();
+
+        let _ = client
+            .invoke(
+                LlmRole::Orchestrator,
+                &RoleRequest {
+                    system_prompt: "sys".to_owned(),
+                    user_prompt: "usr".to_owned(),
+                    max_tokens: 1024,
+                    temperature: None,
+                    thinking_enabled: None,
+                    loop_run_id: "run-cap".to_owned(),
+                    step_index: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let logs = cap.0.lock().unwrap();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0]["max_tokens"], 256);
+        assert_eq!(logs[0]["chat_template_kwargs"]["enable_thinking"], false);
+
+        srv.abort();
     }
 }

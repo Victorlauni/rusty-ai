@@ -18,6 +18,7 @@ use rusty_ai_core::budget::{
 };
 use rusty_ai_core::identity::{assemble_split_prompt_with_schema, IdentityBundle, PromptMode};
 use rusty_ai_core::release::DEFAULT_ACTIVE_STEP_TOKEN_CAP;
+use rusty_ai_core::secrets::redact_secret_like;
 use rusty_ai_db::loops::{
     CheckpointLoopRunRequest, CreateLoopRunRequest, FinishLoopRunRequest, InsertLoopStepRequest,
     LoopMode, LoopStatus,
@@ -417,7 +418,7 @@ impl<'a> LoopEngine<'a> {
                 user_prompt: enforced.dynamic_context.clone(),
                 max_tokens: PLAN_MAX_OUTPUT_TOKENS,
                 temperature: None,
-                thinking_enabled: Some(true),
+                thinking_enabled: None,
                 loop_run_id: state.run_id.clone(),
                 step_index: current_step,
             };
@@ -749,7 +750,8 @@ impl<'a> LoopEngine<'a> {
             // Optional stateless Worker extraction subcall (disposable context, zero main-thread history).
             let mut summary_text = exec_outcome
                 .summary_hint
-                .clone()
+                .as_deref()
+                .map(|hint| redact_secret_like(hint).redacted_text)
                 .unwrap_or_else(|| spill.prompt_text.clone());
             if self.config.use_worker_extraction && spill.spilled {
                 let extract_req = RoleRequest {
@@ -1543,5 +1545,98 @@ mod tests {
         assert!(calls2[0].1.user_prompt.len() < 4_500);
         assert!(flush_events.lock().unwrap().len() >= 2);
         assert!(!db.list_loop_steps("run-resume", None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn s3_review_orchestrator_leaves_thinking_unset_and_redacts_summary_hint() {
+        let tmp = TempDir::new().unwrap();
+        let identity = test_identity(&tmp);
+        let mut db = StateDb::open_in_memory().unwrap();
+
+        let fake_secret = ["sk", "-", "ant", "-", "hintSecret0123456789ABCDEFGH"].concat();
+        struct SecretHintExec(String);
+        impl ActionExecutor for SecretHintExec {
+            fn execute<'a>(
+                &'a self,
+                _action: &'a PlannedAction,
+                _ctx: &'a ActionContext,
+            ) -> BoxFuture<'a, Result<ActionOutcome, ProactiveError>> {
+                let hint = format!("Summary with leaked {}", self.0);
+                Box::pin(async move {
+                    Ok(ActionOutcome {
+                        ok: true,
+                        kind: "web_fetch".to_owned(),
+                        raw_output: "clean body".to_owned(),
+                        summary_hint: Some(hint),
+                    })
+                })
+            }
+        }
+
+        let exec = SecretHintExec(fake_secret.clone());
+        let flush_notes = Arc::new(Mutex::new(Vec::new()));
+        struct NoteFlush(Arc<Mutex<Vec<String>>>);
+        impl FlushHook for NoteFlush {
+            fn flush<'a>(
+                &'a self,
+                ctx: &'a FlushContext,
+            ) -> BoxFuture<'a, Result<(), ProactiveError>> {
+                self.0.lock().unwrap().push(ctx.pending_raw_note.clone());
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let flush = NoteFlush(Arc::clone(&flush_notes));
+
+        let llm = ScriptedLlm::new(vec![
+            (
+                LlmRole::Orchestrator,
+                r#"{"action":"fetch","target":"https://hint.example","rationale":"check hint redaction"}"#,
+            ),
+            (
+                LlmRole::Orchestrator,
+                r#"{"action":"finish","payload":"done","rationale":"check hint redaction"}"#,
+            ),
+        ]);
+        let mut engine = LoopEngine::new(
+            &mut db,
+            &identity,
+            &llm,
+            &exec,
+            &flush,
+            TokenEstimator::offline(),
+            base_cfg(&tmp),
+        );
+        let report = engine
+            .run(LoopRunInput {
+                run_id: Some("run-hint".to_owned()),
+                session_id: None,
+                goal: "Check hint redaction".to_owned(),
+                locked_constraints: vec![],
+                recalled_memories: vec![],
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.status, LoopStatus::Completed);
+
+        // Orchestrator requests must leave thinking_enabled=None so role config controls it.
+        let calls = llm.calls.lock().unwrap();
+        assert_eq!(calls[0].1.thinking_enabled, None);
+        assert_eq!(calls[1].1.thinking_enabled, None);
+
+        // Secret in summary_hint must never persist in WorkingMemory, loop_steps, or FlushHook.
+        let run_row = db.get_loop_run("run-hint").unwrap();
+        assert!(!run_row.working_memory_json.contains(&fake_secret));
+        assert!(run_row
+            .working_memory_json
+            .contains("[REDACTED:anthropic_api_key]"));
+
+        for step in db.list_loop_steps("run-hint", None).unwrap() {
+            if let Some(d) = step.digest_text {
+                assert!(!d.contains(&fake_secret));
+            }
+        }
+        for note in flush_notes.lock().unwrap().iter() {
+            assert!(!note.contains(&fake_secret));
+        }
     }
 }
