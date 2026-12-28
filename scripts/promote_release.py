@@ -110,6 +110,102 @@ def evaluate_anti_rot_gate(
     return (True, pass_rate, rot_score, "")
 
 
+DEFAULT_INFERENCE = {
+    "runtime": "llama-server",
+    "host": "127.0.0.1",
+    "port": 8080,
+    "model_alias": "Qwen3.5-9B-Q5_K_M",
+    "base_model_repo": "unsloth/Qwen3.5-9B-GGUF",
+    "base_model_path": "models/base/Qwen3.5-9B-Q5_K_M.gguf",
+    "base_model_sha256": "PENDING_PHASE2_DOWNLOAD",
+    "vram_budget_mib": 10500,
+    "min_free_vram_mib": 9000,
+    "ctx_size": 32768,
+    "parallel": 1,
+    "cache_reuse": 256,
+    "batch_size": 1024,
+    "ubatch_size": 512,
+    "metrics": True,
+    "active_step_token_cap": 16384,
+    "soft_compact_tokens": 8192,
+    "hard_reset_tokens": 12288,
+    "cache_type_k": "q8_0",
+    "cache_type_v": "q8_0",
+    "flash_attn": "on",
+    "n_gpu_layers": 999,
+    "jinja": True,
+    "no_mmap": True,
+}
+
+DEFAULT_ROLES = {
+    "orchestrator": {
+        "base_url": "http://127.0.0.1:8081/v1",
+        "model": "Qwen3.5-9B-Q5_K_M",
+        "thinking_enabled": True,
+        "temperature": 0.2,
+        "max_tokens": 2048,
+        "active_step_token_cap": 16384,
+    },
+    "worker": {
+        "base_url": "http://127.0.0.1:8081/v1",
+        "model": "Qwen3.5-9B-Q5_K_M",
+        "thinking_enabled": False,
+        "temperature": 0.0,
+        "max_tokens": 1024,
+        "active_step_token_cap": 8192,
+    },
+}
+
+
+def _yaml_scalar(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        return str(value)
+    return json.dumps(str(value))
+
+
+def _load_existing_manifest(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return {}
+    try:
+        loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def _render_mapping_block(name: str, data: dict, indent: int = 2) -> str:
+    pad = " " * indent
+    lines = [f"{name}:"]
+    for key, val in data.items():
+        if isinstance(val, dict):
+            lines.append(f"{pad}{key}:")
+            for sub_key, sub_val in val.items():
+                lines.append(f"{pad}  {sub_key}: {_yaml_scalar(sub_val)}")
+        else:
+            lines.append(f"{pad}{key}: {_yaml_scalar(val)}")
+    return "\n".join(lines)
+
+
+def _merge_dict(defaults: dict, existing: object) -> dict:
+    merged = {k: (dict(v) if isinstance(v, dict) else v) for k, v in defaults.items()}
+    if not isinstance(existing, dict):
+        return merged
+    for key, val in existing.items():
+        if isinstance(val, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _merge_dict(merged[key], val)
+        else:
+            merged[key] = val
+    return merged
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Gate release with promptfoo report and pin agent-release.yaml")
     parser.add_argument("--eval-report", required=True, help="Path to promptfoo JSON evaluation report")
@@ -183,8 +279,19 @@ def main() -> int:
             f"  passed: true\n"
         )
 
-    base_model = agent_root / "models" / "base" / "Qwen3.5-9B-Q5_K_M.gguf"
-    base_sha = sha256_file(base_model) if base_model.is_file() else "PENDING_PHASE2_DOWNLOAD"
+    target = agent_root / "agent-release.yaml"
+    existing_manifest = _load_existing_manifest(target)
+    inference_cfg = _merge_dict(DEFAULT_INFERENCE, existing_manifest.get("inference"))
+    roles_cfg = _merge_dict(DEFAULT_ROLES, existing_manifest.get("roles"))
+
+    base_model = agent_root / str(inference_cfg.get("base_model_path", "models/base/Qwen3.5-9B-Q5_K_M.gguf"))
+    if base_model.is_file():
+        inference_cfg["base_model_sha256"] = sha256_file(base_model)
+    elif not inference_cfg.get("base_model_sha256"):
+        inference_cfg["base_model_sha256"] = "PENDING_PHASE2_DOWNLOAD"
+
+    inference_yaml = _render_mapping_block("inference", inference_cfg)
+    roles_yaml = _render_mapping_block("roles", roles_cfg)
 
     adapter_enabled = "false"
     adapter_rel_yaml = "null"
@@ -223,23 +330,9 @@ schema_version: 1
 release_id: "{release_id}"
 status: "gated_ready_for_merge"
 
-inference:
-  runtime: "llama-server"
-  host: "127.0.0.1"
-  port: 8080
-  model_alias: "Qwen3.5-9B-Q5_K_M"
-  base_model_repo: "unsloth/Qwen3.5-9B-GGUF"
-  base_model_path: "models/base/Qwen3.5-9B-Q5_K_M.gguf"
-  base_model_sha256: "{base_sha}"
-  vram_budget_mib: 10500
-  min_free_vram_mib: 9000
-  ctx_size: 16384
-  cache_type_k: "q8_0"
-  cache_type_v: "q8_0"
-  flash_attn: "on"
-  n_gpu_layers: 999
-  jinja: true
-  no_mmap: true
+{inference_yaml}
+
+{roles_yaml}
 
 adapter:
   enabled: {adapter_enabled}
@@ -282,7 +375,6 @@ eval_gate:
   passed: true
 {anti_rot_yaml}"""
 
-    target = agent_root / "agent-release.yaml"
     tmp = target.with_suffix(".yaml.tmp")
     tmp.write_text(yaml_text, encoding="utf-8")
     tmp.replace(target)

@@ -149,6 +149,69 @@ class TestPromoteReleaseAntiRotGate(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("refuses to run on 'main'", res.stderr)
 
+    def test_preserves_s1_inference_fields_and_roles_block(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agent, memory = _make_fake_repos(root)
+            seeded = (REPO_ROOT / "agent-release.yaml").read_text(encoding="utf-8").replace(
+                'base_url: "http://127.0.0.1:8081/v1"',
+                'base_url: "http://127.0.0.1:9099/v1"',
+                1,
+            )
+            (agent / "agent-release.yaml").write_text(seeded, encoding="utf-8")
+            _git(agent, "add", "agent-release.yaml")
+            _git(agent, "commit", "-m", "seed s1 manifest")
+
+            base_eval = _write_json(root / "eval.json", {"results": {"stats": {"successes": 10, "failures": 0}}})
+            anti_rot = _write_json(
+                root / "anti-rot.json",
+                {"results": {"stats": {"successes": 10, "failures": 0}}, "rot_score": 14},
+            )
+            res = self._run(agent, memory, base_eval, ["--anti-rot-eval", str(anti_rot)])
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            parsed = yaml.safe_load((agent / "agent-release.yaml").read_text(encoding="utf-8"))
+            inf = parsed["inference"]
+            self.assertEqual(inf["ctx_size"], 32768)
+            self.assertEqual(inf["parallel"], 1)
+            self.assertEqual(inf["cache_reuse"], 256)
+            self.assertEqual(inf["batch_size"], 1024)
+            self.assertEqual(inf["ubatch_size"], 512)
+            self.assertTrue(inf["metrics"])
+            self.assertEqual(inf["active_step_token_cap"], 16384)
+            self.assertEqual(inf["soft_compact_tokens"], 8192)
+            self.assertEqual(inf["hard_reset_tokens"], 12288)
+            self.assertEqual(inf["cache_type_k"], "q8_0")
+            self.assertEqual(inf["cache_type_v"], "q8_0")
+
+            roles = parsed["roles"]
+            self.assertEqual(roles["orchestrator"]["base_url"], "http://127.0.0.1:9099/v1")
+            self.assertTrue(roles["orchestrator"]["thinking_enabled"])
+            self.assertEqual(roles["orchestrator"]["max_tokens"], 2048)
+            self.assertEqual(roles["worker"]["base_url"], "http://127.0.0.1:8081/v1")
+            self.assertFalse(roles["worker"]["thinking_enabled"])
+            self.assertEqual(roles["worker"]["temperature"], 0.0)
+            self.assertEqual(roles["worker"]["max_tokens"], 1024)
+
+    def test_default_manifest_uses_s1_ctx_size_and_roles(self) -> None:
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            agent, memory = _make_fake_repos(root)
+            base_eval = _write_json(root / "eval.json", {"results": {"stats": {"successes": 10, "failures": 0}}})
+            res = self._run(agent, memory, base_eval, [])
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            parsed = yaml.safe_load((agent / "agent-release.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(parsed["inference"]["ctx_size"], 32768)
+            self.assertEqual(parsed["inference"]["parallel"], 1)
+            self.assertEqual(parsed["inference"]["active_step_token_cap"], 16384)
+            self.assertIn("orchestrator", parsed["roles"])
+            self.assertIn("worker", parsed["roles"])
+
 
 if __name__ == "__main__":
     unittest.main()

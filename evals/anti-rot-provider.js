@@ -62,6 +62,12 @@ const ASSERTION_CHECKS = {
     r.json_valid_rate >= 0.95 && r.rot_score <= 30,
 };
 
+function extractLoopRuns(payload) {
+  if (Array.isArray(payload)) return payload;
+  if (payload && Array.isArray(payload.runs)) return payload.runs;
+  return [];
+}
+
 async function fetchLiveMetrics(webBaseUrl, scenario) {
   if (!isLoopbackHttpUrl(webBaseUrl)) {
     throw new Error(`Refusing non-loopback RUSTY_AI_WEB_URL: ${webBaseUrl}`);
@@ -73,8 +79,8 @@ async function fetchLiveMetrics(webBaseUrl, scenario) {
   if (!listResp.ok) {
     throw new Error(`GET /api/loops failed with HTTP ${listResp.status}`);
   }
-  const runs = await listResp.json();
-  if (!Array.isArray(runs) || runs.length === 0) {
+  const runs = extractLoopRuns(await listResp.json());
+  if (runs.length === 0) {
     throw new Error("No loop runs found in /api/loops for live anti-rot evaluation");
   }
 
@@ -208,12 +214,25 @@ function runSelfTest() {
   if (isLoopbackHttpUrl("http://127.0.0.1:8082\r\nX-Bad: 1")) {
     throw new Error("Self-test failed: CRLF URL accepted");
   }
+  // Verify /api/loops JSON shape extraction ({ runs: [...] } and bare array).
+  const wrapped = extractLoopRuns({ runs: [{ run_id: "r1" }, { run_id: "r2" }] });
+  if (wrapped.length !== 2 || wrapped[0].run_id !== "r1") {
+    throw new Error("Self-test failed: { runs: [...] } extraction failed");
+  }
+  const bare = extractLoopRuns([{ run_id: "r3" }]);
+  if (bare.length !== 1 || bare[0].run_id !== "r3") {
+    throw new Error("Self-test failed: bare array extraction failed");
+  }
+  if (extractLoopRuns({}).length !== 0 || extractLoopRuns(null).length !== 0) {
+    throw new Error("Self-test failed: invalid /api/loops payload should return empty array");
+  }
   console.log(`[OK] anti-rot-provider self-test passed (${scenarios.length} scenarios + negative checks)`);
 }
 
 module.exports = AntiRotProvider;
 module.exports.ASSERTION_CHECKS = ASSERTION_CHECKS;
 module.exports.buildMockMetrics = buildMockMetrics;
+module.exports.extractLoopRuns = extractLoopRuns;
 module.exports.isLoopbackHttpUrl = isLoopbackHttpUrl;
 
 if (require.main === module && process.argv.includes("--self-test")) {
