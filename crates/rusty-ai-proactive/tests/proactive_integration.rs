@@ -595,9 +595,17 @@ async fn brief_and_reflect_weave_identity_bundle_into_system_prompt() {
     let reflect_body = st.last_body.lock().unwrap().clone().unwrap();
     assert!(reflect_body.get("tools").is_none());
     let reflect_sys = reflect_body["messages"][0]["content"].as_str().unwrap();
+    let reflect_user = reflect_body["messages"][1]["content"].as_str().unwrap();
     assert!(reflect_sys.contains("SentinelKurisuVoiceToken"));
     assert!(reflect_sys.contains("SentinelTrustPactToken"));
-    assert!(reflect_sys.contains("SentinelSharpMood"));
+    assert!(
+        !reflect_sys.contains("SentinelSharpMood"),
+        "dynamic mind-state must live in user message to keep static KV prefix stable"
+    );
+    assert!(
+        reflect_user.contains("SentinelSharpMood"),
+        "dynamic mind-state must be included in reflect user message"
+    );
     assert!(reflect_sys.contains("L<n>#<4-hex>"));
     assert!(reflect_sys.contains("<= 25%"));
     assert!(reflect_sys.contains("NEVER silently edit SOUL.md or VALUES.md"));

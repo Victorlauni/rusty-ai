@@ -1,15 +1,24 @@
 use crate::error::ProactiveError;
+use crate::loop_engine::{
+    compute_rot_score_0_100, compute_step_eval, spill_if_needed, strip_think_blocks,
+    WorkingMemory,
+};
 use crate::reflect::{normalize_chat_completions_url, strip_json_code_fence, DEFAULT_MODEL_ALIAS};
 use crate::sandbox_fetch::{fetch_public_url, FetchConfig, DEFAULT_FETCH_TIMEOUT};
+use rusty_ai_core::budget::{
+    enforce_step_budget, RecalledHit, StepBudget, StepBudgetInput, TokenEstimator,
+};
 use rusty_ai_core::identity::{
-    assemble_system_prompt, is_protected_identity_path, IdentityBundle, MindState, PromptMode,
+    assemble_split_prompt, assemble_system_prompt, is_protected_identity_path, IdentityBundle,
+    MindState, PromptMode,
 };
 use rusty_ai_core::secrets::{is_blocked_filename, redact_secret_like, scan_text_strict};
 use rusty_ai_core::text::{fence_untrusted, floor_char_boundary};
 use rusty_ai_db::{
-    AddCuriosityRequest, ClaimCuriosityTarget, CompleteExplorationRequest, CuriosityDomain,
-    CuriosityItem, CuriositySourceKind, CuriosityStatus, ExplorationRunStatus,
-    FinishExplorationRequest, StartExplorationRequest, StateDb,
+    AddCuriosityRequest, ClaimCuriosityTarget, CompleteExplorationRequest, CreateLoopRunRequest,
+    CuriosityDomain, CuriosityItem, CuriositySourceKind, CuriosityStatus, ExplorationRunStatus,
+    FinishExplorationRequest, FinishLoopRunRequest, InsertLoopStepRequest, LoopMode, LoopStatus,
+    StartExplorationRequest, StateDb,
 };
 use rusty_ai_memory::{
     build_embedder_auto, current_utc_date, is_heading_line, memory_update_mind_state,
@@ -28,6 +37,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_EXPLORE_ENDPOINT: &str = "http://127.0.0.1:8081/v1";
 pub const DEFAULT_MAX_SOURCES: usize = 2;
 pub const HARD_CAP_MAX_SOURCES: usize = 5;
+pub const EXPLORE_ACTIVE_STEP_TOKEN_CAP: u32 = 12_288;
+pub const EXPLORE_MAX_REPAIR_RETRIES: u32 = 2;
+pub const EXPLORE_WORKER_REPAIR_MAX_TOKENS: u32 = 512;
+const EXPLORE_SYNTH_MAX_OUTPUT_TOKENS: usize = 2_048;
+const EXPLORE_TEMPLATE_MARGIN_TOKENS: usize = 512;
 const MAX_FOLLOWUPS: usize = 2;
 const MAX_LOCAL_FILES_SCANNED: usize = 200;
 const MAX_LOCAL_FILE_BYTES: u64 = 256 * 1024;
@@ -542,6 +556,47 @@ fn walk_read_root(
     }
 }
 
+#[derive(Debug, Clone)]
+struct ExploreLlmReply {
+    content: String,
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    cached_tokens: Option<i64>,
+    ttft_ms: Option<i64>,
+    total_ms: i64,
+}
+
+fn explore_artifacts_root(state_db: &Path) -> PathBuf {
+    state_db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("artifacts")
+}
+
+fn finish_explore_loop_best_effort(
+    state_db: &Path,
+    loop_run_id: &str,
+    status: LoopStatus,
+    rot_score: i64,
+    avg_kv_hit_rate_bps: Option<i64>,
+    halt_reason: Option<String>,
+) {
+    if let Ok(mut db) = StateDb::open(state_db) {
+        let _ = db.finish_loop_run(FinishLoopRunRequest {
+            run_id: loop_run_id.to_owned(),
+            status,
+            expected_version: None,
+            rot_score: Some(rot_score),
+            avg_kv_hit_rate_bps,
+            halt_reason: halt_reason.map(|s| redact_secret_like(&s).redacted_text),
+            hitl_item_id: None,
+            finished_at_ms: Some(now_ms()),
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn call_tool_free_explore(
     endpoint: &str,
     model: &str,
@@ -549,28 +604,45 @@ async fn call_tool_free_explore(
     system_prompt: &str,
     user_prompt: &str,
     timeout: Duration,
-) -> Result<String, ProactiveError> {
+    loop_run_id: &str,
+    step_index: u32,
+    temperature: f32,
+    max_tokens: Option<u32>,
+    enable_thinking: Option<bool>,
+) -> Result<ExploreLlmReply, ProactiveError> {
     let url = normalize_chat_completions_url(endpoint);
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .no_proxy()
         .build()?;
-    let body = json!({
+    let mut body = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system_prompt },
             { "role": "user", "content": user_prompt }
         ],
-        "temperature": 0.4,
+        "temperature": temperature,
         "stream": false
     });
-    let mut req = client.post(&url).json(&body);
+    if let Some(mt) = max_tokens {
+        body["max_tokens"] = json!(mt);
+    }
+    if let Some(think) = enable_thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+    }
+    let mut req = client
+        .post(&url)
+        .header("x-rusty-ai-loop-run-id", loop_run_id)
+        .header("x-rusty-ai-step-index", step_index.to_string())
+        .json(&body);
     if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
         req = req.bearer_auth(key.trim());
     }
+    let started = std::time::Instant::now();
     let resp = req.send().await?;
     let status = resp.status();
     let text = resp.text().await?;
+    let total_ms = started.elapsed().as_millis() as i64;
     if !status.is_success() {
         return Err(ProactiveError::Execution(format!(
             "explore endpoint '{url}' returned HTTP {status}: {}",
@@ -578,7 +650,7 @@ async fn call_tool_free_explore(
         )));
     }
     let parsed: Value = serde_json::from_str(&text)?;
-    parsed
+    let content = parsed
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .map(str::to_owned)
@@ -586,7 +658,34 @@ async fn call_tool_free_explore(
             ProactiveError::Execution(
                 "explore response missing choices[0].message.content".to_owned(),
             )
-        })
+        })?;
+    let usage = parsed.get("usage");
+    let timings = parsed.get("timings");
+    let prompt_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(Value::as_i64);
+    let completion_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(Value::as_i64);
+    let cached_tokens = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(Value::as_i64)
+        .or_else(|| timings.and_then(|t| t.get("cache_n")).and_then(Value::as_i64));
+    let ttft_ms = timings
+        .and_then(|t| t.get("prompt_ms"))
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite() && *x >= 0.0)
+        .map(|x| x.round() as i64);
+
+    Ok(ExploreLlmReply {
+        content,
+        prompt_tokens,
+        completion_tokens,
+        cached_tokens,
+        ttft_ms,
+        total_ms,
+    })
 }
 
 fn select_curiosity_dry_run(
@@ -1010,33 +1109,222 @@ async fn execute_live_pulse(
     ensure_no_secrets("curiosity.topic", &curiosity.topic)?;
     ensure_no_secrets("curiosity.question", &curiosity.question)?;
 
-    let (sources, recalled, evidence_blocks, mut warnings) =
+    let (sources, recalled, raw_evidence_blocks, mut warnings) =
         gather_evidence(opts, curiosity).await;
-    let recalled_refs: Vec<&str> = recalled.iter().map(String::as_str).collect();
-    let system_prompt = assemble_system_prompt(identity, PromptMode::Explore, &recalled_refs);
-    let user_prompt = build_user_prompt(curiosity, &evidence_blocks);
+
+    let loop_run_id = format!("explore-{run_id}");
+    let split = assemble_split_prompt(identity, PromptMode::Explore, &[]);
+    let mut working = WorkingMemory::new(&format!("{} — {}", curiosity.topic, curiosity.question));
+    let artifacts_root = explore_artifacts_root(&opts.state_db);
+
+    // Create LoopMode::Explore run and spill oversized fetched evidence (>1.5k tok / >4.5 KiB).
+    let mut spillover_count = 0usize;
+    let mut truncated_bytes = 0usize;
+    let mut evidence_blocks = Vec::with_capacity(raw_evidence_blocks.len());
+    {
+        let mut db = StateDb::open(&opts.state_db)?;
+        db.create_loop_run(CreateLoopRunRequest {
+            run_id: loop_run_id.clone(),
+            session_id: None,
+            mode: LoopMode::Explore,
+            status: Some(LoopStatus::Running),
+            max_steps: 4,
+            active_step_token_cap: EXPLORE_ACTIVE_STEP_TOKEN_CAP as i64,
+            static_prefix_sha256: split.static_prefix_sha256.clone(),
+            working_memory_json: working.to_json()?,
+            created_at_ms: Some(now_ms()),
+        })?;
+
+        for (idx, block) in raw_evidence_blocks.iter().enumerate() {
+            let spill = spill_if_needed(
+                &mut db,
+                &artifacts_root,
+                &loop_run_id,
+                idx as u32,
+                "web_fetch",
+                block,
+            )?;
+            if spill.spilled {
+                spillover_count += 1;
+                truncated_bytes = truncated_bytes.saturating_add(spill.truncated_bytes);
+                if let Some(ptr) = spill.pointer {
+                    working.push_artifact(ptr);
+                }
+            }
+            evidence_blocks.push(spill.prompt_text);
+        }
+    }
+
+    let recall_hits: Vec<RecalledHit> = recalled
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| RecalledHit {
+            content: fence_untrusted(s, 1_200).content,
+            rrf_score: 1.0 / (60.0 + idx as f64),
+        })
+        .collect();
+
+    let state_header = format!(
+        "{}\n\n{}",
+        split.dynamic_step_context.trim(),
+        working.render_snapshot(1)
+    );
+    let active_task = build_user_prompt(curiosity, &evidence_blocks);
+    let budget = StepBudget {
+        active_step_cap: EXPLORE_ACTIVE_STEP_TOKEN_CAP as usize,
+        max_tokens: EXPLORE_SYNTH_MAX_OUTPUT_TOKENS,
+        template_margin: EXPLORE_TEMPLATE_MARGIN_TOKENS,
+        soft_compact_tokens: 8_192,
+        hard_reset_tokens: EXPLORE_ACTIVE_STEP_TOKEN_CAP as usize,
+    };
+    let enforced = match enforce_step_budget(
+        &StepBudgetInput {
+            static_prefix: split.static_system_prefix.clone(),
+            state_header,
+            completed_digests: Vec::new(),
+            recall_hits,
+            raw_turns: Vec::new(),
+            active_task,
+        },
+        &budget,
+        &TokenEstimator::offline(),
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            finish_explore_loop_best_effort(
+                &opts.state_db,
+                &loop_run_id,
+                LoopStatus::HaltedBudget,
+                30,
+                None,
+                Some(format!("budget_exceeded: {err}")),
+            );
+            return Err(ProactiveError::Execution(format!(
+                "explore token budget exceeded: {err}"
+            )));
+        }
+    };
+
+    let system_prompt = enforced.static_prefix;
+    let user_prompt = enforced.dynamic_context;
 
     // Final outbound secret scan across complete prompts BEFORE calling the LLM.
-    ensure_no_secrets("system_prompt", &system_prompt)?;
-    ensure_no_secrets("user_prompt", &user_prompt)?;
+    if let Err(err) =
+        ensure_no_secrets("system_prompt", &system_prompt).and_then(|()| ensure_no_secrets("user_prompt", &user_prompt))
+    {
+        finish_explore_loop_best_effort(
+            &opts.state_db,
+            &loop_run_id,
+            LoopStatus::HaltedBreaker,
+            40,
+            None,
+            Some(err.to_string()),
+        );
+        return Err(err);
+    }
 
-    let raw_reply = call_tool_free_explore(
+    let llm_reply = match call_tool_free_explore(
         &opts.endpoint,
         &opts.model,
         opts.api_key.as_deref(),
         &system_prompt,
         &user_prompt,
         opts.http_timeout,
+        &loop_run_id,
+        0,
+        0.4,
+        Some(EXPLORE_SYNTH_MAX_OUTPUT_TOKENS as u32),
+        None,
     )
-    .await?;
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            finish_explore_loop_best_effort(
+                &opts.state_db,
+                &loop_run_id,
+                LoopStatus::Failed,
+                40,
+                None,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+    };
 
-    let json_text = extract_json_object(&raw_reply);
-    let synthesis: ExploreSynthesis = serde_json::from_str(json_text).map_err(|e| {
-        ProactiveError::Execution(format!("explore reply was not valid JSON: {e}"))
-    })?;
+    let mut total_retries: u32 = 0;
+    let mut cleaned_reply = strip_think_blocks(&llm_reply.content);
+    let mut parse_res: Result<ExploreSynthesis, String> =
+        serde_json::from_str(extract_json_object(&cleaned_reply)).map_err(|e| e.to_string());
+
+    // Bounded Worker JSON repair retries (max 2, <=512 tok, zero main-thread history).
+    while let Err(ref parse_err) = parse_res {
+        if total_retries >= EXPLORE_MAX_REPAIR_RETRIES {
+            break;
+        }
+        total_retries += 1;
+        let repair_prompt = format!(
+            "Fix this JSON to match the ExploreSynthesis schema (thought_journal, thought_summary, novelty_score, teaser, belief_update, follow_up_curiosities, mood_shift, new_obsession). Return ONLY valid JSON.\nError: {parse_err}\nInvalid output:\n{}",
+            cleaned_reply.chars().take(800).collect::<String>()
+        );
+        match call_tool_free_explore(
+            &opts.endpoint,
+            &opts.model,
+            opts.api_key.as_deref(),
+            "You are a strict JSON repair worker. Return ONLY a single valid JSON object. No markdown fences, no prose.",
+            &repair_prompt,
+            opts.http_timeout,
+            &loop_run_id,
+            total_retries,
+            0.0,
+            Some(EXPLORE_WORKER_REPAIR_MAX_TOKENS),
+            Some(false),
+        )
+        .await
+        {
+            Ok(repaired) => {
+                cleaned_reply = strip_think_blocks(&repaired.content);
+                parse_res = serde_json::from_str(extract_json_object(&cleaned_reply))
+                    .map_err(|e| e.to_string());
+            }
+            Err(err) => {
+                parse_res = Err(err.to_string());
+                break;
+            }
+        }
+    }
+
+    let synthesis: ExploreSynthesis = match parse_res {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("explore reply was not valid JSON after {total_retries} repairs: {e}");
+            finish_explore_loop_best_effort(
+                &opts.state_db,
+                &loop_run_id,
+                LoopStatus::HaltedBreaker,
+                50,
+                None,
+                Some(msg.clone()),
+            );
+            return Err(ProactiveError::Execution(msg));
+        }
+    };
 
     // Strict validation & secret scanning across ALL output fields BEFORE any write.
-    let clean_journal_body = validate_synthesis(&synthesis)?;
+    let clean_journal_body = match validate_synthesis(&synthesis) {
+        Ok(b) => b,
+        Err(err) => {
+            finish_explore_loop_best_effort(
+                &opts.state_db,
+                &loop_run_id,
+                LoopStatus::HaltedBreaker,
+                50,
+                None,
+                Some(err.to_string()),
+            );
+            return Err(err);
+        }
+    };
     let clean_summary = sanitize_single_line(&synthesis.thought_summary);
     let novelty_score = synthesis.novelty_score.map(|n| n.clamp(0, 100));
     let clean_teaser = synthesis
@@ -1045,8 +1333,79 @@ async fn execute_live_pulse(
         .map(sanitize_single_line)
         .filter(|s| !s.is_empty());
 
+    // Record Step 6 telemetry (mark loop_runs completed only AFTER memory writes & DB commit succeed).
+    let step_eval = compute_step_eval(
+        llm_reply
+            .prompt_tokens
+            .or(Some(enforced.estimated_prompt_tokens as i64)),
+        llm_reply.completion_tokens,
+        llm_reply.cached_tokens,
+        EXPLORE_ACTIVE_STEP_TOKEN_CAP,
+        true,
+        llm_reply.ttft_ms,
+        Some(llm_reply.total_ms),
+        None,
+        spillover_count,
+        truncated_bytes,
+        0.0,
+        1.0,
+        true,
+    );
+    let rot_score = compute_rot_score_0_100(std::slice::from_ref(&step_eval), false, total_retries);
+    if let Ok(mut db) = StateDb::open(&opts.state_db) {
+        if let Ok(latest) = db.get_loop_run(&loop_run_id) {
+            let _ = db.checkpoint_loop_run(rusty_ai_db::CheckpointLoopRunRequest {
+                run_id: loop_run_id.clone(),
+                expected_version: latest.version,
+                status: Some(LoopStatus::Running),
+                step_index: 1,
+                static_prefix_sha256: Some(split.static_prefix_sha256.clone()),
+                working_memory_json: working.to_json().unwrap_or_else(|_| "{}".to_owned()),
+                total_spillovers: spillover_count as i64,
+                total_retries: total_retries as i64,
+                halt_reason: None,
+                hitl_item_id: None,
+                updated_at_ms: Some(now_ms()),
+            });
+        }
+        let _ = db.insert_loop_step(InsertLoopStepRequest {
+            run_id: loop_run_id.clone(),
+            step_index: 0,
+            stage: "observe".to_owned(),
+            action_sig: Some("explore:synthesize".to_owned()),
+            outcome: "ok".to_owned(),
+            trace_id: None,
+            prompt_tokens: step_eval.prompt_tokens,
+            completion_tokens: step_eval.completion_tokens,
+            cached_tokens: step_eval.cached_tokens,
+            kv_hit_rate_bps: step_eval.kv_hit_rate_bps,
+            prefix_stable: step_eval.prefix_stable,
+            context_fill_bps: step_eval.context_fill_bps,
+            ttft_ms: step_eval.ttft_ms,
+            total_ms: step_eval.total_ms,
+            free_vram_mib: step_eval.free_vram_mib,
+            spillover_count: step_eval.spillover_count,
+            truncated_bytes: step_eval.truncated_bytes,
+            repetition_bps: step_eval.repetition_bps,
+            goal_retention_bps: step_eval.goal_retention_bps,
+            grounding_ok: step_eval.grounding_ok,
+            digest_text: Some(clean_summary.clone()),
+            created_at_ms: Some(now_ms()),
+        });
+    }
+
     // Re-verify non-main branch right before mutating memory/.
-    verify_memory_non_main_branch(&opts.memory_dir)?;
+    if let Err(err) = verify_memory_non_main_branch(&opts.memory_dir) {
+        finish_explore_loop_best_effort(
+            &opts.state_db,
+            &loop_run_id,
+            LoopStatus::Failed,
+            rot_score,
+            step_eval.kv_hit_rate_bps,
+            Some(err.to_string()),
+        );
+        return Err(err);
+    }
 
     let date = match opts
         .date_override
@@ -1054,7 +1413,20 @@ async fn execute_live_pulse(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(raw) => validate_utc_date(raw)?,
+        Some(raw) => match validate_utc_date(raw) {
+            Ok(d) => d,
+            Err(err) => {
+                finish_explore_loop_best_effort(
+                    &opts.state_db,
+                    &loop_run_id,
+                    LoopStatus::Failed,
+                    rot_score,
+                    step_eval.kv_hit_rate_bps,
+                    Some(err.to_string()),
+                );
+                return Err(err.into());
+            }
+        },
         None => current_utc_date(),
     };
 
@@ -1247,9 +1619,26 @@ async fn execute_live_pulse(
             if journal_written {
                 let _ = fs::remove_file(&journal_path);
             }
+            finish_explore_loop_best_effort(
+                &opts.state_db,
+                &loop_run_id,
+                LoopStatus::Failed,
+                rot_score,
+                step_eval.kv_hit_rate_bps,
+                Some(err.to_string()),
+            );
             return Err(err);
         }
     };
+
+    finish_explore_loop_best_effort(
+        &opts.state_db,
+        &loop_run_id,
+        LoopStatus::Completed,
+        rot_score,
+        step_eval.kv_hit_rate_bps,
+        None,
+    );
 
     // Incremental reindex so explorations/*.md is immediately searchable as kind=exploration.
     let mut reindexed = false;
@@ -1941,5 +2330,258 @@ mod tests {
             fs::read_to_string(mem3.path().join("mind-state.json")).unwrap(),
             ms_before
         );
+    }
+
+    #[tokio::test]
+    async fn explore_repairs_malformed_json_via_bounded_worker_retry() {
+        let mem = init_mind_repo("bootstrap/explore-repair-test");
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_headers = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+
+        let calls_c = Arc::clone(&calls);
+        let bodies_c = Arc::clone(&seen_bodies);
+        let headers_c = Arc::clone(&seen_headers);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let calls = Arc::clone(&calls_c);
+                let bodies = Arc::clone(&bodies_c);
+                let hdrs = Arc::clone(&headers_c);
+                async move {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    bodies.lock().unwrap().push(body);
+                    let run_hdr = headers
+                        .get("x-rusty-ai-loop-run-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let step_hdr = headers
+                        .get("x-rusty-ai-step-index")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    hdrs.lock().unwrap().push((run_hdr, step_hdr));
+
+                    if n == 0 {
+                        // First orchestrator reply is intentionally malformed JSON wrapped in <think>.
+                        Json(json!({
+                            "id": "exp-bad-0",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "<think>drafting</think>{\"thought_journal\": \"unterminated"
+                                }
+                            }],
+                            "usage": { "prompt_tokens": 300, "completion_tokens": 40 },
+                            "timings": { "cache_n": 180, "prompt_ms": 12.5, "predicted_ms": 80.0 }
+                        }))
+                    } else {
+                        // Worker repair returns valid ExploreSynthesis JSON.
+                        let repaired = json!({
+                            "thought_journal": "Repaired clean exploration synthesis.",
+                            "thought_summary": "Repaired via worker.",
+                            "novelty_score": 72,
+                            "teaser": null,
+                            "belief_update": null,
+                            "follow_up_curiosities": [],
+                            "mood_shift": null,
+                            "new_obsession": null
+                        })
+                        .to_string();
+                        Json(json!({
+                            "id": "exp-fix-1",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": repaired }
+                            }],
+                            "usage": { "prompt_tokens": 120, "completion_tokens": 55 }
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let report = run(ExploreOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: db_path.clone(),
+            memory_index_db: tmp.path().join("index.db"),
+            endpoint: format!("http://{addr}/v1"),
+            no_web: true,
+            topic: Some("JSON repair retry".to_owned()),
+            date_override: Some("2026-12-26".to_owned()),
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(report.status, "completed");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "expected 1 initial + 1 worker repair call");
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies[1]["max_tokens"].as_u64(), Some(EXPLORE_WORKER_REPAIR_MAX_TOKENS as u64));
+        assert_eq!(bodies[1]["temperature"].as_f64(), Some(0.0));
+        assert_eq!(bodies[1]["chat_template_kwargs"]["enable_thinking"].as_bool(), Some(false));
+
+        let hdrs = seen_headers.lock().unwrap();
+        assert!(hdrs[0].0.as_deref().unwrap_or("").starts_with("explore-"));
+        assert_eq!(hdrs[0].1.as_deref(), Some("0"));
+        assert_eq!(hdrs[1].0, hdrs[0].0);
+        assert_eq!(hdrs[1].1.as_deref(), Some("1"));
+
+        let db = StateDb::open(&db_path).unwrap();
+        let runs = db
+            .list_loop_runs(rusty_ai_db::ListLoopRunsFilter {
+                status: None,
+                session_id: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let lr = &runs[0];
+        assert_eq!(lr.mode, LoopMode::Explore);
+        assert_eq!(lr.status, LoopStatus::Completed);
+        assert_eq!(lr.total_retries, 1);
+        assert!(lr.rot_score.is_some());
+        assert_eq!(lr.avg_kv_hit_rate_bps, Some(6_000));
+        let steps = db.list_loop_steps(&lr.run_id, None).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].stage, "observe");
+    }
+
+    #[tokio::test]
+    async fn explore_spills_oversized_fetched_evidence_with_secret_redaction() {
+        let mem = init_mind_repo("bootstrap/explore-spill-test");
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("state.db");
+
+        // Construct fake secret via fragments so static secret scanners never match literal source.
+        // Place it right past the 4.5 KiB spillover boundary and inside the 8 KiB fetch fence cap.
+        let fake_secret = ["sk", "-", "ant", "-", "api03", "-", "FAKEEXPLORESPILL999888777666555"].concat();
+        let prefix = "Quantum-inspired local memory layout notes. ".repeat(110);
+        let suffix = "Additional benchmarking methodology notes. ".repeat(60);
+        let big_html = format!(
+            "<html><head><title>Long Paper</title></head><body><p>{prefix}</p><p>leaked={fake_secret}</p><p>{suffix}</p></body></html>"
+        );
+        let big_html_c = big_html.clone();
+        let captured_user_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let prompts_c = Arc::clone(&captured_user_prompts);
+
+        let app = Router::new()
+            .route(
+                "/paper.html",
+                get(move || {
+                    let body = big_html_c.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body) }
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<Value>| {
+                    let prompts = Arc::clone(&prompts_c);
+                    async move {
+                        let user_msg = body["messages"][1]["content"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        prompts.lock().unwrap().push(user_msg);
+                        let reply = json!({
+                            "thought_journal": "Read spilled evidence safely.",
+                            "thought_summary": "Spillover verified.",
+                            "novelty_score": 65,
+                            "teaser": null,
+                            "belief_update": null,
+                            "follow_up_curiosities": [],
+                            "mood_shift": null,
+                            "new_obsession": null
+                        })
+                        .to_string();
+                        Json(json!({
+                            "id": "exp-spill-0",
+                            "choices": [{
+                                "index": 0,
+                                "message": { "role": "assistant", "content": reply }
+                            }],
+                            "usage": { "prompt_tokens": 900, "completion_tokens": 60 },
+                            "timings": { "cache_n": 500 }
+                        }))
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let report = run(ExploreOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: db_path.clone(),
+            memory_index_db: tmp.path().join("index.db"),
+            endpoint: format!("http://{addr}/v1"),
+            no_web: false,
+            feed_urls: vec![format!("http://{addr}/paper.html")],
+            topic: Some("Oversized evidence spill".to_owned()),
+            date_override: Some("2026-12-26".to_owned()),
+            allow_loopback_fetch_for_tests: true,
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(report.status, "completed");
+
+        let prompts = captured_user_prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert!(!prompts[0].contains(&fake_secret), "prompt leaked raw secret");
+        assert!(
+            prompts[0].contains("art_") && prompts[0].contains("read_artifact_slice"),
+            "prompt missing spilled artifact pointer: {}",
+            prompts[0]
+        );
+        assert!(
+            prompts[0].len() < 5_000,
+            "prompt was not bounded after spillover ({} bytes)",
+            prompts[0].len()
+        );
+
+        let db = StateDb::open(&db_path).unwrap();
+        let runs = db
+            .list_loop_runs(rusty_ai_db::ListLoopRunsFilter {
+                status: None,
+                session_id: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        let lr = &runs[0];
+        assert_eq!(lr.mode, LoopMode::Explore);
+        assert!(lr.total_spillovers >= 1, "expected spillover recorded");
+        assert!(lr.rot_score.is_some());
+
+        let artifacts = db.list_loop_artifacts(&lr.run_id).unwrap();
+        assert!(!artifacts.is_empty(), "expected loop_artifacts row");
+        let art_path = explore_artifacts_root(&db_path).join(&artifacts[0].rel_path);
+        assert!(art_path.is_file(), "spilled artifact missing at {}", art_path.display());
+        let on_disk = fs::read_to_string(&art_path).unwrap();
+        assert!(!on_disk.contains(&fake_secret), "spilled artifact leaked raw secret");
+        assert!(
+            on_disk.contains("[REDACTED"),
+            "spilled artifact expected redaction marker"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&art_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "spilled artifact perms expected 0600, got {mode:o}");
+        }
     }
 }

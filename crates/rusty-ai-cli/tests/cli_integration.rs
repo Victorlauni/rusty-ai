@@ -2023,3 +2023,175 @@ fn outbox_read_and_dismiss_do_not_create_absent_state_db() {
         );
     }
 }
+
+#[test]
+fn loop_cli_list_status_inspect_resume_and_negative_cases() {
+    use rusty_ai_db::{
+        CreateLoopRunRequest, FinishLoopRunRequest, InsertLoopArtifactRequest,
+        InsertLoopStepRequest, LoopMode, LoopStatus, StateDb,
+    };
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let db_str = db_path.to_str().unwrap();
+
+    {
+        let mut db = StateDb::open(&db_path).unwrap();
+        db.create_loop_run(CreateLoopRunRequest {
+            run_id: "loop-paused-1".to_owned(),
+            session_id: Some("sess-a".to_owned()),
+            mode: LoopMode::Task,
+            status: Some(LoopStatus::PausedHitl),
+            max_steps: 6,
+            active_step_token_cap: 12_288,
+            static_prefix_sha256: "abc123".to_owned(),
+            working_memory_json: r#"{"goal_anchor":"verify cli resume","locked_constraints":["stay local"],"verified_facts":[],"open_questions":[],"recent_digests":[],"artifact_pointers":[]}"#.to_owned(),
+            created_at_ms: Some(1_700_000_000_000),
+        })
+        .unwrap();
+        db.insert_loop_step(InsertLoopStepRequest {
+            run_id: "loop-paused-1".to_owned(),
+            step_index: 0,
+            stage: "observe".to_owned(),
+            action_sig: Some("read:doc".to_owned()),
+            outcome: "ok".to_owned(),
+            trace_id: None,
+            prompt_tokens: Some(1_000),
+            completion_tokens: Some(120),
+            cached_tokens: Some(600),
+            kv_hit_rate_bps: Some(6_000),
+            prefix_stable: true,
+            context_fill_bps: Some(800),
+            ttft_ms: Some(25),
+            total_ms: Some(120),
+            free_vram_mib: Some(4_096),
+            spillover_count: 1,
+            truncated_bytes: 5_000,
+            repetition_bps: Some(0),
+            goal_retention_bps: Some(10_000),
+            grounding_ok: true,
+            digest_text: Some("step 0 ok".to_owned()),
+            created_at_ms: Some(1_700_000_001_000),
+        })
+        .unwrap();
+        db.insert_loop_artifact(InsertLoopArtifactRequest {
+            artifact_id: "art-1".to_owned(),
+            run_id: "loop-paused-1".to_owned(),
+            step_index: 0,
+            kind: "web_fetch".to_owned(),
+            rel_path: "loop-paused-1/step-0-deadbeef.txt".to_owned(),
+            sha256: "deadbeef".to_owned(),
+            total_bytes: 6_000,
+            total_lines: 40,
+            summary_1line: "spilled doc".to_owned(),
+            created_at_ms: Some(1_700_000_001_500),
+        })
+        .unwrap();
+
+        db.create_loop_run(CreateLoopRunRequest {
+            run_id: "loop-done-1".to_owned(),
+            session_id: None,
+            mode: LoopMode::Explore,
+            status: Some(LoopStatus::Running),
+            max_steps: 4,
+            active_step_token_cap: 12_288,
+            static_prefix_sha256: "def456".to_owned(),
+            working_memory_json: r#"{"goal_anchor":"completed explore"}"#.to_owned(),
+            created_at_ms: Some(1_700_000_002_000),
+        })
+        .unwrap();
+        db.finish_loop_run(FinishLoopRunRequest {
+            run_id: "loop-done-1".to_owned(),
+            status: LoopStatus::Completed,
+            expected_version: None,
+            rot_score: Some(10),
+            avg_kv_hit_rate_bps: Some(7_500),
+            halt_reason: None,
+            hitl_item_id: None,
+            finished_at_ms: Some(1_700_000_003_000),
+        })
+        .unwrap();
+    }
+
+    // loop list --json
+    let list_out = rusty_ai()
+        .args(["loop", "list", "--db", db_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(list_out.status.success(), "{}", String::from_utf8_lossy(&list_out.stderr));
+    let listed: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+
+    // loop list --mode explore --status completed --json
+    let filt_out = rusty_ai()
+        .args([
+            "loop", "list", "--db", db_str, "--mode", "explore", "--status", "completed", "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(filt_out.status.success(), "{}", String::from_utf8_lossy(&filt_out.stderr));
+    let filtered: Value = serde_json::from_slice(&filt_out.stdout).unwrap();
+    assert_eq!(filtered.as_array().unwrap().len(), 1);
+    assert_eq!(filtered[0]["run_id"], "loop-done-1");
+
+    // loop status --json
+    let status_out = rusty_ai()
+        .args(["loop", "status", "--db", db_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(status_out.status.success(), "{}", String::from_utf8_lossy(&status_out.stderr));
+    let status_val: Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_val["total_runs"], 2);
+    assert_eq!(status_val["counts_by_status"]["paused_hitl"], 1);
+    assert_eq!(status_val["counts_by_status"]["completed"], 1);
+    assert_eq!(status_val["avg_kv_hit_rate_bps"], 7_500);
+    assert_eq!(status_val["avg_rot_score"], 10.0);
+
+    // loop inspect <paused_id> --json
+    let insp_out = rusty_ai()
+        .args(["loop", "inspect", "loop-paused-1", "--db", db_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(insp_out.status.success(), "{}", String::from_utf8_lossy(&insp_out.stderr));
+    let insp_val: Value = serde_json::from_slice(&insp_out.stdout).unwrap();
+    assert_eq!(insp_val["run"]["run_id"], "loop-paused-1");
+    assert_eq!(insp_val["working_memory"]["goal_anchor"], "verify cli resume");
+    assert_eq!(insp_val["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(insp_val["artifacts"].as_array().unwrap().len(), 1);
+
+    // loop resume <paused_id> --json
+    let res_out = rusty_ai()
+        .args(["loop", "resume", "loop-paused-1", "--db", db_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(res_out.status.success(), "{}", String::from_utf8_lossy(&res_out.stderr));
+    let res_val: Value = serde_json::from_slice(&res_out.stdout).unwrap();
+    assert_eq!(res_val["resumed"], true);
+    assert_eq!(res_val["previous_status"], "paused_hitl");
+    assert_eq!(res_val["run"]["status"], "running");
+    assert_eq!(res_val["run"]["version"], 2);
+
+    // Negative: inspect nonexistent exits non-zero.
+    let miss_out = rusty_ai()
+        .args(["loop", "inspect", "nonexistent", "--db", db_str])
+        .output()
+        .unwrap();
+    assert!(!miss_out.status.success(), "expected non-zero exit for missing run");
+    assert!(
+        String::from_utf8_lossy(&miss_out.stderr)
+            .to_ascii_lowercase()
+            .contains("not found")
+    );
+
+    // Negative: resume completed run exits non-zero with clear message.
+    let done_res = rusty_ai()
+        .args(["loop", "resume", "loop-done-1", "--db", db_str])
+        .output()
+        .unwrap();
+    assert!(!done_res.status.success(), "expected non-zero exit resuming completed run");
+    let done_err = String::from_utf8_lossy(&done_res.stderr).to_ascii_lowercase();
+    assert!(
+        done_err.contains("completed") || done_err.contains("non-resumable"),
+        "unexpected stderr: {done_err}"
+    );
+}

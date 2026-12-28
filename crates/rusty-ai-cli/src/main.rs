@@ -5,6 +5,7 @@ mod explore_cmd;
 mod heartbeat_cmd;
 mod hook;
 mod items_cmd;
+mod loop_cmd;
 mod memory_cmd;
 mod mind_cmd;
 mod outbox_cmd;
@@ -40,6 +41,8 @@ enum Commands {
     Hook(hook::HookArgs),
     /// Event-sourced HITL items tracker stored in state.db.
     Items(items_cmd::ItemsArgs),
+    /// List, inspect, check status of, and resume anti-rot loop runs in state.db.
+    Loop(loop_cmd::LoopArgs),
     /// Start supervised llama-server and/or loopback trace proxy.
     Start(runtime_cmd::StartArgs),
     /// Stop supervised runtime components cleanly and report reclaimed VRAM.
@@ -88,6 +91,7 @@ fn run() -> anyhow::Result<bool> {
         Commands::Release(args) => release_cmd::run(args),
         Commands::Hook(args) => hook::run(args),
         Commands::Items(args) => items_cmd::run(args).map(|()| true),
+        Commands::Loop(args) => loop_cmd::run(args).map(|()| true),
         Commands::Start(args) => runtime_cmd::run_start(args),
         Commands::Stop(args) => runtime_cmd::run_stop(args),
         Commands::Status(args) => runtime_cmd::run_status(args),

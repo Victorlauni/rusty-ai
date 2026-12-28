@@ -1,12 +1,15 @@
 use crate::catchup::{recover_and_claim, DEFAULT_GRACE_WINDOW_MS};
 use crate::error::ProactiveError;
+use crate::loop_engine::{compute_rot_score_0_100, compute_step_eval, strip_think_blocks, WorkingMemory};
+use rusty_ai_core::budget::estimate_tokens_fallback;
 use rusty_ai_core::identity::{
-    assemble_system_prompt, is_protected_identity_path, IdentityBundle, PromptMode,
+    assemble_split_prompt, is_protected_identity_path, IdentityBundle, PromptMode,
 };
 use rusty_ai_core::secrets::{redact_secret_like, scan_text_strict};
 use rusty_ai_core::text::fence_untrusted;
 use rusty_ai_db::{
-    AddItemRequest, CreateProactiveRunRequest, ItemQuestion, ItemStatus, LinkItemRequest,
+    AddItemRequest, CreateLoopRunRequest, CreateProactiveRunRequest, FinishLoopRunRequest,
+    InsertLoopStepRequest, ItemQuestion, ItemStatus, LinkItemRequest, LoopMode, LoopStatus,
     ProactiveRunState, SetItemRequest, StateDb, TraceDetail, TransitionProactiveRunRequest,
 };
 use rusty_ai_memory::{
@@ -25,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_PROXY_CHAT_URL: &str = "http://127.0.0.1:8081/v1/chat/completions";
 pub const DEFAULT_MODEL_ALIAS: &str = "Qwen3.5-9B-Q5_K_M";
 pub const DEFAULT_MAX_TRACES: usize = 50;
+pub const REFLECT_MAX_PROMPT_TOKENS: usize = 10_000;
 const MAX_TRACE_BYTES: usize = 1_500;
 const MAX_TOTAL_TRACES_BYTES: usize = 16 * 1024;
 const MS_PER_DAY: i64 = 86_400_000;
@@ -581,9 +585,14 @@ pub struct ReflectReport {
     pub quiet: bool,
 }
 
-fn format_bounded_traces(traces: &[TraceDetail]) -> String {
-    let mut blocks = Vec::new();
-    let mut used_bytes = 0usize;
+/// Format traces within an explicit token budget, deterministically dropping
+/// oldest traces first so the newest traces stay intact and `<<<...>>>` fences
+/// are never bisected. Returns `(formatted_block, kept_count, dropped_count)`.
+pub fn format_budgeted_traces_for_reflect(
+    traces: &[TraceDetail],
+    max_trace_tokens: usize,
+) -> (String, usize, usize) {
+    let mut fenced_items: Vec<String> = Vec::with_capacity(traces.len());
     for detail in traces {
         let t = &detail.trace;
         let tags: Vec<String> = detail
@@ -607,22 +616,34 @@ fn format_bounded_traces(traces: &[TraceDetail]) -> String {
         );
         let redacted = redact_secret_like(&raw_body).redacted_text;
         let fenced = fence_untrusted(&redacted, MAX_TRACE_BYTES);
-        if used_bytes + fenced.content.len() > MAX_TOTAL_TRACES_BYTES {
-            break;
-        }
-        used_bytes += fenced.content.len();
-        blocks.push(fenced.content);
+        fenced_items.push(fenced.content);
     }
-    if blocks.is_empty() {
-        "(no traces captured for this date)".to_owned()
+
+    let total = fenced_items.len();
+    let mut start = 0usize;
+    let mut joined = fenced_items[start..].join("\n\n");
+    while start < total && estimate_tokens_fallback(&joined) > max_trace_tokens {
+        start += 1;
+        joined = fenced_items[start..].join("\n\n");
+    }
+
+    let kept = total.saturating_sub(start);
+    let dropped = start;
+    if kept == 0 {
+        ("(no traces fit within token budget)".to_owned(), 0, dropped)
     } else {
-        blocks.join("\n\n")
+        (joined, kept, dropped)
     }
+}
+
+fn format_bounded_traces(traces: &[TraceDetail]) -> String {
+    format_budgeted_traces_for_reflect(traces, MAX_TOTAL_TRACES_BYTES.div_ceil(3)).0
 }
 
 fn build_reflect_messages(
     date: UtcDate,
     system_prompt: &str,
+    dynamic_step_context: &str,
     numbered_lines: &[NumberedLine],
     traces_block: &str,
 ) -> serde_json::Value {
@@ -638,8 +659,13 @@ fn build_reflect_messages(
         .collect::<Vec<_>>()
         .join("\n");
 
+    let dynamic_section = if dynamic_step_context.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", dynamic_step_context.trim())
+    };
     let user = format!(
-        "Target UTC date: {}\n\n=== MEMORY.md (post status-line migration) ===\n{}\n\n=== Captured Traces (untrusted fenced data) ===\n{}",
+        "{dynamic_section}Target UTC date: {}\n\n=== MEMORY.md (post status-line migration) ===\n{}\n\n=== Captured Traces (untrusted fenced data) ===\n{}",
         date.format(),
         memory_listing,
         traces_block
@@ -657,7 +683,8 @@ async fn call_tool_free_chat(
     api_key: Option<&str>,
     messages: serde_json::Value,
     timeout: Duration,
-) -> Result<String, ProactiveError> {
+    loop_run_id: Option<&str>,
+) -> Result<(String, Option<i64>, Option<i64>, Option<i64>, i64), ProactiveError> {
     let endpoint = normalize_chat_completions_url(proxy_url);
     let client = reqwest::Client::builder().timeout(timeout).build()?;
 
@@ -673,10 +700,17 @@ async fn call_tool_free_chat(
     if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
         req = req.bearer_auth(key.trim());
     }
+    if let Some(rid) = loop_run_id {
+        req = req
+            .header("x-rusty-ai-loop-run-id", rid)
+            .header("x-rusty-ai-step-index", "0");
+    }
 
+    let started = std::time::Instant::now();
     let resp = req.send().await?;
     let status = resp.status();
     let text = resp.text().await?;
+    let total_ms = started.elapsed().as_millis() as i64;
     if !status.is_success() {
         return Err(ProactiveError::Execution(format!(
             "reflection endpoint '{endpoint}' returned HTTP {status}: {}",
@@ -692,7 +726,24 @@ async fn call_tool_free_chat(
                 "reflection response missing choices[0].message.content".to_owned(),
             )
         })?;
-    Ok(content.to_owned())
+    let usage = parsed.get("usage");
+    let timings = parsed.get("timings");
+    let pt = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(serde_json::Value::as_i64);
+    let ct = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(serde_json::Value::as_i64);
+    let cached = usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(|d| d.get("cached_tokens"))
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            timings
+                .and_then(|t| t.get("cache_n"))
+                .and_then(serde_json::Value::as_i64)
+        });
+    Ok((content.to_owned(), pt, ct, cached, total_ms))
 }
 
 fn git_cmd(repo: &Path, args: &[&str]) -> Result<String, ProactiveError> {
@@ -821,16 +872,34 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
         Vec::new()
     };
     let traces_inspected = traces.len();
-    let traces_block = format_bounded_traces(&traces);
 
-    // Live mode tracks run state in proactive_runs, reusing a claimed pending slot if present.
+    let identity = IdentityBundle::load(&cfg.memory_dir);
+    let split = assemble_split_prompt(&identity, PromptMode::Reflect, &[]);
+    let system_prompt = split.static_system_prefix.clone();
+
+    // Compute exact remaining token budget for traces so system + dynamic context + MEMORY.md + traces <= 10,000 tokens.
+    let base_messages = build_reflect_messages(
+        cfg.date,
+        &system_prompt,
+        &split.dynamic_step_context,
+        &numbered,
+        "",
+    );
+    let base_tokens = estimate_tokens_fallback(&base_messages.to_string());
+    let trace_token_budget = REFLECT_MAX_PROMPT_TOKENS.saturating_sub(base_tokens);
+    let (traces_block, _kept_traces, dropped_traces) =
+        format_budgeted_traces_for_reflect(&traces, trace_token_budget);
+    let _ = format_bounded_traces;
+
+    // Live mode tracks run state in proactive_runs & loop_runs.
     let mut run_id: Option<i64> = None;
+    let mut loop_run_id: Option<String> = None;
     if !cfg.dry_run {
         let mut db = StateDb::open(&cfg.state_db)?;
         let now = now_ms();
         let decision = recover_and_claim(&mut db, "reflect", now, DEFAULT_GRACE_WINDOW_MS, Vec::new())?;
-        if let Some(claimed) = decision.claimed_run {
-            run_id = Some(claimed.id);
+        let rid = if let Some(claimed) = decision.claimed_run {
+            claimed.id
         } else {
             let created = db.create_proactive_run(CreateProactiveRunRequest {
                 job_name: "reflect".to_owned(),
@@ -839,35 +908,89 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
                 summary: Some(format!("reflect date={}", cfg.date.format())),
                 created_at_ms: Some(now),
             })?;
-            run_id = Some(created.id);
+            created.id
+        };
+        run_id = Some(rid);
+        let lrid = format!("reflect-{rid}");
+        let wm = WorkingMemory::new(&format!("reflect {}", cfg.date.format()));
+        if db
+            .create_loop_run(CreateLoopRunRequest {
+                run_id: lrid.clone(),
+                session_id: None,
+                mode: LoopMode::Reflect,
+                status: Some(LoopStatus::Running),
+                max_steps: 2,
+                active_step_token_cap: REFLECT_MAX_PROMPT_TOKENS as u32 as i64,
+                static_prefix_sha256: split.static_prefix_sha256.clone(),
+                working_memory_json: wm.to_json()?,
+                created_at_ms: Some(now),
+            })
+            .is_ok()
+        {
+            loop_run_id = Some(lrid);
         }
     }
 
-    let identity = IdentityBundle::load(&cfg.memory_dir);
-    let system_prompt = assemble_system_prompt(&identity, PromptMode::Reflect, &[]);
-    let messages = build_reflect_messages(cfg.date, &system_prompt, &numbered, &traces_block);
-    let raw_reply = match call_tool_free_chat(
+    let messages = build_reflect_messages(
+        cfg.date,
+        &system_prompt,
+        &split.dynamic_step_context,
+        &numbered,
+        &traces_block,
+    );
+    let est_prompt_tokens = estimate_tokens_fallback(&messages.to_string()) as i64;
+    let (raw_reply, actual_pt, actual_ct, actual_cached, total_ms) = match call_tool_free_chat(
         &cfg.proxy_url,
         &cfg.model,
         cfg.api_key.as_deref(),
         messages,
         cfg.http_timeout,
+        loop_run_id.as_deref(),
     )
     .await
     {
         Ok(r) => r,
         Err(err) => {
             mark_run_failed(&cfg.state_db, run_id, &err.to_string());
+            if let Some(ref lrid) = loop_run_id {
+                if let Ok(mut db) = StateDb::open(&cfg.state_db) {
+                    let _ = db.finish_loop_run(FinishLoopRunRequest {
+                        run_id: lrid.clone(),
+                        status: LoopStatus::Failed,
+                        expected_version: None,
+                        rot_score: Some(40),
+                        avg_kv_hit_rate_bps: None,
+                        halt_reason: Some(err.to_string()),
+                        hitl_item_id: None,
+                        finished_at_ms: Some(now_ms()),
+                    });
+                }
+            }
             return Err(err);
         }
     };
 
-    let json_text = strip_json_code_fence(&raw_reply);
+    let cleaned_reply = strip_think_blocks(&raw_reply);
+    let json_text = strip_json_code_fence(&cleaned_reply);
     let plan: ReflectPlan = match serde_json::from_str(json_text) {
         Ok(p) => p,
         Err(err) => {
             let msg = format!("reflection reply was not valid JSON plan: {err}");
             mark_run_failed(&cfg.state_db, run_id, &msg);
+            if let Some(ref lrid) = loop_run_id {
+                if let Ok(mut db) = StateDb::open(&cfg.state_db) {
+                    let _ = db.finish_loop_run(FinishLoopRunRequest {
+                        run_id: lrid.clone(),
+                        status: LoopStatus::Failed,
+                        expected_version: None,
+                        rot_score: Some(50),
+                        avg_kv_hit_rate_bps: None,
+                        halt_reason: Some(msg.clone()),
+                        hitl_item_id: None,
+                        finished_at_ms: Some(now_ms()),
+                    });
+                }
+            }
             return Err(ProactiveError::ReflectValidation(msg));
         }
     };
@@ -876,9 +999,81 @@ pub async fn run_reflect(cfg: ReflectConfig) -> Result<ReflectReport, ProactiveE
         Ok(v) => v,
         Err(err) => {
             mark_run_failed(&cfg.state_db, run_id, &err.to_string());
+            if let Some(ref lrid) = loop_run_id {
+                if let Ok(mut db) = StateDb::open(&cfg.state_db) {
+                    let _ = db.finish_loop_run(FinishLoopRunRequest {
+                        run_id: lrid.clone(),
+                        status: LoopStatus::Failed,
+                        expected_version: None,
+                        rot_score: Some(50),
+                        avg_kv_hit_rate_bps: None,
+                        halt_reason: Some(err.to_string()),
+                        hitl_item_id: None,
+                        finished_at_ms: Some(now_ms()),
+                    });
+                }
+            }
             return Err(err);
         }
     };
+
+    if let Some(ref lrid) = loop_run_id {
+        let step_eval = compute_step_eval(
+            actual_pt.or(Some(est_prompt_tokens)),
+            actual_ct,
+            actual_cached,
+            REFLECT_MAX_PROMPT_TOKENS as u32,
+            true,
+            None,
+            Some(total_ms),
+            None,
+            usize::from(dropped_traces > 0),
+            0,
+            0.0,
+            1.0,
+            true,
+        );
+        let rot = compute_rot_score_0_100(std::slice::from_ref(&step_eval), false, 0);
+        if let Ok(mut db) = StateDb::open(&cfg.state_db) {
+            let _ = db.insert_loop_step(InsertLoopStepRequest {
+                run_id: lrid.clone(),
+                step_index: 0,
+                stage: "observe".to_owned(),
+                action_sig: Some("reflect:plan".to_owned()),
+                outcome: "ok".to_owned(),
+                trace_id: None,
+                prompt_tokens: step_eval.prompt_tokens,
+                completion_tokens: step_eval.completion_tokens,
+                cached_tokens: step_eval.cached_tokens,
+                kv_hit_rate_bps: step_eval.kv_hit_rate_bps,
+                prefix_stable: step_eval.prefix_stable,
+                context_fill_bps: step_eval.context_fill_bps,
+                ttft_ms: step_eval.ttft_ms,
+                total_ms: step_eval.total_ms,
+                free_vram_mib: None,
+                spillover_count: step_eval.spillover_count,
+                truncated_bytes: 0,
+                repetition_bps: step_eval.repetition_bps,
+                goal_retention_bps: step_eval.goal_retention_bps,
+                grounding_ok: true,
+                digest_text: Some(format!(
+                    "dropped_traces={dropped_traces} ops={}",
+                    validated.ops.len()
+                )),
+                created_at_ms: Some(now_ms()),
+            });
+            let _ = db.finish_loop_run(FinishLoopRunRequest {
+                run_id: lrid.clone(),
+                status: LoopStatus::Completed,
+                expected_version: None,
+                rot_score: Some(rot),
+                avg_kv_hit_rate_bps: step_eval.kv_hit_rate_bps,
+                halt_reason: None,
+                hitl_item_id: None,
+                finished_at_ms: Some(now_ms()),
+            });
+        }
+    }
 
     let date_str = cfg.date.format();
     let ym = cfg.date.year_month();
@@ -1348,5 +1543,198 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("line loss cap"));
+    }
+
+    #[tokio::test]
+    async fn reflect_budgeted_traces_trims_oldest_and_persists_loop_telemetry() {
+        use axum::{routing::post, Json, Router};
+        use rusty_ai_db::{InsertTraceRequest, ListLoopRunsFilter};
+        use serde_json::{json, Value};
+        use std::sync::{Arc, Mutex};
+        use tempfile::TempDir;
+        use tokio::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+        let mem_dir = tmp.path().join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&mem_dir)
+            .args(["init", "-b", "main"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&mem_dir)
+            .args(["config", "user.name", "Test"])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&mem_dir)
+            .args(["config", "user.email", "test@example.invalid"])
+            .output()
+            .unwrap();
+        fs::write(mem_dir.join("SOUL.md"), "# SOUL\nStay grounded.\n").unwrap();
+        fs::write(mem_dir.join("VALUES.md"), "# VALUES\nBe honest.\n").unwrap();
+        let mem_content = "\
+# MEMORY
+- Rule: Keep LLM in VRAM.
+- 2026-12-01 Note alpha.
+- 2026-12-01 Note beta.
+- 2026-12-01 Note gamma.
+- 2026-12-01 Note delta.
+";
+        fs::write(mem_dir.join("MEMORY.md"), mem_content).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&mem_dir)
+            .args(["add", "."])
+            .output()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&mem_dir)
+            .args(["commit", "-m", "seed"])
+            .output()
+            .unwrap();
+
+        let db_path = tmp.path().join("state.db");
+        let date = parse_utc_date("2026-12-26").unwrap();
+        let (day_start, _) = date.day_range_ms();
+        {
+            let mut db = StateDb::open(&db_path).unwrap();
+            // Insert 30 large traces totaling well over 10,000 tokens.
+            for idx in 0..30usize {
+                let marker = format!("TRACE-MARKER-{idx:02}");
+                let body = format!("{marker} {}", "x".repeat(1_300));
+                let _ = db
+                    .insert_trace(InsertTraceRequest {
+                        created_at_ms: Some(day_start + (idx as i64) * 1_000),
+                        session_id: Some("sess-reflect".to_owned()),
+                        source: "proxy".to_owned(),
+                        model: Some(DEFAULT_MODEL_ALIAS.to_owned()),
+                        endpoint: Some("http://127.0.0.1:8081/v1/chat/completions".to_owned()),
+                        request_json: Some(
+                            json!({"messages": [{"role": "user", "content": body}]}).to_string(),
+                        ),
+                        response_text: Some(marker),
+                        tool_calls_json: None,
+                        prompt_tokens: Some(400),
+                        completion_tokens: Some(50),
+                        ttft_ms: Some(5),
+                        total_ms: Some(15),
+                        free_vram_mib: Some(4_096),
+                        truncated: false,
+                        status: "ok".to_owned(),
+                        error_text: None,
+                        loop_run_id: None,
+                        step_index: None,
+                        cached_tokens: None,
+                        prompt_ms: None,
+                        predicted_ms: None,
+                    })
+                    .unwrap();
+            }
+            let traces = db.list_traces_in_range(day_start, day_start + MS_PER_DAY, 50).unwrap();
+            let (block, kept, dropped) = format_budgeted_traces_for_reflect(&traces, 2_000);
+            assert!(dropped > 0, "expected oldest traces dropped");
+            assert!(kept > 0, "expected newest traces kept");
+            assert!(!block.contains("TRACE-MARKER-00"), "oldest trace should be dropped");
+            assert!(block.contains("TRACE-MARKER-29"), "newest trace should be retained");
+            assert_eq!(
+                block.matches("<<<").count(),
+                block.matches(">>>").count(),
+                "<<<...>>> fences must stay balanced"
+            );
+        }
+
+        // Mock proxy verifies prompt stays <= 10,000 tokens and returns a valid L<n>#<4-hex> plan.
+        let retire_ref = ref_for(mem_content, 3);
+        let seen_prompt_tokens = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let seen_hdr = Arc::new(Mutex::new(Option::<String>::None));
+        let tokens_c = Arc::clone(&seen_prompt_tokens);
+        let hdr_c = Arc::clone(&seen_hdr);
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                let tokens = Arc::clone(&tokens_c);
+                let hdr = Arc::clone(&hdr_c);
+                let rref = retire_ref.clone();
+                async move {
+                    tokens
+                        .lock()
+                        .unwrap()
+                        .push(estimate_tokens_fallback(&body["messages"].to_string()));
+                    *hdr.lock().unwrap() = headers
+                        .get("x-rusty-ai-loop-run-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let reply = json!({
+                        "summary": "Trimmed reflect test",
+                        "ops": [{ "op": "retire", "target": rref, "reason": "stale" }]
+                    })
+                    .to_string();
+                    Json(json!({
+                        "id": "ref-0",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": reply } }],
+                        "usage": { "prompt_tokens": 6_500, "completion_tokens": 45 },
+                        "timings": { "cache_n": 3_250 }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let report = run_reflect(ReflectConfig {
+            memory_dir: mem_dir,
+            state_db: db_path.clone(),
+            proxy_url: format!("http://{addr}/v1/chat/completions"),
+            model: DEFAULT_MODEL_ALIAS.to_owned(),
+            api_key: None,
+            date,
+            dry_run: false,
+            max_traces: 50,
+            http_timeout: Duration::from_secs(10),
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert!(!report.dry_run);
+        assert_eq!(report.validated_ops, 1);
+        let observed_tokens = seen_prompt_tokens.lock().unwrap();
+        assert_eq!(observed_tokens.len(), 1);
+        assert!(
+            observed_tokens[0] <= REFLECT_MAX_PROMPT_TOKENS,
+            "reflect prompt exceeded 10k cap: {} > {}",
+            observed_tokens[0],
+            REFLECT_MAX_PROMPT_TOKENS
+        );
+        assert!(
+            seen_hdr.lock().unwrap().as_deref().unwrap_or("").starts_with("reflect-")
+        );
+
+        let db = StateDb::open(&db_path).unwrap();
+        let runs = db
+            .list_loop_runs(ListLoopRunsFilter {
+                status: None,
+                session_id: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].mode, LoopMode::Reflect);
+        assert_eq!(runs[0].status, LoopStatus::Completed);
+        assert!(runs[0].rot_score.is_some());
+        let steps = db.list_loop_steps(&runs[0].run_id, None).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].stage, "observe");
+        assert_eq!(steps[0].spillover_count, 1);
     }
 }

@@ -12,7 +12,10 @@ use crate::precheck::{run_precheck, PrecheckOutcome, DEFAULT_PRECHECK_TIMEOUT};
 use crate::reflect::DEFAULT_MODEL_ALIAS;
 use crate::sandbox_fetch::DEFAULT_FETCH_TIMEOUT;
 use rusty_ai_core::secrets::redact_secret_like;
-use rusty_ai_db::{LiveSlotClaim, ProactiveRunState, StateDb, TransitionProactiveRunRequest, DEFAULT_STALE_DISPATCH_MS};
+use rusty_ai_db::{
+    CreateLoopRunRequest, FinishLoopRunRequest, LiveSlotClaim, LoopMode, LoopStatus,
+    ProactiveRunState, StateDb, TransitionProactiveRunRequest, DEFAULT_STALE_DISPATCH_MS,
+};
 use rusty_ai_memory::EmbedderSelection;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -105,6 +108,29 @@ pub struct HeartbeatReport {
     pub warnings: Vec<String>,
 }
 
+fn finish_heartbeat_loop(
+    state_db: &Path,
+    loop_run_id: Option<&str>,
+    status: LoopStatus,
+    halt_reason: Option<String>,
+) {
+    let Some(rid) = loop_run_id else {
+        return;
+    };
+    if let Ok(mut db) = StateDb::open(state_db) {
+        let _ = db.finish_loop_run(FinishLoopRunRequest {
+            run_id: rid.to_owned(),
+            status,
+            expected_version: None,
+            rot_score: None,
+            avg_kv_hit_rate_bps: None,
+            halt_reason: halt_reason.map(|s| redact_secret_like(&s).redacted_text),
+            hitl_item_id: None,
+            finished_at_ms: Some(now_ms()),
+        });
+    }
+}
+
 fn finish_heartbeat_run(
     state_db: &Path,
     run_id: Option<i64>,
@@ -138,6 +164,7 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
     let now = opts.now_ms.unwrap_or_else(now_ms);
     let mut warnings = Vec::new();
     let mut run_id: Option<i64> = None;
+    let mut loop_run_id: Option<String> = None;
 
     if !opts.dry_run {
         let mut db = StateDb::open(&opts.state_db)?;
@@ -176,6 +203,25 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
                         stranded_stale_ids
                     ));
                 }
+                let lrid = format!("heartbeat-{}", run.id);
+                let init_wm = serde_json::json!({
+                    "goal_anchor": "autonomous heartbeat pulse",
+                    "explore": opts.explore,
+                    "proactive_run_id": run.id,
+                })
+                .to_string();
+                let _ = db.create_loop_run(CreateLoopRunRequest {
+                    run_id: lrid.clone(),
+                    session_id: None,
+                    mode: LoopMode::Heartbeat,
+                    status: Some(LoopStatus::Running),
+                    max_steps: 2,
+                    active_step_token_cap: 12_288,
+                    static_prefix_sha256: "heartbeat-precheck".to_owned(),
+                    working_memory_json: init_wm,
+                    created_at_ms: Some(now),
+                });
+                loop_run_id = Some(lrid);
                 run_id = Some(run.id);
             }
         }
@@ -195,6 +241,12 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
                     err.to_string(),
                     false,
                 );
+                finish_heartbeat_loop(
+                    &opts.state_db,
+                    loop_run_id.as_deref(),
+                    LoopStatus::Failed,
+                    Some(err.to_string()),
+                );
                 return Err(err);
             }
         };
@@ -212,8 +264,14 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
                 run_id,
                 ProactiveRunState::SkippedPrecheck,
                 outcome.exit_code,
-                msg,
+                msg.clone(),
                 true,
+            );
+            finish_heartbeat_loop(
+                &opts.state_db,
+                loop_run_id.as_deref(),
+                LoopStatus::SkippedPrecheck,
+                Some(msg),
             );
             return Ok(HeartbeatReport {
                 status: "skipped_precheck".to_owned(),
@@ -270,6 +328,12 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
                     format!("explore step failed: {err}"),
                     false,
                 );
+                finish_heartbeat_loop(
+                    &opts.state_db,
+                    loop_run_id.as_deref(),
+                    LoopStatus::Failed,
+                    Some(format!("explore step failed: {err}")),
+                );
                 return Err(err);
             }
         }
@@ -307,6 +371,12 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
                 precheck_exit,
                 format!("initiative step failed: {err}"),
                 false,
+            );
+            finish_heartbeat_loop(
+                &opts.state_db,
+                loop_run_id.as_deref(),
+                LoopStatus::Failed,
+                Some(format!("initiative step failed: {err}")),
             );
             return Err(err);
         }
@@ -368,13 +438,31 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
         ),
     };
 
+    let loop_status = match &init_report.outcome {
+        InitiativeOutcome::Suppressed { .. } | InitiativeOutcome::BelowThreshold { .. } => {
+            LoopStatus::SkippedPrecheck
+        }
+        InitiativeOutcome::Queued { .. }
+        | InitiativeOutcome::ModelQuiet { .. }
+        | InitiativeOutcome::DryRunReady { .. } => LoopStatus::Completed,
+    };
     finish_heartbeat_run(
         &opts.state_db,
         run_id,
         ProactiveRunState::Completed,
         precheck_exit,
-        summary,
+        summary.clone(),
         quiet,
+    );
+    finish_heartbeat_loop(
+        &opts.state_db,
+        loop_run_id.as_deref(),
+        loop_status,
+        if loop_status == LoopStatus::SkippedPrecheck {
+            Some(summary)
+        } else {
+            None
+        },
     );
 
     Ok(HeartbeatReport {
@@ -388,4 +476,149 @@ pub async fn run(opts: HeartbeatOptions) -> Result<HeartbeatReport, ProactiveErr
         initiative: Some(init_report),
         warnings,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{routing::post, Json, Router};
+    use rusty_ai_db::ListLoopRunsFilter;
+    use std::fs;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    use tempfile::TempDir;
+    use tokio::net::TcpListener;
+
+    fn seed_memory(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("SOUL.md"), "# SOUL\nStay helpful.\n").unwrap();
+        fs::write(dir.join("VALUES.md"), "# VALUES\nBe honest.\n").unwrap();
+        fs::write(dir.join("BELIEFS.md"), "# BELIEFS\n").unwrap();
+        fs::write(dir.join("MEMORY.md"), "# MEMORY\n").unwrap();
+        fs::write(
+            dir.join("mind-state.json"),
+            r#"{
+  "schema_version": 1,
+  "name": "Rusty",
+  "mood": "steady",
+  "energy": "high",
+  "active_obsessions": [],
+  "running_jokes": [],
+  "recent_callbacks": [],
+  "curiosity_domains": ["ai_tech"],
+  "proactive_rhythm": "chatty_friend",
+  "last_ping_at": null,
+  "updated_at": "2026-12-26T00:00:00Z"
+}"#,
+        )
+        .unwrap();
+    }
+
+    async fn mock_llm() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let c = Arc::clone(&calls_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "id": "hb-unexpected",
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "NO_REPLY" } }]
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/v1"), calls, handle)
+    }
+
+    #[tokio::test]
+    async fn heartbeat_precheck_failure_records_skipped_precheck_with_zero_llm_calls() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let mem = tmp.path().join("memory");
+        seed_memory(&mem);
+        let db_path = tmp.path().join("state.db");
+        let (endpoint, calls, server) = mock_llm().await;
+
+        // Allowlisted read-only command that fails cleanly in a non-git directory.
+        let report = run(HeartbeatOptions {
+            workspace_root: ws,
+            memory_dir: mem,
+            state_db: db_path.clone(),
+            memory_index_db: tmp.path().join("index.db"),
+            precheck: Some("git status --short".to_owned()),
+            endpoint,
+            ..HeartbeatOptions::default()
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(report.status, "skipped_precheck");
+        assert!(report.skipped_precheck);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let db = StateDb::open(&db_path).unwrap();
+        let runs = db
+            .list_loop_runs(ListLoopRunsFilter {
+                status: None,
+                session_id: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].mode, LoopMode::Heartbeat);
+        assert_eq!(runs[0].status, LoopStatus::SkippedPrecheck);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_initiative_suppressed_records_skipped_precheck_with_zero_llm_calls() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let mem = tmp.path().join("memory");
+        seed_memory(&mem);
+        let db_path = tmp.path().join("state.db");
+        let (endpoint, calls, server) = mock_llm().await;
+
+        // 03:00 local time falls inside default quiet hours -> initiative suppressed.
+        let report = run(HeartbeatOptions {
+            workspace_root: ws,
+            memory_dir: mem,
+            state_db: db_path.clone(),
+            memory_index_db: tmp.path().join("index.db"),
+            no_web: true,
+            endpoint,
+            now_local_hm: Some((3, 0)),
+            ..HeartbeatOptions::default()
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(report.status, "quiet");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        let db = StateDb::open(&db_path).unwrap();
+        let runs = db
+            .list_loop_runs(ListLoopRunsFilter {
+                status: None,
+                session_id: None,
+                limit: 10,
+            })
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].mode, LoopMode::Heartbeat);
+        assert_eq!(runs[0].status, LoopStatus::SkippedPrecheck);
+    }
 }
