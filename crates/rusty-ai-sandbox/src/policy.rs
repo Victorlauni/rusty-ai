@@ -321,29 +321,47 @@ pub fn validate_allow_host(raw: &str) -> Result<String, SandboxError> {
 }
 
 fn is_secret_like_env_key(upper: &str) -> bool {
-    const MARKERS: [&str; 20] = [
+    // Unambiguous markers matched anywhere in the key (catches concatenated
+    // forms like PGPASSWORD, MYTOKEN, APISECRET, CLIENTSECRET, PRIVATEKEY).
+    const SUBSTRING_MARKERS: [&str; 25] = [
         "SECRET",
         "TOKEN",
-        "API_KEY",
-        "APIKEY",
-        "ACCESS_KEY",
-        "ACCESS_KEY_ID",
-        "PRIVATE_KEY",
         "PASSWORD",
         "PASSWD",
         "PASSPHRASE",
+        "PGPASS",
         "CREDENTIAL",
-        "CREDENTIALS",
-        "AUTH",
+        "API_KEY",
+        "APIKEY",
+        "ACCESS_KEY",
+        "ACCESSKEY",
+        "PRIVATE_KEY",
+        "PRIVATEKEY",
         "AUTH_KEY",
+        "AUTHKEY",
         "SIGNING_KEY",
+        "SIGNINGKEY",
         "ENCRYPTION_KEY",
+        "ENCRYPTIONKEY",
         "MASTER_KEY",
+        "MASTERKEY",
         "SESSION_KEY",
-        "SESSION_TOKEN",
+        "SESSIONKEY",
         "CONNECTION_STRING",
+        "CONNSTRING",
     ];
-    MARKERS.iter().any(|m| {
+    if SUBSTRING_MARKERS.iter().any(|m| upper.contains(m))
+        || upper.contains("OAUTH")
+        || upper.ends_with("PWD")
+    {
+        return true;
+    }
+    // Shorter/ambiguous markers matched on underscore boundaries so benign keys
+    // such as AUTHOR_NAME, BYPASS_CACHE, or PASSIVE_MODE are not rejected.
+    const BOUNDARY_MARKERS: [&str; 8] = [
+        "AUTH", "PWD", "PASS", "COOKIE", "BEARER", "JWT", "CONN_STR", "DSN",
+    ];
+    BOUNDARY_MARKERS.iter().any(|m| {
         upper == *m
             || upper.ends_with(&format!("_{m}"))
             || upper.starts_with(&format!("{m}_"))
@@ -579,10 +597,7 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
     // Refuse any path inside sensitive credential/runtime directories on all platforms.
     for seg in cmp.split('/') {
         let seg_lower = fold_name_for_policy(seg);
-        if matches!(
-            seg_lower.as_str(),
-            ".git" | ".ssh" | ".orca" | ".gnupg" | ".aws" | ".kube" | ".docker"
-        ) {
+        if matches!(seg_lower.as_str(), ".git" | ".orca") || is_credential_dir_folded(&seg_lower) {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
                 reason: format!("mounting sensitive directory '{seg}' is forbidden"),
@@ -724,8 +739,8 @@ fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTre
             continue;
         };
         let ft = meta.file_type();
-        // Never follow symlinks so we cannot escape `workdir`.
-        if ft.is_symlink() {
+        // Never follow symlinks or Windows reparse points so we cannot escape `workdir`.
+        if crate::tar_stage::is_symlink_or_reparse_point(&meta) {
             continue;
         }
         let folded = fold_name_for_policy(&name);
@@ -820,6 +835,12 @@ mod tests {
     fn validates_env_allowlist_and_blocks_secrets() {
         let mut ok = BTreeMap::new();
         ok.insert("MY_APP_MODE".to_owned(), "test".to_owned());
+        ok.insert("AUTHOR_NAME".to_owned(), "alice".to_owned());
+        ok.insert("BYPASS_CACHE".to_owned(), "1".to_owned());
+        ok.insert(
+            "DATABASE_URL".to_owned(),
+            "postgres://localhost:5432/mydb".to_owned(),
+        );
         assert!(validate_env_allowlist(&ok).is_ok());
 
         for bad_key in [
@@ -866,10 +887,19 @@ mod tests {
             "REQUESTS_CA_BUNDLE",
             "CURL_CA_BUNDLE",
             "MY_SECRET",
+            "APISECRET",
             "GITHUB_TOKEN",
+            "MYTOKEN",
+            "AUTHTOKEN",
             "API_KEY",
             "DB_PASSWORD",
+            "PGPASSWORD",
+            "MYSQL_PWD",
+            "DBPWD",
+            "DB_PASS",
+            "PGPASSFILE",
             "PRIVATE_KEY_DATA",
+            "PRIVATEKEY",
             "AWS_ACCESS_KEY_ID",
             "AWS_ACCESS_KEY",
             "ACCESS_KEY_ID",
@@ -878,6 +908,10 @@ mod tests {
             "SIGNING_KEY",
             "DB_PASSPHRASE",
             "CONNECTION_STRING",
+            "REDIS_CONN_STR",
+            "SENTRY_DSN",
+            "SESSION_COOKIE",
+            "JWT_AUDIENCE",
         ] {
             let mut m = BTreeMap::new();
             m.insert(bad_key.to_owned(), "val".to_owned());
@@ -902,6 +936,22 @@ mod tests {
             validate_env_allowlist(&kv_secret),
             Err(SandboxError::SecretInEnv { .. })
         ));
+
+        let mut url_secret = BTreeMap::new();
+        let fake_pg = ["postgres://", "user", ":", "pass", "@host/db"].concat();
+        url_secret.insert("DATABASE_URL".to_owned(), fake_pg);
+        assert!(matches!(
+            validate_env_allowlist(&url_secret),
+            Err(SandboxError::SecretInEnv { .. })
+        ));
+
+        let mut redis_secret = BTreeMap::new();
+        let fake_redis = ["redis://", ":", "s3cr3t", "@127.0.0.1:6379/0"].concat();
+        redis_secret.insert("CACHE_URL".to_owned(), fake_redis);
+        assert!(matches!(
+            validate_env_allowlist(&redis_secret),
+            Err(SandboxError::SecretInEnv { .. })
+        ));
     }
 
     #[test]
@@ -923,7 +973,18 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         assert!(validate_workdir(tmp.path()).is_ok());
         for sensitive in [
-            ".git", ".ssh", ".orca", ".gnupg", ".aws", ".kube", ".docker",
+            ".git",
+            ".ssh",
+            ".orca",
+            ".gnupg",
+            ".aws",
+            ".kube",
+            ".docker",
+            ".azure",
+            ".AZURE",
+            ".password-store",
+            ".azure/cliextensions",
+            ".password-store/work",
         ] {
             let dir = tmp.path().join(sensitive);
             fs::create_dir_all(&dir).unwrap();

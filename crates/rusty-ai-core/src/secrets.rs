@@ -86,6 +86,15 @@ fn secret_rules() -> &'static [SecretRule] {
                 filter_placeholders: false,
             },
             SecretRule {
+                id: "url_credentials",
+                regex: Regex::new(
+                    r#"(?i)\b[A-Za-z][A-Za-z0-9+.-]{1,20}://[^/\s:@"'<>?#]*:([^/\s@"'<>?#]+)@[A-Za-z0-9._\-\[\]:]+"#,
+                )
+                .unwrap(),
+                secret_group: 1,
+                filter_placeholders: false,
+            },
+            SecretRule {
                 id: "generic_high_signal_secret",
                 regex: Regex::new(
                     r#"(?i)\b[A-Za-z0-9_-]*(?:aws_(?:secret_)?access_key(?:_id)?|access[_-]?key(?:_id)?|api[_-]?key|api_?key|secret[_-]?key|(?:access|auth|refresh|session|private|bearer)[_-]?token|client[_-]?secret|credential(?:s)?|signing[_-]?key|encryption[_-]?key)\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{20,})["']?"#,
@@ -462,5 +471,59 @@ mod tests {
             red.redacted_text,
             "before\n[REDACTED:private_key_block]\nmiddle\n[REDACTED:private_key_block]\nafter"
         );
+    }
+
+    #[test]
+    fn detects_and_redacts_url_credentials_without_false_positives() {
+        let pg = ["postgres://", "user", ":", "pass", "@host/db"].concat();
+        let redis = ["redis://", ":", "mysecret99", "@127.0.0.1:6379/0"].concat();
+        let https = [
+            "https://",
+            "alice",
+            ":",
+            "tok12345secret",
+            "@github.com/org/repo.git",
+        ]
+        .concat();
+        let mongo = [
+            "mongodb+srv://",
+            "admin",
+            ":",
+            "s3cr3t!",
+            "@cluster0.example.net/app",
+        ]
+        .concat();
+
+        for sample in [&pg, &redis, &https, &mongo] {
+            let findings = scan_text_strict(sample);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected 1 finding for {sample:?}, got {findings:?}"
+            );
+            assert_eq!(findings[0].rule_id, "url_credentials");
+        }
+
+        let red = redact_secret_like(&format!("DATABASE_URL={pg}"));
+        assert_eq!(red.redaction_count, 1);
+        assert_eq!(
+            red.redacted_text,
+            "DATABASE_URL=postgres://user:[REDACTED:url_credentials]@host/db"
+        );
+
+        for safe in [
+            "postgres://localhost:5432/mydb",
+            "https://example.com:8080/users/a@b.com",
+            "https://example.com:8080?email=a@b.com",
+            "https://example.com:8080#a@b.com",
+            "ssh://git@github.com/org/repo.git",
+            "mailto:user@example.com",
+        ] {
+            let findings = scan_text_strict(safe);
+            assert!(
+                findings.is_empty(),
+                "unexpected finding for safe URL {safe:?}: {findings:?}"
+            );
+        }
     }
 }

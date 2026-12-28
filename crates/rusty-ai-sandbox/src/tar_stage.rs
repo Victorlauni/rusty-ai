@@ -141,19 +141,47 @@ impl PackMode {
 }
 
 /// Packs vetted regular files and directories from `workdir` into a POSIX ustar
-/// tar stream, excluding symlinks, `.git`, `target`, `node_modules`, credential
-/// stores/files, and all Unicode-folded danger filenames (`.env`, `.env.*`,
-/// `SOUL.md`, `VALUES.md`, keys/certs). Enforces `MAX_STAGE_BYTES`,
+/// tar stream, excluding symlinks, Windows reparse points (junctions/mount
+/// points), `.git`, `target`, `node_modules`, credential stores/files, and all
+/// Unicode-folded danger filenames (`.env`, `.env.*`, `SOUL.md`, `VALUES.md`,
+/// keys/certs). Rejects Windows/NTFS alias and reserved device path components
+/// (`.env.`, `.env `, `GIT~1`, `CON`, `:`). Enforces `MAX_STAGE_BYTES`,
 /// `MAX_STAGE_FILES`, and `MAX_TAR_BYTES`.
 pub fn pack_workdir_to_tar(workdir: &Path) -> Result<Vec<u8>, SandboxError> {
     pack_workdir_with_mode(workdir, PackMode::Stage)
 }
 
 /// Packs the staged workdir for sync-back. Unlike `pack_workdir_to_tar`, this
-/// REJECTS (does not silently skip) dangerous/excluded entries, symlinks, and
-/// non-regular files so dangerous names are refused before any host write.
+/// REJECTS (does not silently skip) dangerous/excluded entries, symlinks,
+/// Windows reparse points, and non-regular files so dangerous names are refused
+/// before any host write.
 pub fn pack_sync_back_tar(workdir: &Path) -> Result<Vec<u8>, SandboxError> {
     pack_workdir_with_mode(workdir, PackMode::SyncBack)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_windows_reparse_point_attr(file_attributes: u32) -> bool {
+    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Returns `true` if `meta` (obtained via `symlink_metadata`) represents a
+/// symbolic link or any Windows NTFS reparse point (directory junctions,
+/// volume mount points, app execution aliases, etc.).
+pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if is_windows_reparse_point_attr(meta.file_attributes()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn pack_workdir_with_mode(workdir: &Path, mode: PackMode) -> Result<Vec<u8>, SandboxError> {
@@ -221,15 +249,19 @@ fn pack_dir_recursive(
         } else {
             format!("{rel_prefix}/{name}")
         };
-        // Never follow or include symlinks.
-        if ft.is_symlink() {
+        // Never follow or include symlinks or Windows reparse points (junctions, mount points).
+        if is_symlink_or_reparse_point(&meta) {
             if mode.rejects_dangerous() {
                 return Err(SandboxError::StagingError(format!(
-                    "refusing to sync back symlink '{rel}'"
+                    "refusing to sync back symlink or reparse point '{rel}'"
                 )));
             }
             continue;
         }
+        // Reject Windows/NTFS alias, reserved device, ADS, and control-char
+        // path components in BOTH Stage and SyncBack modes so `.env.`, `.env `,
+        // `.git.`, `GIT~1`, or `CON` can never alias protected entries on Windows.
+        validate_windows_alias_and_device_component(name, &rel)?;
         if ft.is_dir() {
             if is_staging_excluded_dir(name) || is_danger_filename(name) {
                 if mode.rejects_dangerous() {
@@ -332,7 +364,10 @@ fn is_windows_8_3_alias_component(seg: &str) -> bool {
         && tail.bytes().all(|b| b.is_ascii_digit())
 }
 
-fn validate_sync_component(seg: &str, raw: &str) -> Result<(), SandboxError> {
+/// Rejects path components that are unsafe on Windows/NTFS (ADS `:`, control
+/// characters, trailing dot/space normalization aliases, reserved DOS device
+/// names, and 8.3 short-name aliases). Applied in both Stage and SyncBack modes.
+fn validate_windows_alias_and_device_component(seg: &str, raw: &str) -> Result<(), SandboxError> {
     if seg.is_empty() || seg == "." || seg == ".." || seg.contains(':') {
         return Err(SandboxError::StagingError(format!(
             "unsafe tar path component '{seg}' in '{raw}'"
@@ -344,7 +379,7 @@ fn validate_sync_component(seg: &str, raw: &str) -> Result<(), SandboxError> {
         )));
     }
     // NTFS silently strips trailing dots/spaces, so `.git.`/`.env ` would alias
-    // the protected host entries on sync-back.
+    // the protected host entries on staging or sync-back.
     if seg.ends_with('.') || seg.ends_with(' ') {
         return Err(SandboxError::StagingError(format!(
             "refusing NTFS-aliasing component ending in dot/space '{seg}' in '{raw}'"
@@ -360,6 +395,11 @@ fn validate_sync_component(seg: &str, raw: &str) -> Result<(), SandboxError> {
             "refusing Windows 8.3 short-name alias '{seg}' in '{raw}'"
         )));
     }
+    Ok(())
+}
+
+fn validate_sync_component(seg: &str, raw: &str) -> Result<(), SandboxError> {
+    validate_windows_alias_and_device_component(seg, raw)?;
     if is_danger_filename(seg) || is_staging_excluded_dir(seg) {
         return Err(SandboxError::StagingError(format!(
             "refusing to sync back protected/excluded entry '{seg}' in '{raw}'"
@@ -389,20 +429,25 @@ fn validate_sync_rel_path(raw: &str) -> Result<Option<Vec<String>>, SandboxError
     Ok(Some(parts))
 }
 
-/// Creates `parts` under `root` one component at a time, refusing symlinks and
-/// non-directory components at every existing intermediate path.
+/// Creates `parts` under `workdir_canon` one component at a time, refusing
+/// symlinks, Windows reparse points (junctions/mount points), and non-directory
+/// components, and verifying canonical containment inside `workdir_canon`
+/// before any `create_dir` or descent.
 fn ensure_dir_components_no_symlinks(
-    root: &Path,
+    workdir_canon: &Path,
     parts: &[String],
 ) -> Result<std::path::PathBuf, SandboxError> {
-    let mut current = root.to_path_buf();
+    let mut current = workdir_canon.to_path_buf();
     for part in parts {
+        // Verify parent canonical containment BEFORE descending or creating
+        // any child directory (defense in depth against junctions/mount points).
+        verify_canonical_sync_target(workdir_canon, &current)?;
         current.push(part);
         match fs::symlink_metadata(&current) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() {
+                if is_symlink_or_reparse_point(&meta) {
                     return Err(SandboxError::StagingError(format!(
-                        "refusing to traverse symlink '{}'",
+                        "refusing to traverse symlink or reparse point '{}'",
                         current.display()
                     )));
                 }
@@ -412,9 +457,11 @@ fn ensure_dir_components_no_symlinks(
                         current.display()
                     )));
                 }
+                verify_canonical_sync_target(workdir_canon, &current)?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 fs::create_dir(&current)?;
+                verify_canonical_sync_target(workdir_canon, &current)?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -577,9 +624,9 @@ pub fn unpack_safe_tar_to_workdir(tar_bytes: &[u8], workdir: &Path) -> Result<()
         verify_canonical_sync_target(&workdir_canon, &parent)?;
         let dest = parent.join(file_name);
         if let Ok(meta) = fs::symlink_metadata(&dest) {
-            if meta.file_type().is_symlink() {
+            if is_symlink_or_reparse_point(&meta) {
                 return Err(SandboxError::StagingError(format!(
-                    "refusing to overwrite symlink '{}'",
+                    "refusing to overwrite symlink or reparse point '{}'",
                     dest.display()
                 )));
             }
@@ -827,5 +874,146 @@ mod tests {
                 .contains("sync-back tar exceeds maximum size"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn windows_reparse_point_attr_helper_detects_reparse_flag() {
+        assert!(!is_windows_reparse_point_attr(0));
+        assert!(!is_windows_reparse_point_attr(0x0010)); // FILE_ATTRIBUTE_DIRECTORY
+        assert!(!is_windows_reparse_point_attr(0x0020)); // FILE_ATTRIBUTE_ARCHIVE
+        assert!(is_windows_reparse_point_attr(FILE_ATTRIBUTE_REPARSE_POINT));
+        assert!(is_windows_reparse_point_attr(
+            0x0010 | FILE_ATTRIBUTE_REPARSE_POINT
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ntfs_junction_is_excluded_on_stage_and_rejected_on_sync_back_and_unpack() {
+        let outside = TempDir::new().unwrap();
+        fs::write(outside.path().join("secret.txt"), "OUTSIDE_SECRET").unwrap();
+
+        let src = TempDir::new().unwrap();
+        fs::write(src.path().join("ok.txt"), "hello").unwrap();
+        let junction_src = src.path().join("docs");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_src)
+            .arg(outside.path())
+            .status()
+            .expect("failed to invoke cmd mklink /J");
+        assert!(status.success(), "mklink /J failed: {status}");
+
+        let meta = fs::symlink_metadata(&junction_src).unwrap();
+        assert!(
+            is_symlink_or_reparse_point(&meta),
+            "expected NTFS junction to be flagged as reparse point"
+        );
+
+        // Stage mode must never follow or pack files through the junction.
+        let tar = pack_workdir_to_tar(src.path()).unwrap();
+        let unpacked = TempDir::new().unwrap();
+        unpack_safe_tar_to_workdir(&tar, unpacked.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(unpacked.path().join("ok.txt")).unwrap(),
+            "hello"
+        );
+        assert!(!unpacked.path().join("docs").exists());
+        assert!(!unpacked.path().join("docs/secret.txt").exists());
+
+        // SyncBack packing must explicitly reject the junction.
+        let sync_err = pack_sync_back_tar(src.path()).unwrap_err();
+        assert!(
+            sync_err.to_string().contains("reparse point"),
+            "unexpected sync-back error: {sync_err}"
+        );
+
+        // Unpacking through an existing junction in the host workdir must be
+        // rejected BEFORE creating any subdirectory or file inside `outside`.
+        let dst = TempDir::new().unwrap();
+        let junction_dst = dst.path().join("docs");
+        let status2 = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction_dst)
+            .arg(outside.path())
+            .status()
+            .expect("failed to invoke cmd mklink /J for dst");
+        assert!(status2.success(), "mklink /J for dst failed: {status2}");
+
+        let escape_tar = one_file_tar("docs/new_subdir/escape.txt", b"pwned");
+        let unpack_err = unpack_safe_tar_to_workdir(&escape_tar, dst.path()).unwrap_err();
+        assert!(
+            unpack_err.to_string().contains("reparse point")
+                || unpack_err.to_string().contains("outside workdir"),
+            "unexpected unpack error: {unpack_err}"
+        );
+        assert!(
+            !outside.path().join("new_subdir").exists(),
+            "must not create directories through an NTFS junction"
+        );
+        assert!(!outside.path().join("new_subdir/escape.txt").exists());
+
+        // Clean up junctions explicitly before TempDir drop.
+        let _ = fs::remove_dir(&junction_src);
+        let _ = fs::remove_dir(&junction_dst);
+    }
+
+    #[test]
+    fn pack_stage_rejects_windows_aliases_and_reserved_device_names() {
+        for bad in [
+            ".env.",
+            ".env ",
+            ".git.",
+            ".git ",
+            "CON",
+            "con.txt",
+            "NUL",
+            "PRN.log",
+            "AUX",
+            "COM1",
+            "com9.txt",
+            "LPT1.log",
+            "GIT~1",
+            "PROGRA~1",
+            "foo:stream",
+        ] {
+            assert!(
+                validate_windows_alias_and_device_component(bad, bad).is_err(),
+                "expected '{bad}' to be rejected by Windows alias/device validation"
+            );
+        }
+        for ok in ["ok.txt", "sub~file.txt", ".env", ".git", "README.md"] {
+            assert!(
+                validate_windows_alias_and_device_component(ok, ok).is_ok(),
+                "expected '{ok}' to pass Windows alias/device validation"
+            );
+        }
+
+        // Real filesystem test on all platforms: 8.3 short-name alias file and dir.
+        let src_file = TempDir::new().unwrap();
+        fs::write(src_file.path().join("GIT~1"), "alias").unwrap();
+        assert!(
+            pack_workdir_to_tar(src_file.path()).is_err(),
+            "expected Stage mode to reject 8.3 alias file 'GIT~1'"
+        );
+
+        let src_dir = TempDir::new().unwrap();
+        fs::create_dir_all(src_dir.path().join("sub/GIT~1")).unwrap();
+        fs::write(src_dir.path().join("sub/GIT~1/x.txt"), "alias").unwrap();
+        assert!(
+            pack_workdir_to_tar(src_dir.path()).is_err(),
+            "expected Stage mode to reject 8.3 alias dir 'sub/GIT~1'"
+        );
+
+        // On Unix filesystems we can also create literal `.env.`, `.env `, `.git.`, and `CON`.
+        #[cfg(unix)]
+        for bad in [".env.", ".env ", ".git.", "CON"] {
+            let src = TempDir::new().unwrap();
+            fs::write(src.path().join(bad), "alias").unwrap();
+            assert!(
+                pack_workdir_to_tar(src.path()).is_err(),
+                "expected Stage mode to reject '{bad}'"
+            );
+        }
     }
 }

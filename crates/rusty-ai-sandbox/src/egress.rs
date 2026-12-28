@@ -17,6 +17,59 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_TOTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_REQUEST_HEADER_BYTES: usize = 16 * 1024;
 const BUSY_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
+const ERROR_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
+const ERROR_CLOSE_DRAIN_MAX_BYTES: usize = 4096;
+const MAX_CONCURRENT_BUSY_RESPONSES: usize = 16;
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptErrorAction {
+    ContinueImmediate,
+    BackoffAndContinue,
+    Fatal,
+}
+
+fn classify_accept_error(err: &std::io::Error) -> AcceptErrorAction {
+    match err.kind() {
+        std::io::ErrorKind::ConnectionRefused
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::Interrupted
+        | std::io::ErrorKind::WouldBlock
+        | std::io::ErrorKind::TimedOut => AcceptErrorAction::ContinueImmediate,
+        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported => {
+            AcceptErrorAction::Fatal
+        }
+        _ => {
+            // EBADF (9 on Unix, 10009 on Windows) or ENOTSOCK (88 Linux / 38 macOS / 10038 Windows)
+            // indicate the listener socket itself is closed or invalid.
+            if matches!(err.raw_os_error(), Some(9 | 38 | 88 | 10009 | 10038)) {
+                AcceptErrorAction::Fatal
+            } else {
+                // Resource exhaustion (EMFILE/ENFILE/ENOBUFS/ENOMEM) or other transient error.
+                AcceptErrorAction::BackoffAndContinue
+            }
+        }
+    }
+}
+
+/// Attempts to spawn a bounded 503 busy response task. If the busy-response
+/// semaphore is exhausted, drops `stream` immediately without spawning.
+fn try_spawn_busy_response<S>(stream: S, busy_sem: &Arc<Semaphore>) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(busy_permit) = Arc::clone(busy_sem).try_acquire_owned() else {
+        drop(stream);
+        return false;
+    };
+    tokio::spawn(async move {
+        let _busy_permit = busy_permit;
+        let mut s = stream;
+        send_error_bounded(&mut s, 503, "egress proxy busy", BUSY_RESPONSE_TIMEOUT).await;
+    });
+    true
+}
 
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
@@ -100,17 +153,21 @@ impl EgressProxy {
     ) -> std::io::Result<()> {
         let policy = Arc::new(policy);
         let sem = Arc::new(Semaphore::new(policy.max_concurrent_conns.max(1)));
+        let busy_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_RESPONSES));
         loop {
-            let (stream, _) = listener.accept().await?;
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(err) => match classify_accept_error(&err) {
+                    AcceptErrorAction::ContinueImmediate => continue,
+                    AcceptErrorAction::BackoffAndContinue => {
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                    AcceptErrorAction::Fatal => return Err(err),
+                },
+            };
             let Ok(permit) = sem.clone().try_acquire_owned() else {
-                tokio::spawn(async move {
-                    let mut s = stream;
-                    let _ = timeout(
-                        BUSY_RESPONSE_TIMEOUT,
-                        write_error_response(&mut s, 503, "egress proxy busy"),
-                    )
-                    .await;
-                });
+                try_spawn_busy_response(stream, &busy_sem);
                 continue;
             };
             let pol = Arc::clone(&policy);
@@ -159,17 +216,21 @@ impl EgressProxy {
         }
         let policy = Arc::new(policy);
         let sem = Arc::new(Semaphore::new(policy.max_concurrent_conns.max(1)));
+        let busy_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_BUSY_RESPONSES));
         loop {
-            let (stream, _) = listener.accept().await?;
+            let stream = match listener.accept().await {
+                Ok((stream, _)) => stream,
+                Err(err) => match classify_accept_error(&err) {
+                    AcceptErrorAction::ContinueImmediate => continue,
+                    AcceptErrorAction::BackoffAndContinue => {
+                        tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                        continue;
+                    }
+                    AcceptErrorAction::Fatal => return Err(err),
+                },
+            };
             let Ok(permit) = sem.clone().try_acquire_owned() else {
-                tokio::spawn(async move {
-                    let mut s = stream;
-                    let _ = timeout(
-                        BUSY_RESPONSE_TIMEOUT,
-                        write_error_response(&mut s, 503, "egress proxy busy"),
-                    )
-                    .await;
-                });
+                try_spawn_busy_response(stream, &busy_sem);
                 continue;
             };
             let pol = Arc::clone(&policy);
@@ -202,16 +263,36 @@ async fn write_error_response<W: AsyncWrite + Unpin>(
         body.len()
     );
     stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    stream.flush().await?;
+    let _ = stream.shutdown().await;
+    Ok(())
 }
 
-async fn send_error_bounded<W: AsyncWrite + Unpin>(
-    stream: &mut W,
+async fn send_error_bounded<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
     status: u16,
     reason: &str,
     write_timeout: Duration,
 ) {
-    let _ = timeout(write_timeout, write_error_response(stream, status, reason)).await;
+    if timeout(write_timeout, write_error_response(stream, status, reason))
+        .await
+        .is_ok()
+    {
+        // RFC 9112 §9.6 graceful half-close drain: briefly drain a bounded
+        // number of unread bytes so closing the socket does not emit a TCP RST
+        // that discards our 400/503 response in the peer's receive buffer.
+        let _ = timeout(ERROR_CLOSE_DRAIN_TIMEOUT, async {
+            let mut discard = [0u8; 512];
+            let mut drained = 0usize;
+            while drained < ERROR_CLOSE_DRAIN_MAX_BYTES {
+                match stream.read(&mut discard).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
+        })
+        .await;
+    }
 }
 
 fn operation_deadline(idle_timeout: Duration, total_deadline: Instant) -> Instant {
@@ -223,7 +304,9 @@ fn operation_deadline(idle_timeout: Duration, total_deadline: Instant) -> Instan
     }
 }
 
-/// Reads request headers with a strict TOTAL deadline (preventing Slowloris stalls).
+/// Reads request headers with a strict TOTAL deadline (preventing Slowloris stalls)
+/// and enforces `MAX_REQUEST_HEADER_BYTES` while reading so buffered headers
+/// can never exceed the cap by even one byte.
 async fn read_request_head<R: AsyncRead + Unpin>(
     stream: &mut R,
     deadline: Instant,
@@ -231,15 +314,12 @@ async fn read_request_head<R: AsyncRead + Unpin>(
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     loop {
-        if let Some(pos) = find_header_end(&buf) {
-            let head = buf[..pos].to_vec();
-            let rest = buf[pos..].to_vec();
-            return Ok((head, rest));
-        }
-        if buf.len() >= MAX_REQUEST_HEADER_BYTES {
+        let remaining = MAX_REQUEST_HEADER_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
             return Err("request headers too large");
         }
-        let n = match timeout_at(deadline, stream.read(&mut tmp)).await {
+        let max_read = remaining.min(tmp.len());
+        let n = match timeout_at(deadline, stream.read(&mut tmp[..max_read])).await {
             Ok(Ok(n)) => n,
             Ok(Err(_)) => return Err("read error"),
             Err(_) => return Err("header deadline exceeded"),
@@ -248,6 +328,17 @@ async fn read_request_head<R: AsyncRead + Unpin>(
             return Err("client closed before headers completed");
         }
         buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            if pos > MAX_REQUEST_HEADER_BYTES {
+                return Err("request headers too large");
+            }
+            let head = buf[..pos].to_vec();
+            let rest = buf[pos..].to_vec();
+            return Ok((head, rest));
+        }
+        if buf.len() >= MAX_REQUEST_HEADER_BYTES {
+            return Err("request headers too large");
+        }
     }
 }
 
@@ -1202,5 +1293,179 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "relay exceeded absolute deadline: elapsed={elapsed:?}"
         );
+    }
+
+    #[test]
+    fn classify_accept_error_distinguishes_transient_and_fatal() {
+        for kind in [
+            std::io::ErrorKind::ConnectionRefused,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::Interrupted,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                classify_accept_error(&std::io::Error::from(kind)),
+                AcceptErrorAction::ContinueImmediate,
+                "expected immediate continue for {kind:?}"
+            );
+        }
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(24)),
+            AcceptErrorAction::BackoffAndContinue
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::other("transient")),
+            AcceptErrorAction::BackoffAndContinue
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+            AcceptErrorAction::Fatal
+        );
+        assert_eq!(
+            classify_accept_error(&std::io::Error::from_raw_os_error(9)),
+            AcceptErrorAction::Fatal
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_response_spawning_is_bounded() {
+        let busy_sem = Arc::new(Semaphore::new(2));
+        // Hold both permits to simulate saturated busy-response tasks.
+        let p1 = Arc::clone(&busy_sem).try_acquire_owned().unwrap();
+        let p2 = Arc::clone(&busy_sem).try_acquire_owned().unwrap();
+
+        let (client, mut peer) = tokio::io::duplex(256);
+        assert!(
+            !try_spawn_busy_response(client, &busy_sem),
+            "must refuse spawning when busy semaphore is exhausted"
+        );
+        let mut buf = Vec::new();
+        let n = peer.read_to_end(&mut buf).await.unwrap();
+        assert_eq!(n, 0, "dropped excess connection must not receive data");
+
+        drop(p1);
+        let (client2, mut peer2) = tokio::io::duplex(512);
+        assert!(
+            try_spawn_busy_response(client2, &busy_sem),
+            "must spawn 503 response when busy permit is available"
+        );
+        let mut resp = Vec::new();
+        peer2.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 503 "),
+            "expected 503 response, got {resp_str:?}"
+        );
+        drop(p2);
+    }
+
+    #[tokio::test]
+    async fn proxy_returns_503_when_saturated_and_stays_alive() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let mut policy = EgressPolicy::new(vec!["example.com".to_owned()]);
+        policy.max_concurrent_conns = 1;
+        policy.idle_timeout = Duration::from_secs(2);
+        let task = tokio::spawn(async move {
+            let _ = EgressProxy::serve_listener(listener, policy).await;
+        });
+
+        // Hold the sole connection permit open with an incomplete request.
+        let mut holder = TcpStream::connect(proxy_addr).await.unwrap();
+        holder.write_all(b"GET http://example.com/").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Second connection must get 503.
+        let busy_resp = send_raw_request(
+            proxy_addr,
+            "CONNECT evil.org:443 HTTP/1.1\r\nHost: evil.org:443\r\n\r\n",
+        )
+        .await;
+        assert!(
+            busy_resp.starts_with("HTTP/1.1 503 "),
+            "expected 503 while saturated, got {busy_resp:?}"
+        );
+
+        // Release holder and verify proxy still handles subsequent requests.
+        drop(holder);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let next_resp = send_raw_request(
+            proxy_addr,
+            "CONNECT evil.org:443 HTTP/1.1\r\nHost: evil.org:443\r\n\r\n",
+        )
+        .await;
+        assert!(
+            next_resp.starts_with("HTTP/1.1 403 "),
+            "expected proxy to keep serving after busy period, got {next_resp:?}"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn read_request_head_enforces_exact_max_header_bytes() {
+        let prefix = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nX-Pad: ";
+        let suffix = b"\r\n\r\n";
+
+        // Exact limit (16384 bytes) must succeed.
+        let pad_exact = MAX_REQUEST_HEADER_BYTES - prefix.len() - suffix.len();
+        let mut exact = Vec::with_capacity(MAX_REQUEST_HEADER_BYTES);
+        exact.extend_from_slice(prefix);
+        exact.resize(prefix.len() + pad_exact, b'A');
+        exact.extend_from_slice(suffix);
+        assert_eq!(exact.len(), MAX_REQUEST_HEADER_BYTES);
+
+        let mut cursor = std::io::Cursor::new(exact.clone());
+        let (head, rest) = read_request_head(&mut cursor, Instant::now() + Duration::from_secs(2))
+            .await
+            .expect("exact 16KB header must succeed");
+        assert_eq!(head.len(), MAX_REQUEST_HEADER_BYTES);
+        assert!(rest.is_empty());
+
+        // One byte over limit (16385 bytes) MUST be rejected (not accepted by one chunk).
+        let mut over = Vec::with_capacity(MAX_REQUEST_HEADER_BYTES + 1);
+        over.extend_from_slice(prefix);
+        over.resize(prefix.len() + pad_exact + 1, b'A');
+        over.extend_from_slice(suffix);
+        assert_eq!(over.len(), MAX_REQUEST_HEADER_BYTES + 1);
+
+        let mut cursor_over = std::io::Cursor::new(over.clone());
+        let err = read_request_head(&mut cursor_over, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "request headers too large");
+
+        // Valid header near limit followed by body bytes must succeed and preserve body.
+        let pad_near = MAX_REQUEST_HEADER_BYTES - prefix.len() - suffix.len() - 10;
+        let mut with_body = Vec::new();
+        with_body.extend_from_slice(prefix);
+        with_body.resize(prefix.len() + pad_near, b'B');
+        with_body.extend_from_slice(suffix);
+        let expected_head_len = with_body.len();
+        with_body.extend_from_slice(b"0123456789ABCDEF_BODY");
+        let mut cursor_body = std::io::Cursor::new(with_body);
+        let (head2, rest2) =
+            read_request_head(&mut cursor_body, Instant::now() + Duration::from_secs(2))
+                .await
+                .expect("header <= 16KB with trailing body must succeed");
+        assert_eq!(head2.len(), expected_head_len);
+        let mut tail = rest2;
+        cursor_body.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"0123456789ABCDEF_BODY");
+
+        // End-to-end check against live listener for 16385-byte header.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+        let policy = EgressPolicy::new(vec!["example.com".to_owned()]);
+        let task = tokio::spawn(async move {
+            let _ = EgressProxy::serve_listener(listener, policy).await;
+        });
+        let resp = send_raw_request(proxy_addr, std::str::from_utf8(&over).unwrap()).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400 "),
+            "expected 400 for 16385-byte header, got {resp:?}"
+        );
+        task.abort();
     }
 }
