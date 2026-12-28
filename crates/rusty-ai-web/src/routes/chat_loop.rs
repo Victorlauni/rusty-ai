@@ -28,6 +28,7 @@ pub const CHAT_COMPACT_TURN_TRIGGER: u32 = 6;
 pub const CHAT_DISTILL_MAX_TOKENS: u32 = 1_024;
 pub const CHAT_MAX_ROLLING_SUMMARY_BYTES: usize = 1_200; // <= 400 tokens
 const CHAT_DISTILL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CHAT_CAS_RETRIES: usize = 5;
 
 #[derive(Debug, Clone)]
 pub struct NumberedChatMessage {
@@ -498,6 +499,111 @@ async fn try_worker_distill(
     Some(patch)
 }
 
+fn clip_summary(raw: &str) -> String {
+    let mut clipped = redact_secret_like(raw).redacted_text;
+    if clipped.len() > CHAT_MAX_ROLLING_SUMMARY_BYTES {
+        let mut end = CHAT_MAX_ROLLING_SUMMARY_BYTES;
+        while end > 0 && !clipped.is_char_boundary(end) {
+            end -= 1;
+        }
+        clipped.truncate(end);
+    }
+    clipped
+}
+
+/// Merge a turn's `WorkingMemory` delta and optional compaction patch into `latest_wm`
+/// without clobbering newer concurrent checkpoints or rolling back compaction watermarks.
+fn merge_chat_working_memory(
+    latest_wm: &WorkingMemory,
+    incoming_wm: &WorkingMemory,
+    incoming_compact_summary: Option<(u32, &str, u32)>,
+) -> WorkingMemory {
+    let mut merged = latest_wm.clone();
+    if merged.goal_anchor.trim().is_empty() && !incoming_wm.goal_anchor.trim().is_empty() {
+        merged.goal_anchor = incoming_wm.goal_anchor.clone();
+    }
+    for c in &incoming_wm.locked_constraints {
+        merged.add_locked_constraint(c);
+    }
+    for f in &incoming_wm.verified_facts {
+        merged.add_verified_fact(f);
+    }
+    for q in &incoming_wm.open_questions {
+        merged.add_open_question(q);
+    }
+
+    if let Some((target_watermark, summary, step_idx)) = incoming_compact_summary {
+        if target_watermark > merged.compacted_through_turn {
+            merged.rolling_chat_summary = Some(summary.to_owned());
+            merged.compacted_through_turn = target_watermark;
+            merged.push_digest(StepDigest {
+                step_index: step_idx,
+                action_sig: "compact:chat".to_owned(),
+                outcome: "ok".to_owned(),
+                takeaway: format!("Compacted chat through turn {target_watermark}"),
+                artifact_ids: Vec::new(),
+            });
+        }
+    }
+    merged.compacted_through_turn = merged
+        .compacted_through_turn
+        .max(incoming_wm.compacted_through_turn);
+    merged.enforce_bounds();
+    merged
+}
+
+/// Persist a chat checkpoint using a bounded optimistic-locking CAS retry loop.
+fn commit_chat_checkpoint_cas(
+    db: &mut StateDb,
+    run_id: &str,
+    active_step_index: u32,
+    static_prefix_sha256: &str,
+    incoming_wm: &WorkingMemory,
+    incoming_compact_summary: Option<(u32, &str, u32)>,
+) -> Result<rusty_ai_db::loops::LoopRun, DbError> {
+    let min_next_step = (active_step_index + 1) as i64;
+    let mut last_err: Option<DbError> = None;
+
+    for _attempt in 0..MAX_CHAT_CAS_RETRIES {
+        let latest = db.get_loop_run(run_id)?;
+        let latest_wm = WorkingMemory::from_json(&latest.working_memory_json)?;
+        let merged_wm =
+            merge_chat_working_memory(&latest_wm, incoming_wm, incoming_compact_summary);
+        let next_step_index = latest.step_index.max(min_next_step);
+        let next_sha = if latest.static_prefix_sha256.trim().is_empty() {
+            static_prefix_sha256
+        } else {
+            &latest.static_prefix_sha256
+        };
+
+        match db.checkpoint_loop_run(CheckpointLoopRunRequest {
+            run_id: run_id.to_owned(),
+            expected_version: latest.version,
+            status: Some(LoopStatus::WaitingUser),
+            step_index: next_step_index,
+            static_prefix_sha256: Some(next_sha.to_owned()),
+            working_memory_json: merged_wm.to_json()?,
+            total_spillovers: latest.total_spillovers,
+            total_retries: latest.total_retries,
+            halt_reason: None,
+            hitl_item_id: None,
+            updated_at_ms: None,
+        }) {
+            Ok(updated) => return Ok(updated),
+            Err(err @ DbError::LoopVersionConflict { .. }) => {
+                last_err = Some(err);
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| {
+        DbError::ValidationError(format!(
+            "exceeded {MAX_CHAT_CAS_RETRIES} CAS retries updating chat loop '{run_id}'"
+        ))
+    }))
+}
+
 /// Persist Step 6 telemetry, optionally run Flush-Before-Compact + Worker distillation
 /// (with zero-LLM extractive fallback), and update `loop_runs` (`status = waiting_user`).
 #[allow(clippy::too_many_arguments)]
@@ -567,17 +673,8 @@ pub async fn finalize_chat_turn(
             return Ok(());
         }
 
-        if let Some(patch) = patch_opt {
-            let safe_summary = redact_secret_like(&patch.summary).redacted_text;
-            let mut clipped = safe_summary;
-            if clipped.len() > CHAT_MAX_ROLLING_SUMMARY_BYTES {
-                let mut end = CHAT_MAX_ROLLING_SUMMARY_BYTES;
-                while end > 0 && !clipped.is_char_boundary(end) {
-                    end -= 1;
-                }
-                clipped.truncate(end);
-            }
-            prepared.state.working.rolling_chat_summary = Some(clipped);
+        let compact_summary = patch_opt.map(|patch| {
+            let clipped = clip_summary(&patch.summary);
             for f in patch.facts {
                 let safe = redact_secret_like(&f).redacted_text;
                 prepared.state.working.add_verified_fact(&safe);
@@ -586,22 +683,12 @@ pub async fn finalize_chat_turn(
                 let safe = redact_secret_like(&c).redacted_text;
                 prepared.state.working.add_locked_constraint(&safe);
             }
-            prepared.state.working.compacted_through_turn = prepared
-                .state
-                .working
-                .compacted_through_turn
-                .max(prepared.current_turn_watermark);
-            prepared.state.working.push_digest(StepDigest {
-                step_index: prepared.active_step_index,
-                action_sig: "compact:chat".to_owned(),
-                outcome: "ok".to_owned(),
-                takeaway: format!(
-                    "Compacted chat through turn {}",
-                    prepared.state.working.compacted_through_turn
-                ),
-                artifact_ids: Vec::new(),
-            });
-        }
+            (
+                prepared.current_turn_watermark,
+                clipped,
+                prepared.active_step_index,
+            )
+        });
 
         db.insert_loop_step(InsertLoopStepRequest {
             run_id: prepared.state.run_id.clone(),
@@ -629,30 +716,120 @@ pub async fn finalize_chat_turn(
         })
         .map_err(|e| e.to_string())?;
 
-        // Re-fetch current version for clean optimistic checkpoint update.
-        let latest = db
-            .get_loop_run(&prepared.state.run_id)
-            .map_err(|e| e.to_string())?;
-        db.checkpoint_loop_run(CheckpointLoopRunRequest {
-            run_id: prepared.state.run_id,
-            expected_version: latest.version,
-            status: Some(LoopStatus::WaitingUser),
-            step_index: (prepared.active_step_index + 1) as i64,
-            static_prefix_sha256: Some(prepared.state.static_prefix_sha256),
-            working_memory_json: prepared
-                .state
-                .working
-                .to_json()
-                .map_err(|e| e.to_string())?,
-            total_spillovers: latest.total_spillovers,
-            total_retries: latest.total_retries,
-            halt_reason: None,
-            hitl_item_id: None,
-            updated_at_ms: None,
-        })
+        let compact_ref = compact_summary
+            .as_ref()
+            .map(|(wm, sum, idx)| (*wm, sum.as_str(), *idx));
+        commit_chat_checkpoint_cas(
+            &mut db,
+            &prepared.state.run_id,
+            prepared.active_step_index,
+            &prepared.state.static_prefix_sha256,
+            &prepared.state.working,
+            compact_ref,
+        )
         .map_err(|e| e.to_string())?;
         Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cas_merge_preserves_newer_concurrent_compaction_and_unions_facts_constraints() {
+        let mut db = StateDb::open_in_memory().unwrap();
+        let run_id = "chat-concurrent-1";
+
+        let mut initial_wm = WorkingMemory::new("initial goal");
+        initial_wm.add_locked_constraint("Rule: keep responses concise.");
+        db.create_loop_run(CreateLoopRunRequest {
+            run_id: run_id.to_owned(),
+            session_id: Some("concurrent-1".to_owned()),
+            mode: LoopMode::Chat,
+            status: Some(LoopStatus::WaitingUser),
+            max_steps: 100,
+            active_step_token_cap: CHAT_ACTIVE_STEP_TOKEN_CAP as i64,
+            static_prefix_sha256: "a".repeat(64),
+            working_memory_json: initial_wm.to_json().unwrap(),
+            created_at_ms: Some(1_000),
+        })
+        .unwrap();
+
+        // Request B finishes first, advancing version 1 -> 2, step_index 0 -> 6,
+        // and compacting through turn 6 with a newer rolling summary, fact, and constraint.
+        let mut newer_wm = initial_wm.clone();
+        newer_wm.add_locked_constraint("Rule: cite exact line numbers.");
+        newer_wm.add_verified_fact("turn-6 fact");
+        newer_wm.rolling_chat_summary = Some("Newer turn-6 summary".to_owned());
+        newer_wm.compacted_through_turn = 6;
+        newer_wm.push_digest(StepDigest {
+            step_index: 5,
+            action_sig: "compact:chat".to_owned(),
+            outcome: "ok".to_owned(),
+            takeaway: "Compacted chat through turn 6".to_owned(),
+            artifact_ids: Vec::new(),
+        });
+        db.checkpoint_loop_run(CheckpointLoopRunRequest {
+            run_id: run_id.to_owned(),
+            expected_version: 1,
+            status: Some(LoopStatus::WaitingUser),
+            step_index: 6,
+            static_prefix_sha256: Some("a".repeat(64)),
+            working_memory_json: newer_wm.to_json().unwrap(),
+            total_spillovers: 0,
+            total_retries: 0,
+            halt_reason: None,
+            hitl_item_id: None,
+            updated_at_ms: Some(2_000),
+        })
+        .unwrap();
+
+        // Stale Request A (started at v1, step_index=0, watermark=2) finishes later.
+        let mut stale_wm = initial_wm;
+        stale_wm.add_locked_constraint("Constraint: never leak secrets.");
+        stale_wm.add_verified_fact("turn-2 fact");
+
+        let updated = commit_chat_checkpoint_cas(
+            &mut db,
+            run_id,
+            0,
+            &"a".repeat(64),
+            &stale_wm,
+            Some((2, "Stale turn-2 summary", 0)),
+        )
+        .unwrap();
+
+        assert_eq!(updated.version, 3);
+        // Must NOT roll back step_index from 6 to 1.
+        assert_eq!(updated.step_index, 6);
+
+        let final_wm = WorkingMemory::from_json(&updated.working_memory_json).unwrap();
+        // Must NOT roll back compacted_through_turn or overwrite newer rolling_chat_summary.
+        assert_eq!(final_wm.compacted_through_turn, 6);
+        assert_eq!(
+            final_wm.rolling_chat_summary.as_deref(),
+            Some("Newer turn-6 summary")
+        );
+        // Must preserve newer B entries AND merge in unique A entries without duplicates.
+        assert!(final_wm
+            .locked_constraints
+            .contains(&"Rule: keep responses concise.".to_owned()));
+        assert!(final_wm
+            .locked_constraints
+            .contains(&"Rule: cite exact line numbers.".to_owned()));
+        assert!(final_wm
+            .locked_constraints
+            .contains(&"Constraint: never leak secrets.".to_owned()));
+        assert!(final_wm.verified_facts.contains(&"turn-6 fact".to_owned()));
+        assert!(final_wm.verified_facts.contains(&"turn-2 fact".to_owned()));
+        // Stale compact:chat digest must NOT be appended.
+        assert_eq!(final_wm.completed_digests.len(), 1);
+        assert_eq!(
+            final_wm.completed_digests[0].takeaway,
+            "Compacted chat through turn 6"
+        );
+    }
 }
