@@ -251,7 +251,7 @@ fn pack_dir_recursive(
             continue;
         };
         let meta = fs::symlink_metadata(entry.path()).map_err(|e| {
-            SandboxError::StagingError(format!("metadata failed for '{}': {e}", name))
+            SandboxError::StagingError(format!("metadata failed for '{name}': {e}"))
         })?;
         let ft = meta.file_type();
         let rel = if rel_prefix.is_empty() {
@@ -336,7 +336,7 @@ fn pack_dir_recursive(
             )));
         }
         let data = fs::read(entry.path())
-            .map_err(|e| SandboxError::StagingError(format!("failed to read '{}': {e}", name)))?;
+            .map_err(|e| SandboxError::StagingError(format!("failed to read '{name}': {e}")))?;
         let hdr = build_ustar_header(&rel, data.len() as u64, 0o644, b'0')?;
         append_tar_bytes(out, &hdr, mode.context())?;
         append_tar_bytes(out, &data, mode.context())?;

@@ -22,6 +22,10 @@ pub struct WebArgs {
     /// Optional workspace root or agent directory override.
     #[arg(long)]
     pub root: Option<PathBuf>,
+    /// Directory containing the built Amadeus Console (`index.html` + `assets/`).
+    /// Defaults to `<agent_dir>/web/dist`; falls back to a built-in status page when absent.
+    #[arg(long)]
+    pub web_dir: Option<PathBuf>,
 }
 
 pub fn run(args: WebArgs) -> anyhow::Result<()> {
@@ -36,13 +40,16 @@ pub fn run(args: WebArgs) -> anyhow::Result<()> {
     let paths = WorkspacePaths::resolve(args.root.as_deref())?;
     let env = EnvStore::load(&paths.env_file)?;
     let paths = paths.with_env(&env);
-    let config = WebConfig::from_workspace(
+    let mut config = WebConfig::from_workspace(
         bind_addr,
         args.allow_remote_bind,
         &args.proxy_url,
         &paths,
         &env,
     )?;
+    if let Some(dir) = args.web_dir.as_ref() {
+        config.web_dir = Some(dir.clone());
+    }
     if !is_proxy_url_loopback(&config.proxy_base_url) {
         eprintln!(
             "WARNING: --proxy-url '{}' points to a non-loopback host; prompts and recalled memories will leave localhost.",

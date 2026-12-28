@@ -5,11 +5,14 @@ pub mod ops;
 use crate::error::ApiError;
 use crate::security::{host_and_csrf_middleware, security_headers_middleware, SecurityPolicy};
 use crate::state::{WebState, MAX_BODY_BYTES};
-use axum::extract::{DefaultBodyLimit, State};
-use axum::http::header;
-use axum::middleware;
-use axum::response::{Html, IntoResponse};
+use crate::static_files;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Request as AxumRequest, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::Next;
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{middleware, Extension};
 use axum::{Json, Router};
 use rusty_ai_memory::probe_embedder;
 use serde_json::json;
@@ -30,8 +33,9 @@ const PLACEHOLDER_HTML: &str = r#"<!doctype html>
   </style>
 </head>
 <body>
-  <h1>rusty-ai — Amadeus Console API (Slice 4a)</h1>
-  <p class="muted">The localhost REST &amp; SSE backend is live. Slice 4b will swap in the full Amadeus Console frontend.</p>
+  <h1>rusty-ai — Amadeus Console API</h1>
+  <p class="muted">The localhost REST &amp; SSE backend is live, but the Amadeus Console frontend has not been built yet (no <code>web/dist/index.html</code> found).</p>
+  <p>Build it with: <code>pnpm --dir web install &amp;&amp; pnpm --dir web build</code> (or pass <code>--web-dir &lt;path&gt;</code> to <code>rusty-ai web</code>).</p>
   <div class="card">
     <strong>Endpoints</strong>
     <ul>
@@ -78,10 +82,41 @@ pub fn build_router(state: WebState) -> Router {
         .route("/explore", post(ops::handle_explore_trigger))
         .route("/heartbeat", post(ops::handle_heartbeat_trigger));
 
+    let avatar_host = state.avatar.clone();
+    let avatar_routes =
+        rusty_ai_avatar::routes::avatar_router().layer(Extension(avatar_host.clone()));
+    // rmcp performs its own loopback Host allow-list check in loopback mode; when remote bind
+    // is explicitly enabled, `host_and_csrf_middleware` is the authoritative Host/Origin guard.
+    let mcp_hosts = if state.config.allow_remote_bind {
+        Vec::new()
+    } else {
+        let mut hosts = vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+        ];
+        let ip = state.config.bind_addr.ip().to_string();
+        if !hosts.contains(&ip) {
+            hosts.push(ip);
+        }
+        hosts
+    };
+    let mcp_service = rusty_ai_avatar::mcp::http_service(avatar_host, mcp_hosts);
+    // rmcp reads the HTTP body with BodyExt::collect(), which bypasses axum's DefaultBodyLimit;
+    // enforce the same 256 KiB cap in a bounded middleware before rmcp sees the request.
+    let mcp_router = Router::new()
+        .nest_service("/mcp", mcp_service)
+        .layer(middleware::from_fn(mcp_body_limit));
+
     Router::new()
         .route("/", get(handle_index))
+        .route("/assets/*path", get(static_files::handle_asset))
+        .route("/avatar/*path", get(static_files::handle_avatar_asset))
         .nest("/api", api)
+        .fallback(static_files::handle_fallback)
         .with_state(state)
+        .merge(avatar_routes)
+        .merge(mcp_router)
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             policy,
@@ -90,11 +125,46 @@ pub fn build_router(state: WebState) -> Router {
         .layer(middleware::from_fn(security_headers_middleware))
 }
 
-async fn handle_index() -> impl IntoResponse {
+async fn mcp_body_limit(request: AxumRequest, next: Next) -> Response {
+    if let Some(len) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        if len > MAX_BODY_BYTES as u64 {
+            return mcp_body_too_large();
+        }
+    }
+    let (parts, body) = request.into_parts();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(_) => return mcp_body_too_large(),
+    };
+    next.run(AxumRequest::from_parts(parts, Body::from(bytes)))
+        .await
+}
+
+fn mcp_body_too_large() -> Response {
+    (
+        StatusCode::PAYLOAD_TOO_LARGE,
+        Json(json!({
+            "error": format!("request body exceeds {MAX_BODY_BYTES} bytes"),
+            "code": "body_too_large"
+        })),
+    )
+        .into_response()
+}
+
+async fn handle_index(State(state): State<WebState>) -> Response {
+    if let Some(resp) = static_files::serve_index(&state).await {
+        return resp;
+    }
     (
         [(header::CACHE_CONTROL, "no-store")],
         Html(PLACEHOLDER_HTML),
     )
+        .into_response()
 }
 
 async fn handle_health(State(state): State<WebState>) -> Result<impl IntoResponse, ApiError> {

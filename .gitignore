@@ -32,6 +32,8 @@ __pycache__/
 
 # Node & eval artifacts
 node_modules/
+web/node_modules/
+web/dist/
 .promptfoo/
 
 # Local runtime state & logs

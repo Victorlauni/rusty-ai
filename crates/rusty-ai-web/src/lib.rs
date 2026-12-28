@@ -3,6 +3,7 @@ pub mod git_info;
 pub mod routes;
 pub mod security;
 pub mod state;
+pub mod static_files;
 
 pub use error::{ApiError, WebError};
 pub use git_info::{list_identity_proposal_branches, read_memory_diffs, GitCommitDiff, GitDiffsReport};
@@ -61,14 +62,22 @@ impl WebServer {
         if let Some(join) = self.join.take() {
             match join.await {
                 Ok(res) => res,
-                Err(err) => Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    format!("web server task join error: {err}"),
-                )),
+                Err(err) => Err(std::io::Error::other(format!(
+                    "web server task join error: {err}"
+                ))),
             }
         } else {
             Ok(())
         }
+    }
+}
+
+/// Returns the configured web directory when `<web_dir>/index.html` exists.
+fn config_web_dir_status(state: &WebState) -> Option<std::path::PathBuf> {
+    if static_files::web_console_available(state) {
+        state.config.web_dir.clone()
+    } else {
+        None
     }
 }
 
@@ -80,11 +89,18 @@ pub async fn serve_until_ctrl_c(mut config: WebConfig) -> Result<(), WebError> {
     config.bind_addr = local_addr;
 
     let state = WebState::new(config)?;
+    let console_dir = config_web_dir_status(&state);
     let router = build_router(state);
 
     eprintln!(
         "rusty-ai web listening on http://{local_addr} (API under /api/*, Ctrl-C to stop)"
     );
+    match console_dir {
+        Some(dir) => eprintln!("Amadeus Console: serving {}", dir.display()),
+        None => eprintln!(
+            "Amadeus Console not built; serving status page (run `pnpm --dir web install && pnpm --dir web build` or pass --web-dir)."
+        ),
+    }
 
     axum::serve(listener, router)
         .with_graceful_shutdown(async {

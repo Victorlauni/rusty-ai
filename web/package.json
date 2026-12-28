@@ -1,0 +1,38 @@
+{
+  "name": "rusty-ai-console",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Amadeus Console - Svelte 5 + Vite frontend for the rusty-ai localhost web API",
+  "packageManager": "pnpm@10.8.1",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "preview": "vite preview",
+    "test": "vitest run"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "^5.0.3",
+    "@types/node": "^22.0.0",
+    "@types/three": "^0.188.0",
+    "svelte": "^5.20.0",
+    "svelte-check": "^4.1.4",
+    "typescript": "~5.7.3",
+    "vite": "^6.2.0",
+    "vitest": "^3.2.4"
+  },
+  "dependencies": {
+    "@pixiv/three-vrm": "^3.7.0",
+    "@pixiv/three-vrm-animation": "^3.7.0",
+    "three": "^0.188.0"
+  }
+}

@@ -2,7 +2,7 @@
 name = "rusty-ai-cli"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.84"
+rust-version = "1.85"
 
 [[bin]]
 name = "rusty-ai"
@@ -13,6 +13,7 @@ default = []
 onnx-embed = ["rusty-ai-memory/onnx-embed", "rusty-ai-web/onnx-embed"]
 
 [dependencies]
+rusty-ai-avatar = { path = "../rusty-ai-avatar" }
 rusty-ai-core = { path = "../rusty-ai-core" }
 rusty-ai-db = { path = "../rusty-ai-db" }
 rusty-ai-memory = { path = "../rusty-ai-memory" }

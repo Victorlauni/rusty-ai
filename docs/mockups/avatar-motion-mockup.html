@@ -1,0 +1,2828 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Amadeus Console — Avatar Motion Layer Mockup</title>
+<style>
+  /* Self-contained interactive mockup. No external fonts, scripts, images or network calls. */
+  :root {
+    color-scheme: dark;
+    --bg: #0c0e14;
+    --surface: #131722;
+    --surface-2: #1a2030;
+    --surface-3: #222a3d;
+    --border: #272f45;
+    --border-strong: #3a4565;
+    --text: #e6ebf5;
+    --text-dim: #b4bdd2;
+    --muted: #8e9ab4;
+    --accent: #a855f7;
+    --accent-soft: rgba(168, 85, 247, 0.16);
+    --accent-text: #c9a0ff;
+    --amber: #f59e0b;
+    --amber-soft: rgba(245, 158, 11, 0.15);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.14);
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.14);
+    --input-bg: #0e121b;
+    --input-border: #34405f;
+    --shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: radial-gradient(1200px 700px at 20% -10%, #171d30 0%, var(--bg) 55%) fixed;
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.45;
+    min-height: 100vh;
+  }
+  button, input, select { font: inherit; color: inherit; }
+  code, .mono { font-family: var(--mono); }
+
+  /* Top bar */
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(12, 14, 20, 0.86);
+    backdrop-filter: blur(8px);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    font-size: 14px;
+  }
+  .brand-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 12px rgba(168, 85, 247, 0.9);
+  }
+  .topbar .sub {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .topbar .spacer { flex: 1 1 auto; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 8px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--text-dim);
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .badge .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
+  .badge.warn .dot { background: var(--amber); }
+  .badge.err .dot { background: var(--danger); }
+  .badge.mock { border-color: var(--accent); color: var(--accent-text); background: var(--accent-soft); }
+
+  /* Layout */
+  .layout {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 14px 16px 8px;
+    display: grid;
+    grid-template-columns: minmax(0, 1.5fr) minmax(350px, 0.85fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .col { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    min-width: 0;
+    overflow: hidden;
+  }
+  .card-head {
+    display: flex; align-items: center; gap: 8px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, rgba(34, 42, 61, 0.55), rgba(19, 23, 34, 0.2));
+  }
+  .card-head .title { font-weight: 700; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text-dim); }
+  .card-head .spacer { flex: 1 1 auto; }
+  .card-body { padding: 10px 12px 12px; }
+
+  /* Stage */
+  .stage-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    max-height: 48vh;
+    min-height: 250px;
+    background: #0a0d15;
+    overflow: hidden;
+  }
+  #stageCanvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .stage-overlay {
+    position: absolute;
+    pointer-events: none;
+    font-size: 11px;
+    color: var(--text-dim);
+  }
+  .stage-overlay.tl { top: 10px; left: 12px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .stage-overlay.tr { top: 10px; right: 12px; text-align: right; }
+  .stage-overlay.bl { bottom: 9px; left: 12px; color: rgba(142, 154, 180, 0.8); }
+  .stage-overlay.br { bottom: 9px; right: 12px; color: rgba(201, 160, 255, 0.9); font-family: var(--mono); }
+  .overlay-pill {
+    background: rgba(12, 14, 20, 0.72);
+    border: 1px solid rgba(58, 69, 101, 0.65);
+    padding: 2px 7px;
+    border-radius: 999px;
+    backdrop-filter: blur(4px);
+  }
+  .expr-pill { color: var(--accent-text); border-color: rgba(168, 85, 247, 0.5); }
+
+  .chips-row {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--surface-2);
+  }
+  .chip-btn {
+    cursor: pointer;
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface);
+    color: var(--text-dim);
+    font-size: 11px;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .chip-btn:hover { border-color: var(--accent); color: var(--text); }
+  .chip-btn.on { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+  .chip-btn.locked { border-color: var(--amber); color: var(--amber); background: var(--amber-soft); }
+
+  /* Inspector strip */
+  .inspector {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px 12px 12px;
+    border-top: 1px solid var(--border);
+  }
+  .insp {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 8px 9px;
+    min-width: 0;
+  }
+  .insp .k {
+    display: flex; justify-content: space-between; gap: 6px;
+    font-size: 10px; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .insp .k .prio { color: var(--accent-text); letter-spacing: 0; }
+  .insp .v { font-weight: 650; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .insp .v small { font-weight: 500; color: var(--muted); font-size: 11px; }
+  .insp .s { font-size: 11px; color: var(--muted); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meter { height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; margin-top: 6px; }
+  .meter > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--accent-text)); border-radius: 999px; transition: width .1s linear; }
+  .meter.amber > i { background: linear-gradient(90deg, var(--amber), #fcd34d); }
+  .meter.ok > i { background: linear-gradient(90deg, var(--ok), #6ee7b7); }
+  .cooldown-chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+  .cooldown-chip {
+    font-family: var(--mono); font-size: 10px; padding: 1px 5px; border-radius: 5px;
+    background: var(--amber-soft); color: var(--amber); border: 1px solid rgba(245, 158, 11, 0.35);
+  }
+  .cooldown-chip.none { background: transparent; border-color: transparent; color: var(--muted); padding: 1px 0; font-family: var(--sans); }
+
+  /* Tool log */
+  .log-tools { display: flex; align-items: center; gap: 6px; }
+  .btn {
+    cursor: pointer;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--surface-2);
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    transition: border-color .15s, background .15s, color .15s, transform .05s;
+  }
+  .btn:hover { border-color: var(--accent); color: var(--text); }
+  .btn:active { transform: translateY(1px); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #14091f; }
+  .btn.primary:hover { background: #b875ff; color: #14091f; }
+  .btn.tiny { padding: 3px 8px; font-size: 11px; font-weight: 550; }
+  .btn.ghost { background: transparent; border-color: var(--border); color: var(--muted); font-weight: 500; }
+  .btn.ghost:hover { color: var(--danger); border-color: var(--danger); }
+  .btn:focus-visible, .chip-btn:focus-visible, input:focus-visible, select:focus-visible {
+    outline: 2px solid var(--accent-text);
+    outline-offset: 1px;
+  }
+  .log-scroll { max-height: 300px; overflow-y: auto; }
+  .log-empty { padding: 22px 16px; color: var(--muted); text-align: center; font-size: 12px; }
+  .log-entry { padding: 8px 12px; border-bottom: 1px solid rgba(39, 47, 69, 0.65); }
+  .log-entry:last-child { border-bottom: 0; }
+  .log-top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+  .log-time { font-family: var(--mono); font-size: 10.5px; color: var(--muted); }
+  .log-tool { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--accent-text); }
+  .log-args { font-family: var(--mono); font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; }
+  .log-result { margin-left: auto; }
+  .result-chip {
+    display: inline-block; padding: 1px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 650;
+    border: 1px solid transparent; white-space: nowrap;
+  }
+  .result-chip.ok { color: var(--ok); background: var(--ok-soft); border-color: rgba(52, 211, 153, 0.35); }
+  .result-chip.warn { color: var(--amber); background: var(--amber-soft); border-color: rgba(245, 158, 11, 0.35); }
+  .result-chip.err { color: var(--danger); background: var(--danger-soft); border-color: rgba(248, 113, 113, 0.4); }
+  .log-entry details { margin-top: 5px; }
+  .log-entry summary { cursor: pointer; font-size: 11px; color: var(--muted); user-select: none; }
+  .log-entry summary:hover { color: var(--text-dim); }
+  .log-entry pre, .caps-raw {
+    margin: 6px 0 0;
+    padding: 8px 10px;
+    background: #0a0d15;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-family: var(--mono);
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: #c6d0e4;
+    overflow-x: auto;
+    white-space: pre;
+    max-height: 240px;
+    overflow-y: auto;
+  }
+
+  /* Controls */
+  .tool-panel { padding: 10px 12px; border-bottom: 1px solid var(--border); }
+  .tool-panel:last-child { border-bottom: 0; }
+  .tool-head { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; flex-wrap: wrap; }
+  .tool-name { font-family: var(--mono); font-size: 12px; font-weight: 700; color: var(--accent-text); }
+  .tool-tag { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--surface-3); color: var(--muted); border: 1px solid var(--border); }
+  .tool-desc { font-size: 11px; color: var(--muted); margin: -3px 0 7px; }
+  .pill-row { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 7px; }
+  .pill {
+    cursor: pointer;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-strong);
+    background: var(--input-bg);
+    color: var(--text-dim);
+    font-size: 11.5px;
+    transition: all .12s;
+  }
+  .pill:hover { border-color: var(--accent); color: var(--text); }
+  .pill.on { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); font-weight: 650; }
+  .field-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 7px; }
+  .field { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .field label { font-size: 10.5px; color: var(--muted); letter-spacing: 0.02em; display: flex; justify-content: space-between; gap: 6px; }
+  .field label output { color: var(--text-dim); font-family: var(--mono); }
+  input[type="number"], input[type="text"], select {
+    width: 100%;
+    background: var(--input-bg);
+    border: 1px solid var(--input-border);
+    border-radius: 7px;
+    padding: 5px 7px;
+    font-size: 12px;
+    color: var(--text);
+  }
+  input[type="range"] { width: 100%; accent-color: var(--accent); margin: 2px 0; }
+  .check-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 7px; font-size: 11.5px; color: var(--text-dim); }
+  .check-row label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+  .check-row input[type="checkbox"] { accent-color: var(--accent); }
+  .action-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .neg-row { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 7px; padding-top: 6px; border-top: 1px dashed rgba(58, 69, 101, 0.55); }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .hint strong { color: var(--text-dim); font-weight: 600; }
+  .hint code { color: var(--amber); font-size: 10.5px; }
+
+  /* Capabilities */
+  .caps-body { padding: 10px 12px 12px; max-height: 520px; overflow-y: auto; }
+  .caps-meta { display: flex; gap: 5px; flex-wrap: wrap; margin-bottom: 9px; }
+  .caps-section { margin-bottom: 10px; }
+  .caps-section:last-child { margin-bottom: 0; }
+  .caps-label { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); margin-bottom: 4px; }
+  .caps-chips { display: flex; gap: 4px; flex-wrap: wrap; }
+  .caps-chip {
+    font-size: 11px; padding: 2px 7px; border-radius: 6px;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-dim);
+    font-family: var(--mono);
+  }
+  .caps-chip em { font-style: normal; color: var(--muted); font-size: 10px; margin-left: 3px; }
+  .caps-chip.accent { border-color: rgba(168, 85, 247, 0.4); color: var(--accent-text); }
+  .caps-kv { font-size: 11px; color: var(--muted); margin: 3px 0; }
+  .caps-kv code { color: var(--text-dim); }
+  .caps-flash { animation: capsFlash .5s ease-out; }
+  @keyframes capsFlash {
+    0% { box-shadow: inset 0 0 0 1px var(--accent); background: var(--accent-soft); }
+    100% { box-shadow: inset 0 0 0 1px transparent; background: transparent; }
+  }
+
+  /* Footer */
+  .footer {
+    max-width: 1460px;
+    margin: 0 auto;
+    padding: 2px 16px 18px;
+    color: var(--muted);
+    font-size: 11.5px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .footer .sep { opacity: 0.4; }
+  .footer strong { color: var(--text-dim); }
+
+  .toast {
+    position: fixed;
+    bottom: 16px; left: 50%; transform: translateX(-50%) translateY(20px);
+    background: #1c2438;
+    border: 1px solid var(--accent);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 8px 14px;
+    font-size: 12px;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .2s, transform .2s;
+    z-index: 50;
+    box-shadow: var(--shadow);
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  @media (max-width: 1080px) {
+    .layout { grid-template-columns: 1fr; }
+    .stage-wrap { max-height: 44vh; }
+    .inspector { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .caps-body { max-height: 380px; }
+  }
+  @media (max-width: 620px) {
+    .inspector { grid-template-columns: 1fr; }
+    .field-grid { grid-template-columns: 1fr; }
+    .topbar { flex-wrap: wrap; gap: 8px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .meter > i { transition: none; }
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-dot"></span> Amadeus Console <span style="color:var(--muted);font-weight:500">/ Avatar</span></div>
+  <span class="sub">MCP-controlled VRM 1.0 motion layer · interactive UX mockup</span>
+  <span class="spacer"></span>
+  <span class="badge mock"><span class="dot" style="background:var(--accent)"></span> mockup · no VRM · no network</span>
+  <span class="badge"><span class="dot"></span> local-only · 127.0.0.1</span>
+</header>
+
+<main class="layout">
+  <div class="col">
+    <section class="card" aria-label="Avatar stage and inspector">
+      <div class="card-head">
+        <span class="title">Avatar Stage</span>
+        <span class="badge"><span class="dot"></span> VRM 1.0 · canvas placeholder</span>
+        <span class="spacer"></span>
+        <span class="badge" id="fpsBadge"><span class="dot"></span> 60 FPS</span>
+      </div>
+      <div class="stage-wrap" id="stageWrap">
+        <canvas id="stageCanvas" aria-label="Stylised placeholder avatar reacting to MCP motion commands"></canvas>
+        <div class="stage-overlay tl">
+          <span class="overlay-pill">Render loop: 60 FPS Motion Arbiter</span>
+        </div>
+        <div class="stage-overlay tr">
+          <span class="overlay-pill expr-pill" id="stageExprBadge">neutral</span>
+        </div>
+        <div class="stage-overlay bl">MCP semantic intent → blend / damp / priority → VRM update → render</div>
+        <div class="stage-overlay br" id="stageBusBadge">bus seq 0 · 1 subscriber</div>
+      </div>
+      <div class="chips-row">
+        <span class="badge"><span class="dot"></span> SSE connected</span>
+        <span class="badge" id="audioChip" style="border-color:rgba(245,158,11,.45);color:var(--amber)"><span class="dot" style="background:var(--amber)"></span> audio: locked</span>
+        <button class="chip-btn" id="audioBtn" type="button" title="AudioContext requires a user gesture (browser autoplay policy)">Enable audio</button>
+        <span class="spacer" style="flex:1 1 auto"></span>
+        <span class="badge" id="busChip"><span class="dot"></span> bus seq 0</span>
+        <span class="badge"><span class="dot"></span> subscriber 1</span>
+      </div>
+
+      <div class="inspector" aria-label="Live motion inspector">
+        <div class="insp">
+          <div class="k"><span>Emotion</span><span class="prio" id="inspEmotionPrio">prio 30</span></div>
+          <div class="v" id="inspEmotionName">neutral</div>
+          <div class="meter"><i id="inspEmotionBar"></i></div>
+          <div class="s" id="inspEmotionSub">target 0.00 · current 0.00</div>
+        </div>
+        <div class="insp">
+          <div class="k"><span>Look-at</span><span class="prio">prio 20</span></div>
+          <div class="v" id="inspGazeTarget">camera</div>
+          <div class="meter"><i id="inspGazeBar"></i></div>
+          <div class="s" id="inspGazeSub">yaw 0° · pitch 0° · eye→head 5× softer</div>
+        </div>
+        <div class="insp">
+          <div class="k"><span>Gesture</span><span class="prio" id="inspGesturePrio">prio —</span></div>
+          <div class="v" id="inspGestureName">idle</div>
+          <div class="meter"><i id="inspGestureBar"></i></div>
+          <div class="s" id="inspGestureSub">no active gesture</div>
+        </div>
+        <div class="insp">
+          <div class="k"><span>Cooldowns</span><span class="prio">server admission</span></div>
+          <div class="v" style="font-size:12px" id="inspCooldownTitle">none active</div>
+          <div class="cooldown-chips" id="inspCooldownChips"><span class="cooldown-chip none">all gestures/emotions ready</span></div>
+        </div>
+        <div class="insp">
+          <div class="k"><span>Speech</span><span class="prio">prio 40</span></div>
+          <div class="v" id="inspSpeechState">idle</div>
+          <div class="meter ok"><i id="inspSpeechBar"></i></div>
+          <div class="s" id="inspSpeechSub">audio locked · user gesture required</div>
+        </div>
+        <div class="insp">
+          <div class="k"><span>Bus / ack</span><span class="prio">sse-v1</span></div>
+          <div class="v" id="inspBusState">seq 0</div>
+          <div class="meter ok"><i id="inspBusBar" style="width:100%"></i></div>
+          <div class="s" id="inspBusSub">subscribers 1 · last ack —</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-label="MCP tool call log">
+      <div class="card-head">
+        <span class="title">MCP tool calls</span>
+        <span class="badge"><span class="dot"></span> live</span>
+        <span class="spacer"></span>
+        <div class="log-tools">
+          <button class="btn ghost tiny" id="clearLog" type="button">Clear log</button>
+        </div>
+      </div>
+      <div class="log-scroll" id="logScroll">
+        <div class="log-empty" id="logEmpty">No calls yet. Press a <strong>Call tool</strong> button on the right to see the request, <code>CallToolResult</code>, bus event and browser ack.</div>
+        <div id="logList"></div>
+      </div>
+    </section>
+  </div>
+
+  <aside class="col">
+    <section class="card" aria-label="MCP tool controls">
+      <div class="card-head">
+        <span class="title">MCP Tool Controls</span>
+        <span class="spacer"></span>
+        <span class="badge">LLM sends semantic intent only</span>
+      </div>
+      <div class="card-body" style="padding:0">
+
+        <div class="tool-panel">
+          <div class="tool-head"><span class="tool-name">express_emotion</span><span class="tool-tag">priority 30 · k attack 8 / release 5</span></div>
+          <div class="pill-row" id="emotionPills" role="group" aria-label="Emotion"></div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="intensityRange">intensity <output id="intensityOut">0.70</output></label>
+              <input id="intensityRange" type="range" min="0" max="1" step="0.05" value="0.7">
+            </div>
+            <div class="field">
+              <label for="holdInput">hold_sec</label>
+              <input id="holdInput" type="number" min="0.2" max="30" step="0.1" value="3">
+            </div>
+          </div>
+          <div class="action-row">
+            <button class="btn primary" id="callEmotion" type="button">Call express_emotion</button>
+            <span class="hint" style="margin:0">default intensity <code>0.7</code></span>
+          </div>
+          <div class="neg-row">
+            <button class="btn ghost tiny" id="negEmotion" type="button">Negative: emotion "ecstatic"</button>
+            <button class="btn ghost tiny" id="negIntensity" type="button">Negative: intensity 1.5</button>
+          </div>
+        </div>
+
+        <div class="tool-panel">
+          <div class="tool-head"><span class="tool-name">play_gesture</span><span class="tool-tag">priority 1..100 · 2 variants</span></div>
+          <div class="pill-row" id="gesturePills" role="group" aria-label="Gesture"></div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="priorityRange">priority <output id="priorityOut">50</output></label>
+              <input id="priorityRange" type="range" min="1" max="100" step="1" value="50">
+            </div>
+            <div class="field" style="justify-content:flex-end">
+              <label>&nbsp;</label>
+              <button class="btn primary" id="callGesture" type="button">Call play_gesture</button>
+            </div>
+          </div>
+          <div class="neg-row">
+            <button class="btn ghost tiny" id="negGesture" type="button">Negative: gesture "backflip"</button>
+            <button class="btn ghost tiny" id="demoPriority" type="button">Demo: high→low priority</button>
+          </div>
+          <div class="hint">Wave it twice quickly to see <code>cooldown_active</code>. High→low demo calls <code>celebrate (80)</code> then <code>nod (20)</code>; the browser arbiter acks <code>suppressed / lower_priority</code>.</div>
+        </div>
+
+        <div class="tool-panel">
+          <div class="tool-head"><span class="tool-name">look_at</span><span class="tool-tag">eye-first saccade · head spring 5× softer</span></div>
+          <div class="pill-row" id="lookPills" role="group" aria-label="Look-at target"></div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="lookDuration">duration_sec</label>
+              <input id="lookDuration" type="number" min="0.2" max="30" step="0.1" value="2">
+            </div>
+            <div class="field" style="justify-content:flex-end">
+              <label>&nbsp;</label>
+              <button class="btn primary" id="callLook" type="button">Call look_at</button>
+            </div>
+          </div>
+          <div class="neg-row">
+            <button class="btn ghost tiny" id="negLook" type="button">Negative: target "ceiling"</button>
+          </div>
+        </div>
+
+        <div class="tool-panel">
+          <div class="tool-head"><span class="tool-name">speak</span><span class="tool-tag">visemes aa ih ou ee oh</span></div>
+          <div class="field-grid">
+            <div class="field">
+              <label for="utteranceInput">utterance_id</label>
+              <input id="utteranceInput" type="text" value="utt-0001" maxlength="64" spellcheck="false">
+            </div>
+            <div class="field">
+              <label for="speakEmotion">emotion_hint (optional)</label>
+              <select id="speakEmotion"><option value="">— none —</option></select>
+            </div>
+          </div>
+          <div class="field" style="margin-bottom:7px">
+            <label for="speakText">text <span style="color:var(--muted)">max 2000 bytes · secret-scanned</span></label>
+            <input id="speakText" type="text" value="Hello Victor, I am online and ready." maxlength="2000">
+          </div>
+          <div class="check-row">
+            <label><input id="interruptCheck" type="checkbox"> interrupt</label>
+            <span class="hint" style="margin:0">audio requires the <strong>Enable audio</strong> user gesture ↑</span>
+          </div>
+          <div class="action-row">
+            <button class="btn primary" id="callSpeak" type="button">Call speak</button>
+          </div>
+          <div class="neg-row">
+            <button class="btn ghost tiny" id="negSecret" type="button">Negative: secret-like text</button>
+            <button class="btn ghost tiny" id="negEmpty" type="button">Negative: empty text</button>
+            <button class="btn ghost tiny" id="negOversize" type="button">Negative: 2001-byte text</button>
+          </div>
+          <div class="hint">Click <strong>Call speak</strong> twice quickly (interrupt off) to see <code>accepted: false / utterance_active</code>. With <code>interrupt</code> on, <code>speech.cancel</code> is emitted before the new speech.</div>
+        </div>
+
+        <div class="tool-panel">
+          <div class="tool-head"><span class="tool-name">idle</span><span class="tool-tag">priority 10 · baseline posture</span></div>
+          <div class="pill-row" id="idlePills" role="group" aria-label="Idle mood posture"></div>
+          <div class="action-row">
+            <button class="btn primary" id="callIdle" type="button">Call idle</button>
+          </div>
+          <div class="hint">Resets transient gesture, emotion, look-at and non-interrupt speech; updates baseline breathing, sway and blink posture.</div>
+        </div>
+
+      </div>
+    </section>
+
+    <section class="card" aria-label="avatar capabilities resource" id="capsCard">
+      <div class="card-head">
+        <span class="title">MCP Resource</span>
+        <span class="tool-name" style="font-size:11.5px">avatar://capabilities</span>
+        <span class="spacer"></span>
+        <button class="btn tiny" id="readCaps" type="button">Read resource</button>
+      </div>
+      <div class="caps-body" id="capsBody"></div>
+    </section>
+  </aside>
+</main>
+
+<div class="footer">
+  <strong>Try this flow:</strong>
+  <span>express_emotion happy → play_gesture wave twice (cooldown) → high→low priority demo (arbiter suppression) → look_at left 2s → enable audio → speak → idle curious</span>
+  <span class="sep">•</span>
+  <span>Negative buttons show <code>CallToolResult.isError</code> and never emit a bus command.</span>
+  <span class="sep">•</span>
+  <span>Mirrors <code>docs/avatar-motion-spec.md</code>.</span>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---------------------------------------------------------------------------------------
+  // Single source of truth for this mockup (mirrors docs/avatar-motion-spec.md §5.4)
+  // ---------------------------------------------------------------------------------------
+  const CAPABILITIES = {
+    schema_version: 1,
+    catalog_version: '2026-12-26.1',
+    protocol: {
+      stdio: '2024-11-05',
+      http_streamable: '2025-03-26',
+      bus: 'sse-v1',
+      envelope_version: 1
+    },
+    model: {
+      format: 'vrm',
+      spec: '1.0',
+      rig: ['humanoid'],
+      default_asset: '/avatar/placeholder.vrm',
+      fallback: 'svg-2d',
+      local_only: true,
+      allowed_asset_prefix: '/avatar/'
+    },
+    expressions: {
+      emotions: ['neutral', 'happy', 'angry', 'sad', 'relaxed', 'surprised'],
+      default_intensity: 0.7,
+      intensity_range: [0.0, 1.0],
+      hold_sec_range: [0.2, 30.0],
+      default_hold_sec: 3.0,
+      priority: 30,
+      attack_k: 8.0,
+      release_k: 5.0,
+      cooldown_ms: {
+        neutral: 500, happy: 800, surprised: 800, relaxed: 800, sad: 1000, angry: 1000
+      },
+      override_flags: {
+        happy: 'none', angry: 'none', sad: 'none', relaxed: 'none', surprised: 'block_blink'
+      }
+    },
+    gestures: {
+      clips: ['nod', 'shake_head', 'wave', 'shrug', 'think', 'present', 'thumbs_up', 'celebrate'],
+      variants_per_clip: 2,
+      priority_range: [1, 100],
+      default_priority: 50,
+      cooldown_ms: {
+        nod: 2000, shake_head: 2000, shrug: 2500, think: 3000,
+        present: 2500, thumbs_up: 2500, wave: 4000, celebrate: 4000
+      }
+    },
+    look_at: {
+      targets: ['camera', 'left', 'right', 'up', 'down'],
+      default_target: 'camera',
+      duration_sec_range: [0.2, 30.0],
+      default_duration_sec: 2.0,
+      target_degrees: {
+        camera: { yaw: 0, pitch: 0 },
+        left: { yaw: -28, pitch: 0 },
+        right: { yaw: 28, pitch: 0 },
+        up: { yaw: 0, pitch: 18 },
+        down: { yaw: 0, pitch: -18 }
+      },
+      yaw_limit_deg: 35,
+      pitch_limit_deg: 20,
+      priority: 20
+    },
+    speak: {
+      visemes: ['aa', 'ih', 'ou', 'ee', 'oh'],
+      max_utterance_id_bytes: 64,
+      max_text_bytes: 2000,
+      priority: 40,
+      interrupt_priority: 90,
+      audio_requires_user_gesture: true,
+      lipsync_modes: ['tts_phoneme_timeline', 'three-vrm-lip-sync'],
+      default_lipsync_mode: 'three-vrm-lip-sync'
+    },
+    idle: {
+      mood_postures: ['neutral', 'relaxed', 'attentive', 'curious', 'tired', 'playful'],
+      priority: 10,
+      blink_per_min_range: [8, 20],
+      breath_hz: 0.18,
+      saccade_rate_per_sec: [0.3, 1.2]
+    },
+    limits: {
+      tool_calls_per_sec: 20,
+      bus_ring_events: 64,
+      max_ack_bytes: 4096,
+      max_static_model_bytes: 16777216
+    },
+    brain: {
+      emotion_default_intensity: 0.7,
+      preferred_emotions_for_speech: ['happy', 'relaxed', 'neutral']
+    },
+    defaults: { idle_mood_posture: 'neutral', look_at_target: 'camera', emotion: 'neutral' }
+  };
+
+  const GESTURE_DURATION_MS = {
+    nod: 1100, shake_head: 1200, wave: 1700, shrug: 1400,
+    think: 2000, present: 1600, thumbs_up: 1500, celebrate: 1900
+  };
+
+  const VISEME_SHAPE = {
+    aa: { open: 0.85, width: 1.00 },
+    ih: { open: 0.32, width: 1.22 },
+    ou: { open: 0.55, width: 0.62 },
+    ee: { open: 0.28, width: 1.35 },
+    oh: { open: 0.68, width: 0.72 }
+  };
+  const VISEME_FREQ = { aa: 215, ih: 305, ou: 180, ee: 340, oh: 250 };
+
+  const EMOTION_FEATURES = {
+    neutral:   { smile: 0.00,  browTilt: 0.00,  browUp: 0.00,  eyeScale: 1.00, mouthOpen: 0.00, blush: 0.00, gazeDown: 0.0 },
+    happy:     { smile: 0.85,  browTilt: -0.08, browUp: 0.18,  eyeScale: 0.90, mouthOpen: 0.10, blush: 0.65, gazeDown: 0.0 },
+    angry:     { smile: -0.65, browTilt: 0.90,  browUp: -0.15, eyeScale: 0.84, mouthOpen: 0.10, blush: 0.00, gazeDown: 0.0 },
+    sad:       { smile: -0.55, browTilt: -0.70, browUp: 0.10,  eyeScale: 0.78, mouthOpen: 0.04, blush: 0.00, gazeDown: 0.6 },
+    relaxed:   { smile: 0.25,  browTilt: -0.05, browUp: 0.05,  eyeScale: 0.55, mouthOpen: 0.02, blush: 0.15, gazeDown: 0.0 },
+    surprised: { smile: 0.00,  browTilt: 0.00,  browUp: 0.95,  eyeScale: 1.18, mouthOpen: 0.55, blush: 0.00, gazeDown: 0.0 }
+  };
+
+  const POSTURES = {
+    neutral:   { headTilt: 0,  headDY: 0,  shoulderRaise: 0,  eyeBias: 0.00,  smile: 0.00, browUp: 0.00, sway: 1.00, breathAmp: 1.00 },
+    relaxed:   { headTilt: 2,  headDY: 3,  shoulderRaise: -7, eyeBias: -0.14, smile: 0.16, browUp: 0.00, sway: 1.25, breathAmp: 1.15 },
+    attentive: { headTilt: 0,  headDY: -2, shoulderRaise: 3,  eyeBias: 0.06,  smile: 0.00, browUp: 0.06, sway: 0.80, breathAmp: 1.00 },
+    curious:   { headTilt: -7, headDY: -2, shoulderRaise: 1,  eyeBias: 0.08,  smile: 0.06, browUp: 0.14, sway: 1.00, breathAmp: 1.00 },
+    tired:     { headTilt: 4,  headDY: 5,  shoulderRaise: -9, eyeBias: -0.34, smile: -0.08, browUp: -0.05, sway: 0.70, breathAmp: 1.25 },
+    playful:   { headTilt: 6,  headDY: -1, shoulderRaise: 2,  eyeBias: 0.04,  smile: 0.20, browUp: 0.10, sway: 1.50, breathAmp: 1.05 }
+  };
+
+  // ---------------------------------------------------------------------------------------
+  // Small utilities and DOM helpers
+  // ---------------------------------------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const smoothstep = (a, b, x) => {
+    const t = clamp((x - a) / (b - a), 0, 1);
+    return t * t * (3 - 2 * t);
+  };
+  const DEG = Math.PI / 180;
+  const nowPerf = () => performance.now();
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+  function chip(text, extraClass) {
+    return el('span', 'caps-chip' + (extraClass ? ' ' + extraClass : ''), text);
+  }
+  let toastTimer = null;
+  function toast(message) {
+    const t = $('toast');
+    t.textContent = message;
+    t.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => t.classList.remove('show'), 2400);
+  }
+  function timestamp() {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    const ms = String(d.getMilliseconds()).padStart(3, '0');
+    return `${hh}:${mm}:${ss}.${ms}`;
+  }
+  function compactArgs(args) {
+    try {
+      const s = JSON.stringify(args);
+      return s.length > 78 ? s.slice(0, 75) + '…' : s;
+    } catch (_) {
+      return String(args);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Mock state: server (admission/cooldowns/bus) + browser (arbiter/renderer)
+  // ---------------------------------------------------------------------------------------
+  function createState() {
+    const weights = {};
+    for (const e of CAPABILITIES.expressions.emotions) weights[e] = 0;
+    return {
+      bus: { seq: 0, subscribers: 1, ring: 64, lastAck: null },
+      callCounter: 0,
+      rateTimes: [],
+      serverCooldowns: { emotions: {}, gestures: {} },
+      emotion: {
+        activeName: 'neutral',
+        requestedIntensity: 0,
+        holdUntil: 0,
+        priority: CAPABILITIES.expressions.priority,
+        tempHint: null, // { name, intensity, until }
+        weights
+      },
+      gesture: {
+        active: null,
+        priority: 0,
+        start: 0,
+        end: 0,
+        duration: 0,
+        variant: 0,
+        lastVariant: {}
+      },
+      gaze: {
+        target: 'camera',
+        until: 0,
+        eyeYaw: 0,
+        eyePitch: 0,
+        headYaw: 0,
+        headPitch: 0,
+        vHeadYaw: 0,
+        vHeadPitch: 0,
+        microX: 0,
+        microY: 0,
+        microNext: 0
+      },
+      idle: { posture: 'neutral' },
+      speech: {
+        active: false,
+        utteranceId: null,
+        text: '',
+        startMs: 0,
+        endMs: 0,
+        durationMs: 0,
+        visemes: [],
+        interrupt: false,
+        effectivePriority: 40,
+        emotionHint: null,
+        currentViseme: null,
+        curOpen: 0,
+        curWidth: 1,
+        lastBlipIndex: -1
+      },
+      audio: { unlocked: false, ctx: null, available: true },
+      blink: { open: 1, active: false, start: 0, duration: 140, nextAt: nowPerf() + 2400, doubleAt: 0, pendingDouble: false, times: [] },
+      fps: 60,
+      logEntries: [],
+      lastResultStatus: '—'
+    };
+  }
+  let state = createState();
+
+  // ---------------------------------------------------------------------------------------
+  // Capabilities panel rendering
+  // ---------------------------------------------------------------------------------------
+  function renderCapabilities() {
+    const body = $('capsBody');
+    body.replaceChildren();
+
+    const meta = el('div', 'caps-meta');
+    meta.append(
+      el('span', 'badge mock', `schema v${CAPABILITIES.schema_version}`),
+      el('span', 'badge', `catalog ${CAPABILITIES.catalog_version}`),
+      el('span', 'badge', `mcp stdio ${CAPABILITIES.protocol.stdio}`),
+      el('span', 'badge', `mcp http ${CAPABILITIES.protocol.http_streamable}`),
+      el('span', 'badge', `bus ${CAPABILITIES.protocol.bus}`)
+    );
+    body.append(meta);
+
+    const addSection = (label, build) => {
+      const sec = el('div', 'caps-section');
+      sec.append(el('div', 'caps-label', label));
+      build(sec);
+      body.append(sec);
+    };
+    const addChips = (sec, items) => {
+      const row = el('div', 'caps-chips');
+      sec.append(row);
+      return row;
+    };
+
+    addSection('Expressions · express_emotion', (sec) => {
+      const row = addChips(sec);
+      for (const emotion of CAPABILITIES.expressions.emotions) {
+        const c = chip(emotion + ' ');
+        c.append(el('em', '', `${CAPABILITIES.expressions.cooldown_ms[emotion]}ms`));
+        row.append(c);
+      }
+      const kv = el('div', 'caps-kv');
+      kv.append('default intensity ', el('code', '', String(CAPABILITIES.expressions.default_intensity)),
+        ' · range ', el('code', '', CAPABILITIES.expressions.intensity_range.join('..')),
+        ' · hold ', el('code', '', `${CAPABILITIES.expressions.hold_sec_range[0]}..${CAPABILITIES.expressions.hold_sec_range[1]}s`),
+        ' · attack k=', el('code', '', String(CAPABILITIES.expressions.attack_k)),
+        ' release k=', el('code', '', String(CAPABILITIES.expressions.release_k)));
+      sec.append(kv);
+    });
+
+    addSection('Gestures · play_gesture', (sec) => {
+      const row = addChips(sec);
+      for (const g of CAPABILITIES.gestures.clips) {
+        const c = chip(g + ' ');
+        c.append(el('em', '', `${CAPABILITIES.gestures.cooldown_ms[g]}ms`));
+        row.append(c);
+      }
+      const kv = el('div', 'caps-kv');
+      kv.append('priority ', el('code', '', CAPABILITIES.gestures.priority_range.join('..')),
+        ' (default ', el('code', '', String(CAPABILITIES.gestures.default_priority)), ') · ',
+        el('code', '', `${CAPABILITIES.gestures.variants_per_clip} variants`), ' per clip · non-repeating');
+      sec.append(kv);
+    });
+
+    addSection('Look-at · look_at', (sec) => {
+      const row = addChips(sec);
+      for (const target of CAPABILITIES.look_at.targets) {
+        const d = CAPABILITIES.look_at.target_degrees[target];
+        row.append(chip(`${target} ${d.yaw}°,${d.pitch}°`));
+      }
+      const kv = el('div', 'caps-kv');
+      kv.append('duration ', el('code', '', `${CAPABILITIES.look_at.duration_sec_range[0]}..${CAPABILITIES.look_at.duration_sec_range[1]}s`),
+        ' · yaw limit ', el('code', '', `±${CAPABILITIES.look_at.yaw_limit_deg}°`),
+        ' · pitch limit ', el('code', '', `±${CAPABILITIES.look_at.pitch_limit_deg}°`),
+        ' · eye-first, head spring 5× softer');
+      sec.append(kv);
+    });
+
+    addSection('Speak · speak', (sec) => {
+      const row = addChips(sec);
+      for (const v of CAPABILITIES.speak.visemes) row.append(chip(v, 'accent'));
+      const kv = el('div', 'caps-kv');
+      kv.append('max text ', el('code', '', `${CAPABILITIES.speak.max_text_bytes} B`),
+        ' · utterance_id ', el('code', '', `1..${CAPABILITIES.speak.max_utterance_id_bytes}`),
+        ' · audio requires user gesture: ', el('code', '', String(CAPABILITIES.speak.audio_requires_user_gesture)));
+      sec.append(kv);
+      const kv2 = el('div', 'caps-kv');
+      kv2.append('lipsync modes ', el('code', '', CAPABILITIES.speak.lipsync_modes.join(' · ')),
+        ' · default ', el('code', '', CAPABILITIES.speak.default_lipsync_mode));
+      sec.append(kv2);
+    });
+
+    addSection('Idle · idle', (sec) => {
+      const row = addChips(sec);
+      for (const p of CAPABILITIES.idle.mood_postures) row.append(chip(p));
+      const kv = el('div', 'caps-kv');
+      kv.append('blink ', el('code', '', `${CAPABILITIES.idle.blink_per_min_range.join('–')} /min`),
+        ' · breath ', el('code', '', `${CAPABILITIES.idle.breath_hz} Hz`),
+        ' · saccades ', el('code', '', `${CAPABILITIES.idle.saccade_rate_per_sec.join('–')} /s`));
+      sec.append(kv);
+    });
+
+    addSection('Limits & assets', (sec) => {
+      const kv = el('div', 'caps-kv');
+      kv.append('tool calls ', el('code', '', `${CAPABILITIES.limits.tool_calls_per_sec}/s`),
+        ' · bus ring ', el('code', '', `${CAPABILITIES.limits.bus_ring_events} events`),
+        ' · max static model ', el('code', '', `${Math.round(CAPABILITIES.limits.max_static_model_bytes / 1048576)} MiB`));
+      sec.append(kv);
+      const kv2 = el('div', 'caps-kv');
+      kv2.append('asset prefix ', el('code', '', CAPABILITIES.model.allowed_asset_prefix),
+        ' · local_only ', el('code', '', String(CAPABILITIES.model.local_only)),
+        ' · fallback ', el('code', '', CAPABILITIES.model.fallback));
+      sec.append(kv2);
+    });
+
+    const details = el('details');
+    details.append(el('summary', '', 'Raw JSON payload'));
+    const pre = el('pre', 'caps-raw', JSON.stringify(CAPABILITIES, null, 2));
+    details.append(pre);
+    body.append(details);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Controls: populate pills/options from the capabilities catalog
+  // ---------------------------------------------------------------------------------------
+  const ui = {
+    emotion: 'neutral',
+    gesture: 'wave',
+    look: 'camera',
+    idle: 'neutral'
+  };
+
+  function bindPills(containerId, values, selected, onSelect) {
+    const container = $(containerId);
+    container.replaceChildren();
+    for (const value of values) {
+      const btn = el('button', 'pill', value);
+      btn.type = 'button';
+      btn.dataset.value = value;
+      btn.setAttribute('aria-pressed', value === selected ? 'true' : 'false');
+      if (value === selected) btn.classList.add('on');
+      btn.addEventListener('click', () => {
+        container.querySelectorAll('.pill').forEach((p) => {
+          p.classList.remove('on');
+          p.setAttribute('aria-pressed', 'false');
+        });
+        btn.classList.add('on');
+        btn.setAttribute('aria-pressed', 'true');
+        onSelect(value);
+      });
+      container.append(btn);
+    }
+  }
+
+  function buildControls() {
+    bindPills('emotionPills', CAPABILITIES.expressions.emotions, ui.emotion, (v) => { ui.emotion = v; });
+    bindPills('gesturePills', CAPABILITIES.gestures.clips, ui.gesture, (v) => { ui.gesture = v; });
+    bindPills('lookPills', CAPABILITIES.look_at.targets, ui.look, (v) => { ui.look = v; });
+    bindPills('idlePills', CAPABILITIES.idle.mood_postures, ui.idle, (v) => { ui.idle = v; });
+
+    const hintSelect = $('speakEmotion');
+    for (const emotion of CAPABILITIES.expressions.emotions) {
+      const opt = el('option', '', emotion);
+      opt.value = emotion;
+      hintSelect.append(opt);
+    }
+
+    $('intensityRange').addEventListener('input', (e) => {
+      $('intensityOut').textContent = Number(e.target.value).toFixed(2);
+    });
+    $('priorityRange').addEventListener('input', (e) => {
+      $('priorityOut').textContent = String(e.target.value);
+    });
+
+    $('callEmotion').addEventListener('click', () => {
+      callTool('express_emotion', {
+        emotion: ui.emotion,
+        intensity: Number($('intensityRange').value),
+        hold_sec: Number($('holdInput').value)
+      });
+    });
+    $('negEmotion').addEventListener('click', () => {
+      callTool('express_emotion', { emotion: 'ecstatic', intensity: 0.7, hold_sec: 3 });
+    });
+    $('negIntensity').addEventListener('click', () => {
+      callTool('express_emotion', { emotion: 'happy', intensity: 1.5, hold_sec: 3 });
+    });
+
+    $('callGesture').addEventListener('click', () => {
+      callTool('play_gesture', { gesture: ui.gesture, priority: Number($('priorityRange').value) });
+    });
+    $('negGesture').addEventListener('click', () => {
+      callTool('play_gesture', { gesture: 'backflip', priority: 50 });
+    });
+    $('demoPriority').addEventListener('click', () => {
+      callTool('play_gesture', { gesture: 'celebrate', priority: 80 });
+      callTool('play_gesture', { gesture: 'nod', priority: 20 });
+    });
+
+    $('callLook').addEventListener('click', () => {
+      callTool('look_at', { target: ui.look, duration_sec: Number($('lookDuration').value) });
+    });
+    $('negLook').addEventListener('click', () => {
+      callTool('look_at', { target: 'ceiling', duration_sec: 2 });
+    });
+
+    $('callSpeak').addEventListener('click', () => {
+      const args = {
+        utterance_id: $('utteranceInput').value,
+        text: $('speakText').value,
+        interrupt: $('interruptCheck').checked
+      };
+      const hint = $('speakEmotion').value;
+      if (hint) args.emotion_hint = hint;
+      const before = $('utteranceInput').value;
+      const result = callTool('speak', args);
+      if (result && result.accepted) {
+        const m = /^(.*?)(\d+)$/.exec(before);
+        if (m) {
+          const nextNum = String(Number(m[2]) + 1).padStart(m[2].length, '0');
+          $('utteranceInput').value = m[1] + nextNum;
+        }
+      }
+    });
+    $('negSecret').addEventListener('click', () => {
+      // Synthetic fixture for the real core scanner rules (not a credential).
+      const syntheticValue = ['Zx9', 'Qw8', 'Er7', 'Ty6', 'Ui5', 'Op4', 'As3', 'Df2'].join('');
+      callTool('speak', {
+        utterance_id: 'utt-secret',
+        text: 'api_key = ' + syntheticValue,
+        interrupt: false
+      });
+    });
+    $('negEmpty').addEventListener('click', () => {
+      callTool('speak', { utterance_id: 'utt-empty', text: '   ', interrupt: false });
+    });
+    $('negOversize').addEventListener('click', () => {
+      callTool('speak', { utterance_id: 'utt-long', text: 'a'.repeat(2001), interrupt: false });
+    });
+
+    $('callIdle').addEventListener('click', () => {
+      callTool('idle', { mood_posture: ui.idle });
+    });
+
+    $('readCaps').addEventListener('click', () => readCapabilities(true));
+    $('clearLog').addEventListener('click', () => {
+      state.logEntries = [];
+      $('logList').replaceChildren();
+      $('logEmpty').style.display = '';
+    });
+    $('audioBtn').addEventListener('click', enableAudio);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Audio unlock (must happen inside the click handler — browser autoplay policy)
+  // ---------------------------------------------------------------------------------------
+  function setAudioChip(text, tone) {
+    const chipEl = $('audioChip');
+    chipEl.replaceChildren();
+    const dot = el('span', 'dot');
+    dot.style.background = tone === 'ok' ? 'var(--ok)' : 'var(--amber)';
+    chipEl.style.borderColor = tone === 'ok' ? 'rgba(52,211,153,.45)' : 'rgba(245,158,11,.45)';
+    chipEl.style.color = tone === 'ok' ? 'var(--ok)' : 'var(--amber)';
+    chipEl.append(dot, ' ' + text);
+  }
+
+  function enableAudio() {
+    if (state.audio.unlocked) {
+      toast('Audio already unlocked by user gesture');
+      return;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) {
+      state.audio.available = false;
+      state.audio.unlocked = false;
+      setAudioChip('audio: unavailable', 'warn');
+      toast('Web Audio is not available in this browser');
+      return;
+    }
+    let ctx;
+    try {
+      ctx = new Ctx();
+    } catch (err) {
+      state.audio.available = false;
+      state.audio.unlocked = false;
+      setAudioChip('audio: unavailable', 'warn');
+      toast('Could not create AudioContext: ' + (err && err.message ? err.message : err));
+      return;
+    }
+    state.audio.ctx = ctx;
+    state.audio.unlocked = true;
+    try {
+      const resume = ctx.resume ? ctx.resume() : Promise.resolve();
+      Promise.resolve(resume).catch(() => {});
+    } catch (_) {
+      /* context exists; playback remains best-effort in this mockup */
+    }
+    setAudioChip('audio: ready (user gesture)', 'ok');
+    $('audioBtn').textContent = 'Audio enabled';
+    $('audioBtn').classList.add('on');
+    toast('AudioContext unlocked by user gesture — speak() will now be audible');
+  }
+
+  function playBlip(viseme) {
+    const ctx = state.audio.ctx;
+    if (!state.audio.unlocked || !ctx || ctx.state === 'closed') return;
+    try {
+      const t = ctx.currentTime;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(VISEME_FREQ[viseme] || 220, t);
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.035, t + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.115);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 0.13);
+    } catch (_) {
+      /* audio is best-effort in the mockup */
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Mock MCP server: validation, admission, cooldowns, bus emission
+  // ---------------------------------------------------------------------------------------
+  const TOOL_NAMES = ['express_emotion', 'play_gesture', 'look_at', 'speak', 'idle'];
+
+  function isNum(v) { return typeof v === 'number' && Number.isFinite(v); }
+  function isInt(v) { return typeof v === 'number' && Number.isInteger(v); }
+  function utf8Bytes(s) { return new TextEncoder().encode(s).length; }
+  function hasControlChars(s) { return /[\u0000-\u001f\u007f]/.test(s); }
+  function looksSecretLike(s) {
+    // Mirrors the high-signal rules in crates/rusty-ai-core/src/secrets.rs.
+    const specific = [
+      /sk-ant-[A-Za-z0-9_-]{20,}/,
+      /sk-[A-Za-z0-9_-]{20,}/,
+      /ghp_[A-Za-z0-9]{30,}/,
+      /github_pat_[A-Za-z0-9_]{20,}/,
+      /gh[ousr]_[A-Za-z0-9]{30,}/,
+      /hf_[A-Za-z0-9]{20,}/,
+      /(?:AKIA|ASIA)[0-9A-Z]{16}/,
+      /xox[baprs]-[A-Za-z0-9-]{10,}/,
+      /-----BEGIN (?:(?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY)-----/
+    ];
+    if (specific.some((re) => re.test(s))) return true;
+    const generic = /\b(?:aws_secret_access_key|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?token|client[_-]?secret)\s*[:=]\s*["']?([A-Za-z0-9/+=_-]{24,})["']?/i;
+    const match = generic.exec(s);
+    if (!match) return false;
+    const value = match[1];
+    const lower = value.toLowerCase();
+    if (['example', 'placeholder', 'dummy', 'your_', 'changeme'].some((needle) => lower.includes(needle))) return false;
+    return new Set(value).size >= 4;
+  }
+  function hasExtraKeys(obj, allowed) {
+    return Object.keys(obj).some((k) => !allowed.includes(k));
+  }
+
+  class ToolFailure extends Error {
+    constructor(code, message, field, allowed) {
+      super(message);
+      this.code = code;
+      this.field = field || null;
+      this.allowed = allowed || null;
+    }
+  }
+
+  function fail(code, message, field, allowed) {
+    throw new ToolFailure(code, message, field, allowed);
+  }
+
+  function validateTool(name, rawArgs) {
+    if (!TOOL_NAMES.includes(name)) {
+      fail('unknown_tool', `unknown tool '${name}'`, 'name', TOOL_NAMES);
+    }
+    if (rawArgs === null || typeof rawArgs !== 'object' || Array.isArray(rawArgs)) {
+      fail('invalid_params', 'arguments must be a JSON object');
+    }
+    const args = rawArgs;
+    if (name === 'express_emotion') {
+      if (hasExtraKeys(args, ['emotion', 'intensity', 'hold_sec'])) {
+        fail('invalid_params', 'unknown field in arguments');
+      }
+      if (typeof args.emotion !== 'string') {
+        fail('invalid_params', 'emotion is required and must be a string', 'emotion');
+      }
+      const emotions = CAPABILITIES.expressions.emotions;
+      if (!emotions.includes(args.emotion)) {
+        fail('unsupported_emotion', `unsupported emotion '${args.emotion}'`, 'emotion', emotions);
+      }
+      const intensity = args.intensity === undefined ? CAPABILITIES.expressions.default_intensity : args.intensity;
+      if (!isNum(intensity)) fail('invalid_params', 'intensity must be a number', 'intensity');
+      if (intensity < 0 || intensity > 1) {
+        fail('intensity_out_of_range', 'intensity must be within 0.0..=1.0', 'intensity');
+      }
+      const hold = args.hold_sec === undefined ? CAPABILITIES.expressions.default_hold_sec : args.hold_sec;
+      if (!isNum(hold)) fail('invalid_params', 'hold_sec must be a number', 'hold_sec');
+      if (hold < 0.2 || hold > 30) {
+        fail('duration_out_of_range', 'hold_sec must be within 0.2..=30.0', 'hold_sec');
+      }
+      return { emotion: args.emotion, intensity, hold_sec: hold };
+    }
+    if (name === 'play_gesture') {
+      if (hasExtraKeys(args, ['gesture', 'priority'])) {
+        fail('invalid_params', 'unknown field in arguments');
+      }
+      if (typeof args.gesture !== 'string') {
+        fail('invalid_params', 'gesture is required and must be a string', 'gesture');
+      }
+      const clips = CAPABILITIES.gestures.clips;
+      if (!clips.includes(args.gesture)) {
+        fail('unsupported_gesture', `unsupported gesture '${args.gesture}'`, 'gesture', clips);
+      }
+      const priority = args.priority === undefined ? CAPABILITIES.gestures.default_priority : args.priority;
+      if (!isInt(priority)) fail('invalid_params', 'priority must be an integer', 'priority');
+      if (priority < 1 || priority > 100) {
+        fail('priority_out_of_range', 'priority must be within 1..=100', 'priority');
+      }
+      return { gesture: args.gesture, priority };
+    }
+    if (name === 'look_at') {
+      if (hasExtraKeys(args, ['target', 'duration_sec'])) {
+        fail('invalid_params', 'unknown field in arguments');
+      }
+      if (typeof args.target !== 'string') {
+        fail('invalid_params', 'target is required and must be a string', 'target');
+      }
+      const targets = CAPABILITIES.look_at.targets;
+      if (!targets.includes(args.target)) {
+        fail('unsupported_look_target', `unsupported look_at target '${args.target}'`, 'target', targets);
+      }
+      const duration = args.duration_sec === undefined ? CAPABILITIES.look_at.default_duration_sec : args.duration_sec;
+      if (!isNum(duration)) fail('invalid_params', 'duration_sec must be a number', 'duration_sec');
+      if (duration < 0.2 || duration > 30) {
+        fail('duration_out_of_range', 'duration_sec must be within 0.2..=30.0', 'duration_sec');
+      }
+      return { target: args.target, duration_sec: duration };
+    }
+    if (name === 'speak') {
+      if (hasExtraKeys(args, ['utterance_id', 'text', 'interrupt', 'emotion_hint'])) {
+        fail('invalid_params', 'unknown field in arguments');
+      }
+      if (typeof args.utterance_id !== 'string' || args.utterance_id.length === 0) {
+        fail('invalid_params', 'utterance_id is required and must be a string', 'utterance_id');
+      }
+      if (!/^[A-Za-z0-9._:-]{1,64}$/.test(args.utterance_id)) {
+        fail('invalid_utterance_id', 'utterance_id must match ^[A-Za-z0-9._:-]{1,64}$', 'utterance_id');
+      }
+      if (typeof args.text !== 'string') {
+        fail('invalid_params', 'text is required and must be a string', 'text');
+      }
+      if (args.text.trim().length === 0) fail('empty_text', 'text must not be empty after trim', 'text');
+      if (utf8Bytes(args.text) > 2000) fail('text_too_long', 'text exceeds 2000 UTF-8 bytes', 'text');
+      if (hasControlChars(args.text)) fail('invalid_params', 'text must not contain control characters', 'text');
+      if (looksSecretLike(args.text) || looksSecretLike(args.utterance_id)) {
+        fail('secret_detected', 'secret-like content detected in speak text', 'text');
+      }
+      const interrupt = args.interrupt === undefined ? false : args.interrupt;
+      if (typeof interrupt !== 'boolean') fail('invalid_params', 'interrupt must be a boolean', 'interrupt');
+      let emotionHint = null;
+      if (args.emotion_hint !== undefined) {
+        if (typeof args.emotion_hint !== 'string') fail('invalid_params', 'emotion_hint must be a string', 'emotion_hint');
+        if (!CAPABILITIES.expressions.emotions.includes(args.emotion_hint)) {
+          fail('unsupported_emotion', `unsupported emotion_hint '${args.emotion_hint}'`, 'emotion_hint', CAPABILITIES.expressions.emotions);
+        }
+        emotionHint = args.emotion_hint;
+      }
+      return { utterance_id: args.utterance_id, text: args.text, interrupt, emotion_hint: emotionHint };
+    }
+    if (name === 'idle') {
+      if (hasExtraKeys(args, ['mood_posture'])) {
+        fail('invalid_params', 'unknown field in arguments');
+      }
+      if (typeof args.mood_posture !== 'string') {
+        fail('invalid_params', 'mood_posture is required and must be a string', 'mood_posture');
+      }
+      const postures = CAPABILITIES.idle.mood_postures;
+      if (!postures.includes(args.mood_posture)) {
+        fail('unsupported_mood_posture', `unsupported mood_posture '${args.mood_posture}'`, 'mood_posture', postures);
+      }
+      return { mood_posture: args.mood_posture };
+    }
+    fail('unknown_tool', `unknown tool '${name}'`, 'name', TOOL_NAMES);
+  }
+
+  function buildErrorResult(tool, callId, failure) {
+    const error = { code: failure.code, message: failure.message };
+    if (failure.field) error.field = failure.field;
+    if (failure.allowed) error.allowed = failure.allowed;
+    return { ok: false, call_id: callId, tool, error };
+  }
+
+  function nextCallId() {
+    state.callCounter += 1;
+    return 'call-' + String(state.callCounter).padStart(4, '0');
+  }
+
+  function emitCommand(kind, callId, payload) {
+    state.bus.seq += 1;
+    const event = {
+      v: 1,
+      seq: state.bus.seq,
+      ts_ms: Date.now(),
+      type: 'avatar_command',
+      call_id: callId,
+      payload: { kind, ...payload }
+    };
+    return event;
+  }
+
+  function checkRateLimit(now) {
+    const times = state.rateTimes.filter((t) => now - t < 1000);
+    if (times.length >= CAPABILITIES.limits.tool_calls_per_sec) {
+      state.rateTimes = times;
+      return Math.max(1, Math.ceil(1000 - (now - times[0])));
+    }
+    times.push(now);
+    state.rateTimes = times;
+    return 0;
+  }
+
+  function buildVisemeTimeline(text) {
+    const MAX_MS = 8000;
+    const cleaned = text.toLowerCase().replace(/[^a-z\s]/g, ' ');
+    const words = cleaned.split(/\s+/).filter(Boolean);
+    const vowelMap = { a: 'aa', e: 'ee', i: 'ih', o: 'oh', u: 'ou', y: 'ih' };
+    const visemes = [];
+    let t = 0;
+    const pushSegment = (viseme, weight, duration) => {
+      if (visemes.length >= 512 || t >= MAX_MS - 40) return false;
+      const dur = Math.min(duration, MAX_MS - t);
+      visemes.push({ t_ms: t, viseme, weight: Number(weight.toFixed(2)) });
+      t += dur;
+      return true;
+    };
+    for (const word of words) {
+      const vowels = [];
+      for (const ch of word) {
+        if (vowelMap[ch]) vowels.push(vowelMap[ch]);
+      }
+      if (vowels.length === 0) {
+        // consonant-only word: short closed 'ih' movement
+        pushSegment('ih', 0.55, 110);
+        t = Math.min(MAX_MS, t + 45);
+        continue;
+      }
+      vowels.forEach((v, i) => {
+        const dur = 105 + ((word.length + i) % 3) * 30;
+        pushSegment(v, 0.72 + ((i % 2) * 0.16), dur);
+        t = Math.min(MAX_MS, t + 38);
+      });
+      t = Math.min(MAX_MS, t + 34); // word gap
+    }
+    if (visemes.length === 0) {
+      visemes.push({ t_ms: 0, viseme: 'ih', weight: 0.5 });
+      t = 320;
+    }
+    return { visemes, estimated_ms: clamp(Math.max(t + 90, 420), 420, MAX_MS) };
+  }
+
+  function serverCallTool(name, rawArgs, callId) {
+    const now = nowPerf();
+    const wallNow = Date.now();
+    let args;
+    try {
+      args = validateTool(name, rawArgs);
+    } catch (err) {
+      if (err instanceof ToolFailure) {
+        return {
+          result: buildErrorResult(name, callId, err),
+          isError: true,
+          busEvents: [],
+          ack: null
+        };
+      }
+      throw err;
+    }
+
+    // Rate limit (anti-flood).
+    const rateWait = checkRateLimit(now);
+    if (rateWait > 0) {
+      return {
+        result: {
+          ok: true, accepted: false, reason: 'rate_limited', call_id: callId,
+          tool: name, retry_after_ms: rateWait
+        },
+        isError: false, busEvents: [], ack: null
+      };
+    }
+
+    // Server-side admission cooldowns for emotion/gesture.
+    if (name === 'express_emotion') {
+      const until = state.serverCooldowns.emotions[args.emotion] || 0;
+      if (until > now) {
+        const remaining = Math.ceil(until - now);
+        return {
+          result: {
+            ok: true, accepted: false, reason: 'cooldown_active', call_id: callId,
+            tool: name, retry_after_ms: remaining,
+            cooldown: { until_ms: wallNow + remaining, remaining_ms: remaining }
+          },
+          isError: false, busEvents: [], ack: null
+        };
+      }
+      state.serverCooldowns.emotions[args.emotion] = now + CAPABILITIES.expressions.cooldown_ms[args.emotion];
+    }
+    if (name === 'play_gesture') {
+      const until = state.serverCooldowns.gestures[args.gesture] || 0;
+      if (until > now) {
+        const remaining = Math.ceil(until - now);
+        return {
+          result: {
+            ok: true, accepted: false, reason: 'cooldown_active', call_id: callId,
+            tool: name, retry_after_ms: remaining,
+            cooldown: { until_ms: wallNow + remaining, remaining_ms: remaining }
+          },
+          isError: false, busEvents: [], ack: null
+        };
+      }
+      state.serverCooldowns.gestures[args.gesture] = now + CAPABILITIES.gestures.cooldown_ms[args.gesture];
+    }
+
+    // Speech busy check (non-interrupting) uses the estimated window + 150 ms grace.
+    if (name === 'speak' && state.speech.active && now < state.speech.endMs + 150 && !args.interrupt) {
+      return {
+        result: {
+          ok: true, accepted: false, reason: 'utterance_active', call_id: callId,
+          tool: name, active_utterance_id: state.speech.utteranceId,
+          retry_after_ms: Math.max(1, Math.ceil(state.speech.endMs + 150 - now))
+        },
+        isError: false, busEvents: [], ack: null
+      };
+    }
+
+    const busEvents = [];
+    let result;
+    let scheduled;
+
+    if (name === 'express_emotion') {
+      const cooldownMs = CAPABILITIES.expressions.cooldown_ms[args.emotion];
+      const holdMs = Math.round(args.hold_sec * 1000);
+      const ev = emitCommand('motion.express', callId, {
+        effective_priority: CAPABILITIES.expressions.priority,
+        emotion: args.emotion,
+        intensity: args.intensity,
+        hold_ms: holdMs,
+        cooldown_ms: cooldownMs,
+        expires_at_ms: wallNow + holdMs
+      });
+      busEvents.push(ev);
+      scheduled = {
+        emotion: args.emotion, intensity: args.intensity, hold_sec: args.hold_sec,
+        priority: CAPABILITIES.expressions.priority, cooldown_ms: cooldownMs
+      };
+      result = {
+        ok: true, accepted: true, call_id: callId, tool: name, scheduled,
+        cooldown: { until_ms: wallNow + cooldownMs, remaining_ms: 0 },
+        delivered: { subscribers: state.bus.subscribers, bus_seq: ev.seq, bus_seqs: [ev.seq] }
+      };
+    } else if (name === 'play_gesture') {
+      const cooldownMs = CAPABILITIES.gestures.cooldown_ms[args.gesture];
+      const ev = emitCommand('motion.gesture', callId, {
+        gesture: args.gesture,
+        priority: args.priority,
+        effective_priority: args.priority,
+        cooldown_ms: cooldownMs,
+        variant_count: CAPABILITIES.gestures.variants_per_clip,
+        expires_at_ms: wallNow + GESTURE_DURATION_MS[args.gesture]
+      });
+      busEvents.push(ev);
+      scheduled = {
+        gesture: args.gesture, priority: args.priority,
+        variant_count: CAPABILITIES.gestures.variants_per_clip, cooldown_ms: cooldownMs
+      };
+      result = {
+        ok: true, accepted: true, call_id: callId, tool: name, scheduled,
+        cooldown: { until_ms: wallNow + cooldownMs, remaining_ms: 0 },
+        delivered: { subscribers: state.bus.subscribers, bus_seq: ev.seq, bus_seqs: [ev.seq] }
+      };
+    } else if (name === 'look_at') {
+      const durationMs = Math.round(args.duration_sec * 1000);
+      const ev = emitCommand('motion.look_at', callId, {
+        target: args.target,
+        duration_ms: durationMs,
+        effective_priority: CAPABILITIES.look_at.priority,
+        expires_at_ms: wallNow + durationMs
+      });
+      busEvents.push(ev);
+      scheduled = {
+        target: args.target, duration_sec: args.duration_sec,
+        priority: CAPABILITIES.look_at.priority
+      };
+      result = {
+        ok: true, accepted: true, call_id: callId, tool: name, scheduled,
+        delivered: { subscribers: state.bus.subscribers, bus_seq: ev.seq, bus_seqs: [ev.seq] }
+      };
+    } else if (name === 'speak') {
+      const timeline = buildVisemeTimeline(args.text);
+      const effectivePriority = args.interrupt ? CAPABILITIES.speak.interrupt_priority : CAPABILITIES.speak.priority;
+      if (args.interrupt && state.speech.active) {
+        const cancelEv = emitCommand('speech.cancel', callId, {
+          utterance_id: state.speech.utteranceId,
+          reason: 'interrupt'
+        });
+        busEvents.push(cancelEv);
+      }
+      const speechEv = emitCommand('speech.speak', callId, {
+        utterance_id: args.utterance_id,
+        text: args.text,
+        text_bytes: utf8Bytes(args.text),
+        interrupt: args.interrupt,
+        emotion_hint: args.emotion_hint,
+        visemes: timeline.visemes,
+        estimated_ms: timeline.estimated_ms,
+        effective_priority: effectivePriority
+      });
+      busEvents.push(speechEv);
+      scheduled = {
+        utterance_id: args.utterance_id,
+        text_bytes: utf8Bytes(args.text),
+        interrupt: args.interrupt,
+        emotion_hint: args.emotion_hint,
+        viseme_count: timeline.visemes.length,
+        estimated_ms: timeline.estimated_ms,
+        priority: effectivePriority
+      };
+      result = {
+        ok: true, accepted: true, call_id: callId, tool: name, scheduled,
+        audio: { requires_user_gesture: true, mode: 'unknown' },
+        delivered: {
+          subscribers: state.bus.subscribers,
+          bus_seq: speechEv.seq,
+          bus_seqs: busEvents.map((e) => e.seq)
+        }
+      };
+    } else if (name === 'idle') {
+      const ev = emitCommand('motion.idle', callId, {
+        mood_posture: args.mood_posture,
+        effective_priority: CAPABILITIES.idle.priority
+      });
+      busEvents.push(ev);
+      scheduled = { mood_posture: args.mood_posture, priority: CAPABILITIES.idle.priority };
+      result = {
+        ok: true, accepted: true, call_id: callId, tool: name, scheduled,
+        delivered: { subscribers: state.bus.subscribers, bus_seq: ev.seq, bus_seqs: [ev.seq] }
+      };
+    }
+
+    // Deliver to the simulated browser subscriber (synchronous in this mockup).
+    const acks = busEvents.map((ev) => applyCommandToBrowser(ev));
+    const ack = acks.length > 0 ? acks[acks.length - 1] : null;
+
+    return { result, isError: false, busEvents, acks, ack };
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Mock browser subscriber: arbiter priority resolution + state changes
+  // ---------------------------------------------------------------------------------------
+  function makeAck(callId, seq, status, reason, extra) {
+    const ack = {
+      v: 1,
+      type: 'avatar_ack',
+      seq,
+      call_id: callId,
+      status,
+      reason: reason || null,
+      applied_at_ms: Date.now()
+    };
+    if (extra) Object.assign(ack, extra);
+    return ack;
+  }
+
+  function applyCommandToBrowser(event) {
+    const now = nowPerf();
+    const p = event.payload;
+    if (p.kind === 'motion.express') {
+      state.emotion.activeName = p.emotion;
+      state.emotion.requestedIntensity = p.intensity;
+      state.emotion.holdUntil = now + p.hold_ms;
+      state.emotion.priority = p.effective_priority;
+      state.emotion.tempHint = null;
+      if (p.emotion === 'neutral') state.emotion.requestedIntensity = 0;
+      return makeAck(event.call_id, event.seq, 'applied', null);
+    }
+    if (p.kind === 'motion.gesture') {
+      const active = state.gesture.active && now < state.gesture.end;
+      if (active && p.priority < state.gesture.priority) {
+        return makeAck(event.call_id, event.seq, 'suppressed', 'lower_priority');
+      }
+      const lastVariant = state.gesture.lastVariant[p.gesture];
+      const variant = lastVariant === undefined ? 0 : (lastVariant === 0 ? 1 : 0);
+      state.gesture.lastVariant[p.gesture] = variant;
+      state.gesture.active = p.gesture;
+      state.gesture.priority = p.priority;
+      state.gesture.start = now;
+      state.gesture.duration = GESTURE_DURATION_MS[p.gesture] || 1500;
+      state.gesture.end = now + state.gesture.duration;
+      state.gesture.variant = variant;
+      return makeAck(event.call_id, event.seq, 'applied', null);
+    }
+    if (p.kind === 'motion.look_at') {
+      state.gaze.target = p.target;
+      state.gaze.until = now + p.duration_ms;
+      return makeAck(event.call_id, event.seq, 'applied', null);
+    }
+    if (p.kind === 'speech.cancel') {
+      cancelSpeech();
+      if (p.reason === 'interrupt') cancelTransientGestureForInterrupt();
+      return makeAck(event.call_id, event.seq, 'applied', null);
+    }
+    if (p.kind === 'speech.speak') {
+      if (p.interrupt) cancelTransientGestureForInterrupt();
+      state.speech.active = true;
+      state.speech.utteranceId = p.utterance_id;
+      state.speech.text = p.text;
+      state.speech.startMs = now;
+      state.speech.endMs = now + p.estimated_ms;
+      state.speech.durationMs = p.estimated_ms;
+      state.speech.visemes = p.visemes || [];
+      state.speech.interrupt = p.interrupt;
+      state.speech.effectivePriority = p.effective_priority;
+      state.speech.emotionHint = p.emotion_hint || null;
+      state.speech.currentViseme = null;
+      state.speech.curOpen = 0;
+      state.speech.curWidth = 1;
+      state.speech.lastBlipIndex = -1;
+      if (p.emotion_hint) {
+        state.emotion.tempHint = {
+          name: p.emotion_hint,
+          intensity: 0.55,
+          until: state.speech.endMs
+        };
+      }
+      const audioMode = state.audio.unlocked ? 'playing' : 'muted_until_user_gesture';
+      return makeAck(event.call_id, event.seq, 'applied', null, { audio: audioMode });
+    }
+    if (p.kind === 'motion.idle') {
+      state.idle.posture = p.mood_posture;
+      state.gesture.active = null;
+      state.gesture.priority = 0;
+      state.emotion.activeName = 'neutral';
+      state.emotion.requestedIntensity = 0;
+      state.emotion.holdUntil = 0;
+      state.emotion.tempHint = null;
+      state.gaze.target = 'camera';
+      state.gaze.until = 0;
+      if (state.speech.active && state.speech.effectivePriority < CAPABILITIES.speak.interrupt_priority) {
+        cancelSpeech();
+      }
+      return makeAck(event.call_id, event.seq, 'applied', null);
+    }
+    return makeAck(event.call_id, event.seq, 'ignored', 'unsupported_kind');
+  }
+
+  function cancelTransientGestureForInterrupt() {
+    if (state.gesture.active && state.gesture.priority < CAPABILITIES.speak.interrupt_priority) {
+      state.gesture.active = null;
+      state.gesture.priority = 0;
+      state.gesture.start = 0;
+      state.gesture.end = 0;
+    }
+  }
+
+  function cancelSpeech() {
+    state.speech.active = false;
+    state.speech.currentViseme = null;
+    state.speech.curOpen = 0;
+    state.speech.curWidth = 1;
+    if (state.emotion.tempHint) {
+      state.emotion.tempHint = null;
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Tool call orchestration + log
+  // ---------------------------------------------------------------------------------------
+  function callTool(name, rawArgs) {
+    const callId = nextCallId();
+    const started = nowPerf();
+    const outcome = serverCallTool(name, rawArgs, callId);
+    const latencyMs = Math.max(1, Math.round(nowPerf() - started));
+    const { result, isError, busEvents, ack, acks } = outcome;
+
+    // Rejected secret-like/oversize/empty text is redacted from the log.
+    let logArgs = rawArgs;
+    if (isError && result.error && rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      if (result.error.code === 'secret_detected') {
+        const scrubbed = Object.assign({}, rawArgs, { text: '[redacted: secret-like content]' });
+        if (typeof rawArgs.utterance_id === 'string' && looksSecretLike(rawArgs.utterance_id)) {
+          scrubbed.utterance_id = '[redacted id]';
+        }
+        logArgs = scrubbed;
+      } else if (result.error.code === 'text_too_long') {
+        const bytes = typeof rawArgs.text === 'string' ? utf8Bytes(rawArgs.text) : '?';
+        logArgs = Object.assign({}, rawArgs, { text: `[oversize text omitted: ${bytes} bytes]` });
+      } else if (result.error.code === 'empty_text') {
+        logArgs = Object.assign({}, rawArgs, { text: '[whitespace-only text omitted]' });
+      }
+    }
+
+    if (ack) {
+      state.bus.lastAck = { call_id: ack.call_id, seq: ack.seq, status: ack.status, reason: ack.reason, audio: ack.audio || null };
+    }
+
+    let tone = 'ok';
+    let chipText;
+    if (isError) {
+      tone = 'err';
+      chipText = `isError · ${result.error.code}`;
+    } else if (result.accepted === false) {
+      tone = 'warn';
+      chipText = `accepted:false · ${result.reason}`;
+    } else if (ack && ack.status !== 'applied') {
+      tone = 'warn';
+      chipText = `ack ${ack.status} · ${ack.reason}`;
+    } else if (ack && ack.audio) {
+      chipText = `accepted · seq ${result.delivered.bus_seq} · audio ${ack.audio}`;
+    } else {
+      chipText = `accepted · seq ${result.delivered ? result.delivered.bus_seq : '—'}`;
+    }
+
+    const raw = {
+      request: { method: 'tools/call', params: { name, arguments: logArgs } },
+      call_id: callId,
+      tool_result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError },
+      bus_events: busEvents,
+      browser_acks: acks || [],
+      browser_ack: ack,
+      latency_ms: latencyMs
+    };
+
+    addLogEntry({
+      ts: timestamp(),
+      kind: 'tool',
+      tool: name,
+      args: logArgs,
+      tone,
+      chipText,
+      raw
+    });
+    return result;
+  }
+
+  function readCapabilities(logIt) {
+    const uri = 'avatar://capabilities';
+    if (logIt) {
+      const text = JSON.stringify(CAPABILITIES);
+      const raw = {
+        request: { method: 'resources/read', params: { uri } },
+        result: {
+          contents: [{ uri, mimeType: 'application/json', text }]
+        }
+      };
+      addLogEntry({
+        ts: timestamp(),
+        kind: 'resource',
+        tool: 'resources/read',
+        args: { uri },
+        tone: 'ok',
+        chipText: `resource · ok · ${utf8Bytes(text)} B`,
+        raw
+      });
+      const card = $('capsCard');
+      card.classList.remove('caps-flash');
+      void card.offsetWidth;
+      card.classList.add('caps-flash');
+    }
+  }
+
+  function addLogEntry(entry) {
+    const empty = $('logEmpty');
+    if (empty) empty.style.display = 'none';
+    state.logEntries.unshift(entry);
+    if (state.logEntries.length > 80) state.logEntries.length = 80;
+
+    const list = $('logList');
+    const article = el('article', 'log-entry');
+    const top = el('div', 'log-top');
+    top.append(el('span', 'log-time', entry.ts));
+    top.append(el('span', 'log-tool', entry.tool));
+    top.append(el('span', 'log-args', compactArgs(entry.args)));
+    const resultWrap = el('span', 'log-result');
+    resultWrap.append(el('span', 'result-chip ' + entry.tone, entry.chipText));
+    top.append(resultWrap);
+    article.append(top);
+
+    const details = el('details');
+    const summary = el('summary', '', entry.kind === 'resource'
+      ? 'Raw JSON-RPC resource read'
+      : 'Raw JSON-RPC / CallToolResult / bus events / ack');
+    details.append(summary);
+    const pre = el('pre', '', JSON.stringify(entry.raw, null, 2));
+    details.append(pre);
+    article.append(details);
+    list.prepend(article);
+
+    while (list.children.length > 80) {
+      list.lastElementChild.remove();
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Animation simulation: damping, springs, blink, gesture, viseme
+  // ---------------------------------------------------------------------------------------
+  const sim = {
+    last: nowPerf(),
+    time: 0,
+    breathPhase: 0,
+    swayPhase: 0,
+    gestures: {
+      // per-side arm poses relative to shoulder; populated when gesture is active
+    }
+  };
+
+  function currentEmotionTarget(now) {
+    if (state.speech.active && state.speech.emotionHint && now < state.speech.endMs) {
+      const hint = state.speech.emotionHint;
+      return { name: hint, intensity: hint === 'neutral' ? 0 : 0.55, fromHint: true };
+    }
+    if (state.emotion.activeName !== 'neutral' && now < state.emotion.holdUntil) {
+      return { name: state.emotion.activeName, intensity: state.emotion.requestedIntensity, fromHint: false };
+    }
+    return { name: 'neutral', intensity: 0, fromHint: false };
+  }
+
+  // Analytic critically damped spring step (partition-invariant for a constant target).
+  function criticallyDampedStep(x, v, target, omega, dt) {
+    const y = x - target;
+    const e = Math.exp(-omega * dt);
+    const c2 = v + omega * y;
+    const y1 = (y + c2 * dt) * e;
+    const v1 = c2 * e - omega * y1;
+    return [target + y1, v1];
+  }
+
+  function updateSim(now, dt) {
+    sim.time += dt;
+    sim.breathPhase += dt;
+    sim.swayPhase += dt;
+
+    // --- Emotion weights: asymmetric damping (attack k=8, release k=5) ---
+    const target = currentEmotionTarget(now);
+    const attackK = CAPABILITIES.expressions.attack_k;
+    const releaseK = CAPABILITIES.expressions.release_k;
+    for (const emotion of CAPABILITIES.expressions.emotions) {
+      const targetWeight = emotion === target.name ? target.intensity : 0;
+      const current = state.emotion.weights[emotion] || 0;
+      const k = targetWeight > current ? attackK : releaseK;
+      const alpha = 1 - Math.exp(-k * dt);
+      state.emotion.weights[emotion] = clamp(current + (targetWeight - current) * alpha, 0, 1.2);
+    }
+    if (!target.fromHint && state.emotion.activeName !== 'neutral' && now >= state.emotion.holdUntil) {
+      const decaying = state.emotion.weights[state.emotion.activeName] || 0;
+      if (decaying < 0.012) {
+        state.emotion.activeName = 'neutral';
+        state.emotion.requestedIntensity = 0;
+      }
+    }
+
+    // --- Gaze: look-at target + expiry; eye-first smoothing + softer head spring ---
+    if (state.gaze.target !== 'camera' && now >= state.gaze.until) {
+      state.gaze.target = 'camera';
+      state.gaze.until = 0;
+    }
+    const degrees = CAPABILITIES.look_at.target_degrees[state.gaze.target] || CAPABILITIES.look_at.target_degrees.camera;
+
+    // stochastic micro-saccades
+    if (now >= state.gaze.microNext) {
+      const rate = CAPABILITIES.idle.saccade_rate_per_sec;
+      const perSec = rate[0] + Math.random() * (rate[1] - rate[0]);
+      state.gaze.microNext = now + 1000 / Math.max(0.15, perSec);
+      state.gaze.microX = (Math.random() * 2 - 1) * 1.1;
+      state.gaze.microY = (Math.random() * 2 - 1) * 0.7;
+    }
+    const maxYaw = CAPABILITIES.look_at.yaw_limit_deg;
+    const maxPitch = CAPABILITIES.look_at.pitch_limit_deg;
+    const targetYaw = clamp(degrees.yaw + state.gaze.microX, -maxYaw, maxYaw);
+    const targetPitch = clamp(degrees.pitch + state.gaze.microY, -maxPitch, maxPitch);
+
+    // Eyes: fast approach (saccade-like, k=18)
+    const eyeAlpha = 1 - Math.exp(-18 * dt);
+    state.gaze.eyeYaw += (targetYaw - state.gaze.eyeYaw) * eyeAlpha;
+    state.gaze.eyePitch += (targetPitch - state.gaze.eyePitch) * eyeAlpha;
+
+    // Head: softer critically damped spring, omega = 3.6 (~5x softer than eyes)
+    const omega = 3.6;
+    const [headYawNext, headYawVel] = criticallyDampedStep(state.gaze.headYaw, state.gaze.vHeadYaw, targetYaw, omega, dt);
+    state.gaze.headYaw = clamp(headYawNext, -maxYaw, maxYaw);
+    state.gaze.vHeadYaw = headYawVel;
+    const [headPitchNext, headPitchVel] = criticallyDampedStep(state.gaze.headPitch, state.gaze.vHeadPitch, targetPitch, omega, dt);
+    state.gaze.headPitch = clamp(headPitchNext, -maxPitch, maxPitch);
+    state.gaze.vHeadPitch = headPitchVel;
+
+    // --- Blink scheduler: rolling 60 s budget clamped to 8–20 blinks/min ---
+    const surprisedWeight = state.emotion.weights.surprised || 0;
+    const blinkBlocked = surprisedWeight > 0.3;
+    if (state.blink.active) {
+      const p = clamp((now - state.blink.start) / state.blink.duration, 0, 1);
+      state.blink.open = 1 - Math.pow(Math.sin(Math.PI * p), 0.65);
+      if (p >= 1) {
+        state.blink.open = 1;
+        state.blink.active = false;
+        if (state.blink.pendingDouble) {
+          state.blink.pendingDouble = false;
+          const recent = state.blink.times.filter((t) => now - t < 60000);
+          if (recent.length < 20) {
+            state.blink.times = recent.concat(now);
+            state.blink.active = true;
+            state.blink.start = now;
+            state.blink.duration = 125;
+          }
+        }
+      }
+    } else {
+      state.blink.open = 1;
+      if (!blinkBlocked && now >= state.blink.nextAt) {
+        const recent = state.blink.times.filter((t) => now - t < 60000);
+        state.blink.times = recent;
+        if (recent.length >= 20) {
+          state.blink.nextAt = recent[0] + 60000 + 60;
+        } else {
+          state.blink.active = true;
+          state.blink.start = now;
+          state.blink.duration = 120 + Math.random() * 45;
+          state.blink.pendingDouble = Math.random() < 0.08;
+          const after = recent.concat(now);
+          state.blink.times = after;
+          state.blink.nextAt = after.length >= 20 ? after[0] + 60000 + 60 : now + 3200 + Math.random() * 4000;
+        }
+      }
+    }
+
+    // --- Gesture expiry ---
+    if (state.gesture.active && now >= state.gesture.end) {
+      state.gesture.active = null;
+      state.gesture.priority = 0;
+    }
+
+    // --- Speech timeline / visemes ---
+    if (state.speech.active) {
+      if (now >= state.speech.endMs) {
+        cancelSpeech();
+      } else {
+        const elapsed = now - state.speech.startMs;
+        const segs = state.speech.visemes;
+        let idx = -1;
+        for (let i = 0; i < segs.length; i += 1) {
+          if (segs[i].t_ms <= elapsed) idx = i;
+          else break;
+        }
+        let targetOpen = 0;
+        let targetWidth = 1;
+        let visemeLabel = null;
+        if (idx >= 0) {
+          const seg = segs[idx];
+          const nextT = idx + 1 < segs.length ? segs[idx + 1].t_ms : state.speech.durationMs;
+          // brief closure before the next viseme to avoid a permanently open mouth
+          const within = elapsed - seg.t_ms;
+          const segDur = Math.max(1, nextT - seg.t_ms);
+          const gate = within > segDur - 28 ? 0.22 : 1.0;
+          const shape = VISEME_SHAPE[seg.viseme] || VISEME_SHAPE.ih;
+          targetOpen = shape.open * (seg.weight || 0.8) * gate;
+          targetWidth = shape.width;
+          visemeLabel = seg.viseme;
+          if (idx !== state.speech.lastBlipIndex) {
+            state.speech.lastBlipIndex = idx;
+            if (state.audio.unlocked) playBlip(seg.viseme);
+          }
+        }
+        state.speech.currentViseme = visemeLabel;
+        const a = 1 - Math.exp(-22 * dt);
+        state.speech.curOpen += (targetOpen - state.speech.curOpen) * a;
+        state.speech.curWidth += (targetWidth - state.speech.curWidth) * a;
+      }
+    } else {
+      state.speech.curOpen = 0;
+      state.speech.curWidth = 1;
+    }
+  }
+
+  function computeExpressionPose(now) {
+    const w = state.emotion.weights;
+    let smile = 0, browTilt = 0, browUp = 0, eyeScale = 1, mouthOpen = 0, blush = 0, gazeDown = 0;
+    for (const emotion of CAPABILITIES.expressions.emotions) {
+      const weight = w[emotion] || 0;
+      if (weight < 0.0005 || emotion === 'neutral') continue;
+      const f = EMOTION_FEATURES[emotion];
+      smile += f.smile * weight;
+      browTilt += f.browTilt * weight;
+      browUp += f.browUp * weight;
+      eyeScale += (f.eyeScale - 1) * weight;
+      mouthOpen += f.mouthOpen * weight;
+      blush += f.blush * weight;
+      gazeDown += f.gazeDown * weight;
+    }
+    const posture = POSTURES[state.idle.posture] || POSTURES.neutral;
+    smile = clamp(smile + posture.smile, -1.1, 1.1);
+    browUp = clamp(browUp + posture.browUp, -0.4, 1.2);
+    browTilt = clamp(browTilt, -1.1, 1.1);
+    eyeScale = clamp(eyeScale + posture.eyeBias, 0.12, 1.25);
+    mouthOpen = clamp(mouthOpen, 0, 1.05);
+    blush = clamp(blush, 0, 1);
+    return { smile, browTilt, browUp, eyeScale, mouthOpen, blush, gazeDown, posture };
+  }
+
+  function computeGesturePose(now) {
+    const g = state.gesture;
+    const rest = {
+      headDY: 0, headNod: 0, headYaw: 0, headTilt: 0, headX: 0,
+      bodyDY: 0, shoulderRaise: 0, browUp: 0, smile: 0,
+      arms: null, thumb: false, palm: false
+    };
+    if (!g.active || now >= g.end) return rest;
+    const p = clamp((now - g.start) / g.duration, 0, 1);
+    const env = smoothstep(0, 0.16, p) * (1 - smoothstep(0.84, 1, p));
+    const pose = Object.assign({}, rest, { arms: {}, p, env });
+    const sideRest = (s) => ({ elbow: [s * 24, 72], hand: [s * 10, 142], thumb: false, palm: false });
+
+    if (g.active === 'nod') {
+      pose.headNod = Math.sin(p * Math.PI * 4) * 9 * env;
+    } else if (g.active === 'shake_head') {
+      pose.headYaw = Math.sin(p * Math.PI * 4) * 16 * env;
+    } else if (g.active === 'wave') {
+      const osc = Math.sin(p * Math.PI * 6) * 16 * env;
+      pose.arms[1] = { elbow: [56, -52], hand: [78 + osc, -116], thumb: false, palm: true };
+      pose.headTilt = 3 * env;
+      pose.smile = 0.1 * env;
+    } else if (g.active === 'shrug') {
+      for (const s of [-1, 1]) {
+        pose.arms[s] = { elbow: [s * 56, 36], hand: [s * 86, 4], thumb: false, palm: true };
+      }
+      pose.shoulderRaise = 12 * env;
+      pose.browUp = 0.28 * env;
+      pose.mouthOpen = 0.08 * env;
+    } else if (g.active === 'think') {
+      pose.arms[1] = { elbow: [-50, -58], hand: [-108, -100], thumb: false, palm: false };
+      pose.headTilt = 7 * env;
+      pose.headDY = 2 * env;
+      pose.browUp = 0.08 * env;
+    } else if (g.active === 'present') {
+      pose.arms[1] = { elbow: [76, -8], hand: [134, -24], thumb: false, palm: true };
+      pose.headYaw = 6 * env;
+      pose.headTilt = -2 * env;
+    } else if (g.active === 'thumbs_up') {
+      pose.arms[1] = { elbow: [54, 24], hand: [54, -44], thumb: true, palm: false };
+      pose.headTilt = 2 * env;
+      pose.smile = 0.12 * env;
+      pose.browUp = 0.08 * env;
+    } else if (g.active === 'celebrate') {
+      for (const s of [-1, 1]) {
+        pose.arms[s] = { elbow: [s * 52, -44], hand: [s * 74, -108], thumb: false, palm: true };
+      }
+      pose.bodyDY = -9 * Math.abs(Math.sin(p * Math.PI * 3)) * env;
+      pose.headDY = -2 * env;
+      pose.browUp = 0.2 * env;
+      pose.smile = 0.16 * env;
+    }
+    return pose;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Canvas 2D placeholder avatar
+  // ---------------------------------------------------------------------------------------
+  const canvas = $('stageCanvas');
+  const ctx = canvas.getContext('2d');
+  let viewW = 800, viewH = 450, dpr = 1;
+
+  function resizeCanvas() {
+    const wrap = $('stageWrap');
+    const rect = wrap.getBoundingClientRect();
+    dpr = Math.min(2, window.devicePixelRatio || 1);
+    viewW = Math.max(200, Math.round(rect.width));
+    viewH = Math.max(160, Math.round(rect.height));
+    const pxW = Math.round(viewW * dpr);
+    const pxH = Math.round(viewH * dpr);
+    if (canvas.width !== pxW || canvas.height !== pxH) {
+      canvas.width = pxW;
+      canvas.height = pxH;
+    }
+  }
+
+  function pathRoundRect(c, x, y, w, h, r) {
+    const rr = Math.min(r, w / 2, h / 2);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.lineTo(x + w - rr, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + rr);
+    c.lineTo(x + w, y + h - rr);
+    c.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    c.lineTo(x + rr, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - rr);
+    c.lineTo(x, y + rr);
+    c.quadraticCurveTo(x, y, x + rr, y);
+    c.closePath();
+  }
+
+  function drawBackdrop(t) {
+    const g = ctx.createLinearGradient(0, 0, 0, viewH);
+    g.addColorStop(0, '#0b0f19');
+    g.addColorStop(0.62, '#111827');
+    g.addColorStop(1, '#0a0d15');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, viewW, viewH);
+
+    // soft purple halo behind avatar
+    const halo = ctx.createRadialGradient(viewW * 0.5, viewH * 0.42, 10, viewW * 0.5, viewH * 0.45, viewW * 0.55);
+    halo.addColorStop(0, 'rgba(168, 85, 247, 0.18)');
+    halo.addColorStop(0.45, 'rgba(99, 102, 241, 0.07)');
+    halo.addColorStop(1, 'rgba(99, 102, 241, 0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, viewW, viewH);
+
+    // subtle grid
+    ctx.save();
+    ctx.strokeStyle = 'rgba(94, 110, 150, 0.09)';
+    ctx.lineWidth = 1;
+    const step = 46;
+    for (let x = (viewW % step) / 2; x < viewW; x += step) {
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, viewH); ctx.stroke();
+    }
+    for (let y = (viewH % step) / 2; y < viewH; y += step) {
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(viewW, y); ctx.stroke();
+    }
+    ctx.restore();
+
+    // platform glow
+    const floorY = viewH * 0.88;
+    const floor = ctx.createRadialGradient(viewW / 2, floorY, 10, viewW / 2, floorY, viewW * 0.42);
+    floor.addColorStop(0, 'rgba(168, 85, 247, 0.22)');
+    floor.addColorStop(1, 'rgba(168, 85, 247, 0)');
+    ctx.fillStyle = floor;
+    ctx.beginPath();
+    ctx.ellipse(viewW / 2, floorY, viewW * 0.36, viewH * 0.13, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawArm(shoulder, elbowRel, handRel, pose, side, gesturePose) {
+    const ex = shoulder.x + elbowRel.x;
+    const ey = shoulder.y + elbowRel.y;
+    const hx = shoulder.x + handRel.x;
+    const hy = shoulder.y + handRel.y;
+
+    // upper arm
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#26324c';
+    ctx.lineWidth = 34;
+    ctx.beginPath(); ctx.moveTo(shoulder.x, shoulder.y); ctx.lineTo(ex, ey); ctx.stroke();
+    ctx.strokeStyle = '#33415f';
+    ctx.lineWidth = 22;
+    ctx.beginPath(); ctx.moveTo(shoulder.x, shoulder.y); ctx.lineTo(ex, ey); ctx.stroke();
+
+    // forearm
+    ctx.strokeStyle = '#26324c';
+    ctx.lineWidth = 29;
+    ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(hx, hy); ctx.stroke();
+    ctx.strokeStyle = '#33415f';
+    ctx.lineWidth = 18;
+    ctx.beginPath(); ctx.moveTo(ex, ey); ctx.lineTo(hx, hy); ctx.stroke();
+
+    // hand
+    ctx.beginPath();
+    ctx.arc(hx, hy, 19, 0, Math.PI * 2);
+    ctx.fillStyle = '#e8eef8';
+    ctx.strokeStyle = '#9aa8c4';
+    ctx.lineWidth = 2;
+    ctx.fill();
+    ctx.stroke();
+
+    if (gesturePose && gesturePose.thumb) {
+      // thumbs-up thumb
+      const ang = Math.atan2(hy - ey, hx - ex);
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.rotate(ang - Math.PI / 2);
+      pathRoundRect(ctx, -6, -34, 12, 28, 6);
+      ctx.fillStyle = '#e8eef8';
+      ctx.strokeStyle = '#9aa8c4';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    } else if (gesturePose && gesturePose.palm) {
+      // three simple fingers
+      const ang = Math.atan2(hy - ey, hx - ex);
+      ctx.save();
+      ctx.translate(hx, hy);
+      ctx.rotate(ang - Math.PI / 2);
+      ctx.strokeStyle = '#e8eef8';
+      ctx.lineWidth = 7;
+      ctx.lineCap = 'round';
+      for (const ox of [-10, 0, 10]) {
+        ctx.beginPath();
+        ctx.moveTo(ox, -14);
+        ctx.lineTo(ox * 1.25, -33);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawCharacter(now, pose) {
+    const scale = Math.min(viewW / 800, viewH / 480);
+    const baseY = viewH * 0.54;
+    const breathing = Math.sin(sim.breathPhase * 2 * Math.PI * CAPABILITIES.idle.breath_hz * 0.92);
+    const breathAmp = pose.expr.posture.breathAmp;
+    const breathY = breathing * 2.0 * breathAmp;
+    const swayDeg = (Math.sin(sim.swayPhase * 0.57) * 1.15 + Math.sin(sim.swayPhase * 0.31 + 1.3) * 0.55) * pose.expr.posture.sway;
+    const posture = pose.expr.posture;
+
+    ctx.save();
+    ctx.translate(viewW / 2, baseY);
+    ctx.scale(scale, scale);
+    ctx.translate(0, pose.gesturePose.bodyDY + breathY + posture.headDY * 0.15);
+
+    // --- Torso / shoulders ---
+    ctx.save();
+    const torsoGrad = ctx.createLinearGradient(0, 0, 0, 280);
+    torsoGrad.addColorStop(0, '#2b3754');
+    torsoGrad.addColorStop(1, '#161d2e');
+    ctx.fillStyle = torsoGrad;
+    ctx.strokeStyle = '#3b4a6b';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-176, 268);
+    ctx.bezierCurveTo(-176, 198, -160, 128, -78, 96);
+    ctx.bezierCurveTo(-54, 86, -42, 52, -38, 30);
+    ctx.lineTo(38, 30);
+    ctx.bezierCurveTo(42, 52, 54, 86, 78, 96);
+    ctx.bezierCurveTo(160, 128, 176, 198, 176, 268);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    // shoulder pads
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.ellipse(s * 142, 108 - pose.gesturePose.shoulderRaise, 44, 30, s * 0.28, 0, Math.PI * 2);
+      ctx.fillStyle = '#23304b';
+      ctx.strokeStyle = '#3b4a6b';
+      ctx.lineWidth = 2;
+      ctx.fill();
+      ctx.stroke();
+    }
+
+    // collar / neck base
+    ctx.fillStyle = '#1a2235';
+    pathRoundRect(ctx, -44, 20, 88, 34, 14);
+    ctx.fill();
+
+    // chest core
+    const corePulse = 0.5 + 0.5 * Math.sin(sim.time * 2.1);
+    ctx.beginPath();
+    ctx.arc(0, 158, 25, 0, Math.PI * 2);
+    ctx.fillStyle = '#111827';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(168, 85, 247, 0.85)';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    const coreGlow = ctx.createRadialGradient(0, 158, 2, 0, 158, 22);
+    coreGlow.addColorStop(0, `rgba(201, 160, 255, ${0.75 + corePulse * 0.2})`);
+    coreGlow.addColorStop(0.45, 'rgba(168, 85, 247, 0.45)');
+    coreGlow.addColorStop(1, 'rgba(168, 85, 247, 0)');
+    ctx.fillStyle = coreGlow;
+    ctx.beginPath();
+    ctx.arc(0, 158, 22, 0, Math.PI * 2);
+    ctx.fill();
+
+    // accent trim lines
+    ctx.strokeStyle = 'rgba(168, 85, 247, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(-70, 120);
+    ctx.quadraticCurveTo(0, 138, 70, 120);
+    ctx.stroke();
+    ctx.restore();
+
+    // --- Neck ---
+    ctx.fillStyle = '#c7d0e2';
+    pathRoundRect(ctx, -24, -2, 48, 46, 12);
+    ctx.fill();
+
+    // --- Head ---
+    const headCX = pose.gazeHeadYaw * 0.22 + pose.gesturePose.headX + pose.gesturePose.headYaw * 0.18;
+    const headCY = -74 - pose.gazeHeadPitch * 0.22 + pose.gesturePose.headDY + pose.gesturePose.headNod;
+    const headTiltDeg = posture.headTilt + swayDeg + pose.gesturePose.headTilt + pose.headYawTilt;
+    ctx.save();
+    ctx.translate(headCX, headCY);
+    ctx.rotate(headTiltDeg * DEG);
+
+    // ear pods
+    for (const s of [-1, 1]) {
+      ctx.beginPath();
+      ctx.arc(s * 94, 2, 17, 0, Math.PI * 2);
+      ctx.fillStyle = '#26324c';
+      ctx.fill();
+      ctx.strokeStyle = '#3b4a6b';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(s * 97, 2, 5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(168, 85, 247, 0.75)';
+      ctx.fill();
+    }
+
+    // head shape
+    const headGrad = ctx.createLinearGradient(0, -104, 0, 104);
+    headGrad.addColorStop(0, '#f2f6fd');
+    headGrad.addColorStop(1, '#dbe3f1');
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 92, 104, 0, 0, Math.PI * 2);
+    ctx.fillStyle = headGrad;
+    ctx.fill();
+    ctx.strokeStyle = '#aebbd4';
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // sleek dark cap/hair clipped to head
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 90, 102, 0, 0, Math.PI * 2);
+    ctx.clip();
+    const capGrad = ctx.createLinearGradient(0, -104, 0, -20);
+    capGrad.addColorStop(0, '#2b3550');
+    capGrad.addColorStop(1, '#1e263b');
+    ctx.fillStyle = capGrad;
+    ctx.beginPath();
+    ctx.moveTo(-100, -104);
+    ctx.lineTo(100, -104);
+    ctx.lineTo(100, -58);
+    ctx.bezierCurveTo(66, -84, 38, -70, 18, -86);
+    ctx.bezierCurveTo(-4, -62, -46, -80, -100, -52);
+    ctx.closePath();
+    ctx.fill();
+    // highlight streak on cap
+    ctx.strokeStyle = 'rgba(201, 160, 255, 0.28)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-52, -92);
+    ctx.quadraticCurveTo(-18, -104, 22, -94);
+    ctx.stroke();
+    ctx.restore();
+
+    // --- Face features (local head coords) ---
+    const expr = pose.expr;
+    const eyeOpen = clamp(expr.eyeScale * state.blink.open, 0.06, 1.3);
+    const eyeY = -8;
+    const eyeSep = 38;
+    const eyeRx = 19;
+    const eyeRyMax = 22;
+
+    // blush
+    if (expr.blush > 0.03) {
+      for (const s of [-1, 1]) {
+        const bl = ctx.createRadialGradient(s * 58, 22, 1, s * 58, 22, 16);
+        bl.addColorStop(0, `rgba(255, 138, 168, ${0.34 * expr.blush})`);
+        bl.addColorStop(1, 'rgba(255, 138, 168, 0)');
+        ctx.fillStyle = bl;
+        ctx.beginPath();
+        ctx.arc(s * 58, 22, 16, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // iris offsets from eye spring state (gaze) + expression
+    const irisDX = (clamp(state.gaze.eyeYaw, -35, 35) / 28) * 8.5;
+    const irisDY = -(clamp(state.gaze.eyePitch, -20, 20) / 18) * 5.5 + expr.gazeDown * 5;
+
+    for (const s of [-1, 1]) {
+      const cx = s * eyeSep;
+      const cy = eyeY;
+
+      // socket shadow
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, eyeRx + 4, eyeRyMax + 4, 0, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(40, 52, 82, 0.12)';
+      ctx.fill();
+
+      if (eyeOpen <= 0.14) {
+        // closed eye
+        ctx.strokeStyle = '#2a344d';
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(cx - 16, cy + 2);
+        ctx.quadraticCurveTo(cx, cy + 7, cx + 16, cy + 2);
+        ctx.stroke();
+      } else {
+        const ry = Math.min(28, eyeRyMax * eyeOpen);
+        // eye white
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, eyeRx, ry, 0, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffffff';
+        ctx.fill();
+        ctx.clip();
+
+        // iris
+        const irisCX = cx + irisDX;
+        const irisCY = cy + irisDY;
+        const irisGrad = ctx.createRadialGradient(irisCX - 3, irisCY - 3, 1.5, irisCX, irisCY, 11.5);
+        irisGrad.addColorStop(0, '#d8b4fe');
+        irisGrad.addColorStop(0.45, '#a855f7');
+        irisGrad.addColorStop(1, '#4c1d95');
+        ctx.beginPath();
+        ctx.arc(irisCX, irisCY, 10.8, 0, Math.PI * 2);
+        ctx.fillStyle = irisGrad;
+        ctx.fill();
+        // pupil
+        ctx.beginPath();
+        ctx.arc(irisCX, irisCY, 4.7, 0, Math.PI * 2);
+        ctx.fillStyle = '#150b24';
+        ctx.fill();
+        // highlights
+        ctx.beginPath();
+        ctx.arc(irisCX - 3.6, irisCY - 3.8, 2.8, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(irisCX + 3.2, irisCY + 3.4, 1.4, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+        ctx.fill();
+        ctx.restore();
+
+        // upper lid line
+        ctx.strokeStyle = 'rgba(42, 52, 77, 0.6)';
+        ctx.lineWidth = 2.4;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.ellipse(cx, cy, eyeRx, ry, 0, Math.PI * 1.08, Math.PI * 1.92);
+        ctx.stroke();
+      }
+    }
+
+    // eyebrows
+    const browY = -42 - expr.browUp * 12;
+    ctx.strokeStyle = '#2a344d';
+    ctx.lineWidth = 5.5;
+    ctx.lineCap = 'round';
+    for (const s of [-1, 1]) {
+      ctx.save();
+      ctx.translate(s * eyeSep, browY);
+      ctx.rotate(-s * expr.browTilt * 0.42);
+      ctx.beginPath();
+      ctx.moveTo(-19, 0);
+      ctx.quadraticCurveTo(0, -4, 19, 0);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // nose hint
+    ctx.strokeStyle = 'rgba(130, 145, 175, 0.55)';
+    ctx.lineWidth = 2.5;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, 8);
+    ctx.quadraticCurveTo(5, 18, -1, 21);
+    ctx.stroke();
+
+    // mouth (expression + viseme)
+    const vOpen = state.speech.curOpen;
+    const exprOpen = expr.mouthOpen;
+    const open = clamp(Math.max(exprOpen, vOpen), 0, 1.15);
+    const visMix = clamp(vOpen / 0.55, 0, 1);
+    const widthFactor = 1 + (state.speech.curWidth - 1) * visMix;
+    const mouthW = (46 + Math.abs(expr.smile) * 6) * widthFactor;
+    const cornerY = 42 - expr.smile * 9;
+
+    if (open < 0.09) {
+      ctx.strokeStyle = '#2a344d';
+      ctx.lineWidth = 5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(-mouthW / 2, cornerY);
+      ctx.quadraticCurveTo(0, 42 + expr.smile * 16, mouthW / 2, cornerY);
+      ctx.stroke();
+    } else {
+      const mouthH = 7 + open * 34;
+      const cy = 42 + mouthH * 0.22 + (1 - Math.min(1, expr.smile + 0.2)) * 0;
+      ctx.beginPath();
+      ctx.ellipse(0, cy, mouthW / 2, mouthH / 2, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#2a1c3a';
+      ctx.fill();
+      ctx.strokeStyle = '#1a1328';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      if (open > 0.38) {
+        // tongue hint
+        ctx.save();
+        ctx.beginPath();
+        ctx.ellipse(0, cy, mouthW / 2, mouthH / 2, 0, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.beginPath();
+        ctx.ellipse(0, cy + mouthH * 0.36, mouthW * 0.3, mouthH * 0.3, 0, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(196, 108, 140, 0.75)';
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    ctx.restore(); // end head
+
+    // --- Arms (drawn on top so gestures read clearly) ---
+    const gestureArms = pose.gesturePose.arms || {};
+    for (const s of [-1, 1]) {
+      const rest = { elbow: [s * 24, 72], hand: [s * 10, 142], thumb: false, palm: false };
+      const targetArm = gestureArms[s] || rest;
+      const env = pose.gesturePose.arms ? pose.gesturePose.env : 0;
+      const mix = (a, b) => [lerp(a[0], b[0], env), lerp(a[1], b[1], env)];
+      const elbow = mix(rest.elbow, targetArm.elbow);
+      const hand = mix(rest.hand, targetArm.hand);
+      const shoulder = {
+        x: s * 142,
+        y: 104 - pose.gesturePose.shoulderRaise - (posture.shoulderRaise || 0) + breathing * 1.2
+      };
+      drawArm(
+        shoulder,
+        { x: elbow[0], y: elbow[1] },
+        { x: hand[0], y: hand[1] },
+        pose,
+        s,
+        targetArm.thumb || targetArm.palm ? targetArm : null
+      );
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Render frame
+  // ---------------------------------------------------------------------------------------
+  let inspectorAccum = 0;
+
+  function renderFrame(now) {
+    resizeCanvasIfNeeded();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, viewW, viewH);
+
+    const expr = computeExpressionPose(now);
+    const gesturePose = computeGesturePose(now);
+    const pose = {
+      expr,
+      gesturePose,
+      gazeHeadYaw: state.gaze.headYaw,
+      headYawTilt: 0
+    };
+
+    drawBackdrop(sim.time);
+    drawCharacter(now, pose);
+
+    // Audio / speech waveform inside canvas (bottom-left), visible only while speaking
+    if (state.speech.active) {
+      drawSpeechIndicator(now);
+    }
+  }
+
+  function drawSpeechIndicator(now) {
+    const baseX = 18;
+    const baseY = viewH - 42;
+    ctx.save();
+    ctx.fillStyle = 'rgba(12, 14, 20, 0.65)';
+    ctx.strokeStyle = 'rgba(58, 69, 101, 0.7)';
+    pathRoundRect(ctx, baseX, baseY - 18, 168, 26, 9);
+    ctx.fill();
+    ctx.stroke();
+
+    const bars = 12;
+    const t = now / 1000;
+    for (let i = 0; i < bars; i++) {
+      const level = 0.25 + 0.75 * Math.abs(Math.sin(t * 7 + i * 1.7)) * (0.35 + state.speech.curOpen);
+      const h = clamp(level * 12, 2, 14);
+      ctx.fillStyle = state.audio.unlocked ? 'rgba(52, 211, 153, 0.9)' : 'rgba(142, 154, 180, 0.75)';
+      ctx.fillRect(baseX + 8 + i * 8, baseY - 5 - h, 4, h);
+    }
+    ctx.fillStyle = state.audio.unlocked ? 'var(--ok)' : 'var(--muted)';
+    ctx.fillStyle = state.audio.unlocked ? '#34d399' : '#8e9ab4';
+    ctx.font = '600 10px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(state.audio.unlocked ? 'audio' : 'silent', baseX + 116, baseY - 5);
+    ctx.restore();
+  }
+
+  function resizeCanvasIfNeeded() {
+    const wrap = $('stageWrap');
+    const rect = wrap.getBoundingClientRect();
+    const targetW = Math.max(200, Math.round(rect.width));
+    const targetH = Math.max(160, Math.round(rect.height));
+    const targetDpr = Math.min(2, window.devicePixelRatio || 1);
+    if (targetW !== viewW || targetH !== viewH || targetDpr !== dpr) {
+      viewW = targetW;
+      viewH = targetH;
+      dpr = targetDpr;
+      canvas.width = Math.round(viewW * dpr);
+      canvas.height = Math.round(viewH * dpr);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Inspector + status updates
+  // ---------------------------------------------------------------------------------------
+  const inspectorRefs = {
+    emotionName: $('inspEmotionName'),
+    emotionBar: $('inspEmotionBar'),
+    emotionSub: $('inspEmotionSub'),
+    gazeTarget: $('inspGazeTarget'),
+    gazeBar: $('inspGazeBar'),
+    gazeSub: $('inspGazeSub'),
+    gesturePrio: $('inspGesturePrio'),
+    gestureName: $('inspGestureName'),
+    gestureBar: $('inspGestureBar'),
+    gestureSub: $('inspGestureSub'),
+    cooldownTitle: $('inspCooldownTitle'),
+    cooldownChips: $('inspCooldownChips'),
+    emotionPrio: $('inspEmotionPrio'),
+    speechState: $('inspSpeechState'),
+    speechBar: $('inspSpeechBar'),
+    speechSub: $('inspSpeechSub'),
+    busState: $('inspBusState'),
+    busSub: $('inspBusSub'),
+    busChip: $('busChip'),
+    busBadge: $('stageBusBadge'),
+    stageExprBadge: $('stageExprBadge'),
+    fpsBadge: $('fpsBadge')
+  };
+
+  function updateInspector(now) {
+    // Emotion
+    const target = currentEmotionTarget(now);
+    const activeEmotion = target.fromHint
+      ? target.name
+      : (state.emotion.activeName !== 'neutral' && now < state.emotion.holdUntil ? state.emotion.activeName : state.emotion.activeName);
+    const weight = state.emotion.weights[activeEmotion] || 0;
+    const targetWeight = target.intensity;
+    let emotionLabel = target.fromHint ? `${target.name} · hint` : activeEmotion;
+    if (!target.fromHint && activeEmotion !== 'neutral' && now >= state.emotion.holdUntil) {
+      emotionLabel += ' · releasing';
+    }
+    inspectorRefs.emotionName.textContent = emotionLabel;
+    inspectorRefs.emotionPrio.textContent = target.fromHint ? 'prio 35' : 'prio 30';
+    let pct = Math.round(clamp(Math.max(weight, 0), 0, 1) * 100);
+    inspectorRefs.emotionBar.style.width = pct + '%';
+    inspectorRefs.emotionBar.style.background = target.fromHint
+      ? 'linear-gradient(90deg, #f59e0b, #fcd34d)'
+      : '';
+    const holdLeft = target.fromHint
+      ? 'speech hint'
+      : (!target.fromHint && now < state.emotion.holdUntil && activeEmotion !== 'neutral'
+        ? Math.max(0, (state.emotion.holdUntil - now) / 1000).toFixed(1) + 's hold'
+        : (activeEmotion === 'neutral' ? 'baseline' : 'releasing'));
+    inspectorRefs.emotionSub.textContent = `target ${targetWeight.toFixed(2)} · current ${weight.toFixed(2)} · ${holdLeft}`;
+    const badge = target.fromHint
+      ? `${target.name} 0.55 · hint`
+      : `${activeEmotion} ${weight.toFixed(2)}`;
+    inspectorRefs.stageExprBadge.textContent = badge;
+
+    // Gaze
+    const gaze = state.gaze;
+    inspectorRefs.gazeTarget.textContent = gaze.target + (gaze.target !== 'camera' ? ` · ${Math.max(0, (gaze.until - now) / 1000).toFixed(1)}s` : '');
+    const gazePct = clamp(Math.abs(gaze.eyeYaw) / CAPABILITIES.look_at.yaw_limit_deg, 0, 1) * 100;
+    inspectorRefs.gazeBar.style.width = Math.round(gazePct) + '%';
+    inspectorRefs.gazeSub.textContent =
+      `eye yaw ${gaze.eyeYaw.toFixed(1)}° · head yaw ${gaze.headYaw.toFixed(1)}° · pitch ${gaze.headPitch.toFixed(1)}°`;
+
+    // Gesture
+    const g = state.gesture;
+    if (g.active && now < g.end) {
+      const p = clamp((now - g.start) / g.duration, 0, 1);
+      inspectorRefs.gesturePrio.textContent = `prio ${g.priority}`;
+      inspectorRefs.gestureName.textContent = `${g.active} · variant ${g.variant + 1}/2`;
+      inspectorRefs.gestureBar.style.width = Math.round(p * 100) + '%';
+      inspectorRefs.gestureSub.textContent = `${Math.max(0, (g.end - now) / 1000).toFixed(1)}s left · priority ${g.priority}`;
+    } else {
+      inspectorRefs.gesturePrio.textContent = 'prio —';
+      inspectorRefs.gestureName.textContent = 'idle';
+      inspectorRefs.gestureBar.style.width = '0%';
+      inspectorRefs.gestureSub.textContent = 'no active gesture · click play_gesture';
+    }
+
+    // Cooldowns
+    const cooling = [];
+    for (const [name, until] of Object.entries(state.serverCooldowns.emotions)) {
+      const left = Math.ceil(until - now);
+      if (left > 0) cooling.push({ kind: 'emotion', name, left });
+    }
+    for (const [name, until] of Object.entries(state.serverCooldowns.gestures)) {
+      const left = Math.ceil(until - now);
+      if (left > 0) cooling.push({ kind: 'gesture', name, left });
+    }
+    if (cooling.length === 0) {
+      inspectorRefs.cooldownTitle.textContent = 'none active';
+      inspectorRefs.cooldownChips.replaceChildren(el('span', 'cooldown-chip none', 'all gestures/emotions ready'));
+    } else {
+      cooling.sort((a, b) => a.left - b.left);
+      inspectorRefs.cooldownTitle.textContent = `${cooling.length} cooling`;
+      inspectorRefs.cooldownChips.replaceChildren(
+        ...cooling.slice(0, 6).map((c) => el('span', 'cooldown-chip', `${c.name} ${(c.left / 1000).toFixed(1)}s`))
+      );
+    }
+
+    // Speech
+    const sp = state.speech;
+    if (sp.active && now < sp.endMs) {
+      const elapsed = now - sp.startMs;
+      const p = clamp(elapsed / sp.durationMs, 0, 1);
+      inspectorRefs.speechState.textContent = `${sp.utteranceId} · ${sp.currentViseme || '…'}`;
+      inspectorRefs.speechBar.style.width = Math.round(p * 100) + '%';
+      const audioState = state.audio.unlocked ? 'audio on' : 'audio locked → muted visemes';
+      inspectorRefs.speechSub.textContent = `${Math.max(0, (sp.endMs - now) / 1000).toFixed(1)}s left · viseme ${sp.currentViseme || '—'} · ${audioState}`;
+    } else {
+      inspectorRefs.speechState.textContent = 'idle';
+      inspectorRefs.speechBar.style.width = '0%';
+      inspectorRefs.speechSub.textContent = state.audio.unlocked
+        ? 'audio unlocked by user gesture · ready'
+        : 'audio locked · user gesture required';
+    }
+
+    // Bus / ack
+    inspectorRefs.busState.textContent = `seq ${state.bus.seq}`;
+    const ack = state.bus.lastAck;
+    const ackText = ack ? `${ack.status}${ack.reason ? ' / ' + ack.reason : ''} · seq ${ack.seq}` : '—';
+    inspectorRefs.busSub.textContent = `subscribers ${state.bus.subscribers} · last ack ${ackText}`;
+    inspectorRefs.busChip.lastChild.textContent = ` bus seq ${state.bus.seq}`;
+    inspectorRefs.busBadge.textContent = `bus seq ${state.bus.seq} · ${state.bus.subscribers} subscriber`;
+  }
+
+  function updateFpsBadge() {
+    inspectorRefs.fpsBadge.lastChild.textContent = ` ${Math.round(state.fps)} FPS`;
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Main loop
+  // ---------------------------------------------------------------------------------------
+  function loop(now) {
+    let dt = (now - sim.last) / 1000;
+    sim.last = now;
+    if (!Number.isFinite(dt) || dt < 0) dt = 0;
+    dt = Math.min(dt, 0.05); // clamp frame spikes for the simulation
+    if (dt > 0) {
+      const inst = 1 / dt;
+      state.fps = state.fps * 0.92 + Math.min(120, inst) * 0.08;
+    }
+    updateSim(now, dt);
+    renderFrame(now);
+
+    inspectorAccum += dt;
+    if (inspectorAccum >= 0.1) {
+      inspectorAccum = 0;
+      updateInspector(now);
+      updateFpsBadge();
+    }
+    requestAnimationFrame(loop);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Init
+  // ---------------------------------------------------------------------------------------
+  function init() {
+    renderCapabilities();
+    buildControls();
+    // Hide log empty until first entry; it starts visible with guidance.
+    $('logEmpty').style.display = '';
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => resizeCanvas());
+      ro.observe($('stageWrap'));
+    }
+    window.addEventListener('resize', resizeCanvas);
+    resizeCanvas();
+    sim.last = nowPerf();
+    state.blink.nextAt = nowPerf() + 2200;
+    state.gaze.microNext = nowPerf() + 1200;
+    requestAnimationFrame(loop);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>

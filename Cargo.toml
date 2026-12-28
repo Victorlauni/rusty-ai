@@ -7,6 +7,7 @@ members = [
     "crates/rusty-ai-proxy",
     "crates/rusty-ai-memory",
     "crates/rusty-ai-proactive",
+    "crates/rusty-ai-avatar",
     "crates/rusty-ai-sandbox",
     "crates/rusty-ai-web",
     "crates/rusty-ai-cli",
@@ -15,7 +16,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.84"
+rust-version = "1.85"
 
 [workspace.dependencies]
 anyhow = "1.0.95"
@@ -28,6 +29,7 @@ http = "1.2.0"
 libc = "0.2.169"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "load-dynamic"] }
 regex = "1.11.1"
+rmcp = { version = "=1.8.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "stream", "charset", "http2", "rustls-tls-native-roots"] }
 rusqlite = { version = "0.32.1", features = ["bundled"] }
 serde = { version = "1.0.217", features = ["derive"] }

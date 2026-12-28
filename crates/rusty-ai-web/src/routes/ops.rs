@@ -624,7 +624,7 @@ pub async fn handle_traces_list(
 
 pub async fn handle_trace_tag(
     State(state): State<WebState>,
-    AxumPath(id): AxumPath<i64>,
+    AxumPath(trace_ref): AxumPath<String>,
     Json(body): Json<TraceTagBody>,
 ) -> Result<impl IntoResponse, ApiError> {
     let tag = TraceTagKind::from_str(&body.tag)
@@ -636,11 +636,24 @@ pub async fn handle_trace_tag(
         reject_secrets_and_nul("note", note)?;
     }
 
+    // The live proxy emits UUID trace ids (`x-rusty-ai-trace-id`), while direct/manual
+    // callers may pass the numeric SQLite row id. Accept either as an opaque reference
+    // and resolve it to the numeric id inside the traces DB. Validate the shape first so
+    // malformed refs never reach the database.
+    let trace_ref = trace_ref.trim().to_owned();
+    if trace_ref.is_empty() || trace_ref.len() > 256 || trace_ref.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "invalid_trace_id",
+            "trace reference must be a non-empty id no longer than 256 characters",
+        ));
+    }
+
     let db_path = state.config.state_db.clone();
-    let created = tokio::task::spawn_blocking(move || {
+    let created = tokio::task::spawn_blocking(move || -> Result<_, ApiError> {
         let mut db = open_existing_writable_db(&db_path)?;
+        let trace_id = db.resolve_trace_id(&trace_ref).map_err(ApiError::from)?;
         db.tag_trace(TagTraceRequest {
-            trace_id: id,
+            trace_id,
             tag,
             edited_response: body.edited_response,
             note: body.note,
@@ -680,7 +693,7 @@ pub async fn handle_explore_trigger(
         reject_secrets_and_nul("topic", topic)?;
     }
 
-    let _guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
+    let guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
         ApiError::conflict(
             "action_in_progress",
             "an explore or heartbeat action is already running",
@@ -711,9 +724,12 @@ pub async fn handle_explore_trigger(
         date_override: None,
     };
 
-    // Offload explore (which performs blocking SQLite/git/embedder/file I/O) off async workers
-    // while keeping `_guard` held for the full duration of the task.
+    // Offload explore (which performs blocking SQLite/git/embedder/file I/O) off async workers.
+    // The owned guard is moved INTO the blocking closure so the concurrency slot stays held until
+    // the work actually finishes, even if the HTTP client disconnects and this handler future is
+    // dropped mid-request.
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -751,7 +767,7 @@ pub async fn handle_heartbeat_trigger(
 ) -> Result<impl IntoResponse, ApiError> {
     let req = body.map(|Json(b)| b).unwrap_or_default();
 
-    let _guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
+    let guard = state.action_guard.clone().try_lock_owned().map_err(|_| {
         ApiError::conflict(
             "action_in_progress",
             "an explore or heartbeat action is already running",
@@ -789,9 +805,11 @@ pub async fn handle_heartbeat_trigger(
         now_local_hm: None,
     };
 
-    // Offload heartbeat (which performs blocking SQLite/git/embedder/precheck I/O) off async workers
-    // while keeping `_guard` held for the full duration of the task.
+    // Offload heartbeat (which performs blocking SQLite/git/embedder/precheck I/O) off async
+    // workers. The owned guard is moved INTO the blocking closure so the concurrency slot stays
+    // held until the work finishes, even if the HTTP client disconnects mid-request.
     let report = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

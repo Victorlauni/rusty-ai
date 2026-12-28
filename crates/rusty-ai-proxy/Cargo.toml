@@ -2,7 +2,7 @@
 name = "rusty-ai-proxy"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.84"
+rust-version = "1.85"
 
 [dependencies]
 rusty-ai-core = { path = "../rusty-ai-core" }
