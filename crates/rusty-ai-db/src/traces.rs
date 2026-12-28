@@ -247,15 +247,30 @@ fn row_to_trace_tag(row: &Row<'_>) -> Result<TraceTag, DbError> {
     })
 }
 
+fn trace_select_cols(conn: &rusqlite::Connection, prefix: &str) -> Result<String, DbError> {
+    let opt_col = |name: &str| -> Result<String, DbError> {
+        if crate::db::column_exists(conn, "traces", name)? {
+            Ok(format!("{prefix}{name}"))
+        } else {
+            Ok(format!("NULL AS {name}"))
+        }
+    };
+    Ok(format!(
+        "{prefix}id, {prefix}created_at_ms, {prefix}session_id, {prefix}source, {prefix}model, {prefix}endpoint, \
+         {prefix}request_json, {prefix}response_text, {prefix}tool_calls_json, {prefix}prompt_tokens, \
+         {prefix}completion_tokens, {prefix}ttft_ms, {prefix}total_ms, {prefix}free_vram_mib, \
+         {prefix}truncated, {prefix}status, {prefix}error_text, {}, {}, {}, {}, {}",
+        opt_col("loop_run_id")?,
+        opt_col("step_index")?,
+        opt_col("cached_tokens")?,
+        opt_col("prompt_ms")?,
+        opt_col("predicted_ms")?,
+    ))
+}
+
 fn fetch_trace_tx(tx: &Transaction<'_>, id: i64) -> Result<Trace, DbError> {
-    let mut stmt = tx.prepare(
-        "SELECT id, created_at_ms, session_id, source, model, endpoint,
-                request_json, response_text, tool_calls_json, prompt_tokens,
-                completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                truncated, status, error_text,
-                loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
-         FROM traces WHERE id = ?1;",
-    )?;
+    let cols = trace_select_cols(tx, "")?;
+    let mut stmt = tx.prepare(&format!("SELECT {cols} FROM traces WHERE id = ?1;"))?;
     let mut rows = stmt.query(params![id])?;
     let Some(row) = rows.next()? else {
         return Err(DbError::NotFound {
@@ -491,35 +506,29 @@ impl StateDb {
         let limit = filter.limit.max(1) as i64;
         let mut traces = Vec::new();
         if let Some(tag) = filter.tag {
-            let mut stmt = self.conn().prepare(
-                "SELECT t.id, t.created_at_ms, t.session_id, t.source, t.model, t.endpoint,
-                        t.request_json, t.response_text, t.tool_calls_json, t.prompt_tokens,
-                        t.completion_tokens, t.ttft_ms, t.total_ms, t.free_vram_mib,
-                        t.truncated, t.status, t.error_text,
-                        t.loop_run_id, t.step_index, t.cached_tokens, t.prompt_ms, t.predicted_ms
+            let cols = trace_select_cols(self.conn(), "t.")?;
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT {cols}
                  FROM traces t
                  WHERE EXISTS (
                      SELECT 1 FROM trace_tags tt
                      WHERE tt.trace_id = t.id AND tt.tag = ?1
                  )
                  ORDER BY t.created_at_ms DESC, t.id DESC
-                 LIMIT ?2;",
-            )?;
+                 LIMIT ?2;"
+            ))?;
             let mut rows = stmt.query(params![tag.as_str(), limit])?;
             while let Some(row) = rows.next()? {
                 traces.push(row_to_trace(row)?);
             }
         } else {
-            let mut stmt = self.conn().prepare(
-                "SELECT id, created_at_ms, session_id, source, model, endpoint,
-                        request_json, response_text, tool_calls_json, prompt_tokens,
-                        completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                        truncated, status, error_text,
-                        loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
+            let cols = trace_select_cols(self.conn(), "")?;
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT {cols}
                  FROM traces
                  ORDER BY created_at_ms DESC, id DESC
-                 LIMIT ?1;",
-            )?;
+                 LIMIT ?1;"
+            ))?;
             let mut rows = stmt.query(params![limit])?;
             while let Some(row) = rows.next()? {
                 traces.push(row_to_trace(row)?);
@@ -541,17 +550,14 @@ impl StateDb {
         limit: usize,
     ) -> Result<Vec<TraceDetail>, DbError> {
         let limit = limit.max(1) as i64;
-        let mut stmt = self.conn().prepare(
-            "SELECT id, created_at_ms, session_id, source, model, endpoint,
-                    request_json, response_text, tool_calls_json, prompt_tokens,
-                    completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                    truncated, status, error_text,
-                    loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
+        let cols = trace_select_cols(self.conn(), "")?;
+        let mut stmt = self.conn().prepare(&format!(
+            "SELECT {cols}
              FROM traces
              WHERE created_at_ms >= ?1 AND created_at_ms < ?2
              ORDER BY created_at_ms ASC, id ASC
-             LIMIT ?3;",
-        )?;
+             LIMIT ?3;"
+        ))?;
         let mut rows = stmt.query(params![start_ms, end_ms_exclusive, limit])?;
         let mut traces = Vec::new();
         while let Some(row) = rows.next()? {
@@ -579,14 +585,8 @@ impl StateDb {
     }
 
     pub fn get_trace(&self, id: i64) -> Result<TraceDetail, DbError> {
-        let mut stmt = self.conn().prepare(
-            "SELECT id, created_at_ms, session_id, source, model, endpoint,
-                    request_json, response_text, tool_calls_json, prompt_tokens,
-                    completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                    truncated, status, error_text,
-                    loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
-             FROM traces WHERE id = ?1;",
-        )?;
+        let cols = trace_select_cols(self.conn(), "")?;
+        let mut stmt = self.conn().prepare(&format!("SELECT {cols} FROM traces WHERE id = ?1;"))?;
         let trace_opt = stmt.query(params![id])?.next()?.map(row_to_trace).transpose()?;
         drop(stmt);
         let Some(trace) = trace_opt else {
@@ -664,33 +664,27 @@ impl StateDb {
         let mut seen = load_existing_trace_ids(&req.out_path)?;
         let mut traces = Vec::new();
         if let Some(tag) = req.tag {
-            let mut stmt = self.conn().prepare(
-                "SELECT t.id, t.created_at_ms, t.session_id, t.source, t.model, t.endpoint,
-                        t.request_json, t.response_text, t.tool_calls_json, t.prompt_tokens,
-                        t.completion_tokens, t.ttft_ms, t.total_ms, t.free_vram_mib,
-                        t.truncated, t.status, t.error_text,
-                        t.loop_run_id, t.step_index, t.cached_tokens, t.prompt_ms, t.predicted_ms
+            let cols = trace_select_cols(self.conn(), "t.")?;
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT {cols}
                  FROM traces t
                  WHERE EXISTS (
                      SELECT 1 FROM trace_tags tt
                      WHERE tt.trace_id = t.id AND tt.tag = ?1
                  )
-                 ORDER BY t.id ASC;",
-            )?;
+                 ORDER BY t.id ASC;"
+            ))?;
             let mut rows = stmt.query(params![tag.as_str()])?;
             while let Some(row) = rows.next()? {
                 traces.push(row_to_trace(row)?);
             }
         } else {
-            let mut stmt = self.conn().prepare(
-                "SELECT id, created_at_ms, session_id, source, model, endpoint,
-                        request_json, response_text, tool_calls_json, prompt_tokens,
-                        completion_tokens, ttft_ms, total_ms, free_vram_mib,
-                        truncated, status, error_text,
-                        loop_run_id, step_index, cached_tokens, prompt_ms, predicted_ms
+            let cols = trace_select_cols(self.conn(), "")?;
+            let mut stmt = self.conn().prepare(&format!(
+                "SELECT {cols}
                  FROM traces
-                 ORDER BY id ASC;",
-            )?;
+                 ORDER BY id ASC;"
+            ))?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 traces.push(row_to_trace(row)?);
@@ -1040,5 +1034,91 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ro.traces_last_activity_at_ms().unwrap(), None);
+    }
+
+    #[test]
+    fn read_only_pre_v4_db_reads_traces_with_null_v4_columns() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("legacy-v3-ro.db");
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute_batch(crate::schema::MIGRATION_V1_SQL)
+                .unwrap();
+            conn.execute_batch(crate::schema::MIGRATION_V2_SQL)
+                .unwrap();
+            conn.execute_batch(crate::schema::MIGRATION_V3_SQL)
+                .unwrap();
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, '3');",
+                params![WRITE_FLOOR_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO traces (created_at_ms, session_id, source, model, endpoint, request_json, response_text, truncated, status)
+                 VALUES (1234, 'v3-sess', 'proxy', 'qwen', '/v1/chat/completions', '{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}', 'hello from v3', 0, 'ok');",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trace_tags (trace_id, tag, created_at_ms) VALUES (1, 'gold', 1235);",
+                [],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 3i64).unwrap();
+        }
+
+        let ro = StateDb::open_read_only_if_exists(&db_path)
+            .unwrap()
+            .unwrap();
+        assert!(ro.is_read_only());
+
+        let all = ro.list_traces(ListTracesFilter::default()).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].trace.response_text.as_deref(), Some("hello from v3"));
+        assert_eq!(all[0].trace.loop_run_id, None);
+        assert_eq!(all[0].trace.step_index, None);
+        assert_eq!(all[0].trace.cached_tokens, None);
+        assert_eq!(all[0].trace.prompt_ms, None);
+        assert_eq!(all[0].trace.predicted_ms, None);
+
+        let gold = ro
+            .list_traces(ListTracesFilter {
+                limit: 10,
+                tag: Some(TraceTagKind::Gold),
+            })
+            .unwrap();
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].trace.cached_tokens, None);
+
+        let ranged = ro.list_traces_in_range(1000, 2000, 10).unwrap();
+        assert_eq!(ranged.len(), 1);
+        assert_eq!(ranged[0].trace.loop_run_id, None);
+
+        let detail = ro.get_trace(1).unwrap();
+        assert_eq!(detail.trace.session_id.as_deref(), Some("v3-sess"));
+        assert_eq!(detail.trace.cached_tokens, None);
+        assert_eq!(detail.trace.prompt_ms, None);
+        assert_eq!(detail.trace.predicted_ms, None);
+        assert_eq!(detail.tags.len(), 1);
+
+        let out_all = temp.path().join("export-all.jsonl");
+        let sum_all = ro
+            .export_traces_jsonl(ExportTracesRequest {
+                out_path: out_all,
+                tag: None,
+                format: ExportFormat::Jsonl,
+            })
+            .unwrap();
+        assert_eq!(sum_all.exported, 1);
+
+        let out_gold = temp.path().join("export-gold.jsonl");
+        let sum_gold = ro
+            .export_traces_jsonl(ExportTracesRequest {
+                out_path: out_gold,
+                tag: Some(TraceTagKind::Gold),
+                format: ExportFormat::Jsonl,
+            })
+            .unwrap();
+        assert_eq!(sum_gold.exported, 1);
     }
 }

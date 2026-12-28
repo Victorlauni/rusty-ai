@@ -206,7 +206,7 @@ pub(crate) fn table_exists(conn: &Connection, name: &str) -> Result<bool, DbErro
     Ok(count > 0)
 }
 
-fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
+pub(crate) fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, DbError> {
     let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
