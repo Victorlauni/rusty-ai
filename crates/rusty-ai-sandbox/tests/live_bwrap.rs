@@ -273,3 +273,111 @@ print(json.dumps(res))
     assert!(!root.join("sub2").exists());
     assert!(!root.join(".git").exists());
 }
+
+#[tokio::test]
+async fn live_bwrap_chmod_000_work_sub_and_scratch_tmpfs_cleanup_succeeds() {
+    if !bwrap_available().await {
+        eprintln!("skipping live bwrap chmod 000 cleanup test: bwrap unavailable");
+        return;
+    }
+
+    // 1. Scratch mode (`workdir: None`) must mount `/work` as a size-capped tmpfs
+    //    and succeed cleanly even if the guest runs `chmod 000 /work/sub`.
+    let scratch_cfg = SandboxConfig {
+        profile: SandboxProfile::OfflineScratch,
+        workdir: None,
+        timeout: Duration::from_secs(15),
+        ..SandboxConfig::default()
+    };
+    let scratch_res = run_sandboxed(
+        &scratch_cfg,
+        &[
+            "/bin/sh".to_owned(),
+            "-eu".to_owned(),
+            "-c".to_owned(),
+            "mkdir -p /work/sub && echo locked > /work/sub/f && chmod 000 /work/sub && stat -f -c %T /work && df -Pk /work | awk 'NR==2 {print $2}'".to_owned(),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        scratch_res.exit_code, 0,
+        "scratch chmod 000 failed: stderr={}",
+        scratch_res.stderr
+    );
+    let mut lines = scratch_res.stdout.lines();
+    assert_eq!(lines.next().unwrap_or("").trim(), "tmpfs");
+    let kb: u64 = lines.next().unwrap_or("0").trim().parse().unwrap_or(0);
+    assert!(
+        kb > 0 && kb <= 65_536,
+        "expected /work tmpfs capped at <=64 MiB (65536 KiB), got {kb} KiB"
+    );
+
+    // 2. Staged workdir mode: guest creates `/work/sub` and runs `chmod 000 /work/sub`.
+    //    Stage cleanup (`chmod -R u+rwx` before `rm -rf` in WSL2, or permission
+    //    restoration on Linux) must remove the stage dir without leaking `/tmp/rusty-sbx-*`.
+    #[cfg(windows)]
+    let before_dirs = {
+        let out = std::process::Command::new("wsl.exe")
+            .args([
+                "-d",
+                &scratch_cfg.wsl_distro,
+                "--exec",
+                "sh",
+                "-c",
+                "ls -1d /tmp/rusty-sbx-* 2>/dev/null || true",
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+
+    let tmp = TempDir::new().unwrap();
+    fs::write(tmp.path().join("hello.txt"), "hi").unwrap();
+    let staged_cfg = SandboxConfig {
+        profile: SandboxProfile::OfflineScratch,
+        workdir: Some(tmp.path().to_path_buf()),
+        workdir_writable: true,
+        timeout: Duration::from_secs(15),
+        ..SandboxConfig::default()
+    };
+    // Sync-back tar may fail to read the 000 dir; what matters here is that
+    // cleanup succeeds and does not leak any `/tmp/rusty-sbx-*` stage directory.
+    let _ = run_sandboxed(
+        &staged_cfg,
+        &[
+            "/bin/sh".to_owned(),
+            "-eu".to_owned(),
+            "-c".to_owned(),
+            "mkdir -p /work/sub && echo locked > /work/sub/f && chmod 000 /work/sub".to_owned(),
+        ],
+    )
+    .await;
+
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("wsl.exe")
+            .args([
+                "-d",
+                &staged_cfg.wsl_distro,
+                "--exec",
+                "sh",
+                "-c",
+                "ls -1d /tmp/rusty-sbx-* 2>/dev/null || true",
+            ])
+            .output()
+            .unwrap();
+        let after_dirs = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
+        let leaked: Vec<_> = after_dirs.difference(&before_dirs).collect();
+        assert!(
+            leaked.is_empty(),
+            "leaked WSL2 stage dirs after guest chmod 000: {leaked:?}"
+        );
+    }
+}

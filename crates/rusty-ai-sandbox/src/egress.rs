@@ -196,7 +196,10 @@ impl EgressProxy {
         policy: EgressPolicy,
         ready: Option<oneshot::Sender<()>>,
     ) -> std::io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        use std::sync::Mutex;
+
+        static UMASK_LOCK: Mutex<()> = Mutex::new(());
 
         struct SocketCleanup(std::path::PathBuf);
         impl Drop for SocketCleanup {
@@ -205,10 +208,37 @@ impl EgressProxy {
             }
         }
 
-        if socket_path.exists() {
+        struct UmaskGuard(libc::mode_t);
+        impl Drop for UmaskGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    libc::umask(self.0);
+                }
+            }
+        }
+
+        if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
+            if !meta.file_type().is_socket() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to replace non-socket path '{}'",
+                        socket_path.display()
+                    ),
+                ));
+            }
             let _ = std::fs::remove_file(socket_path);
         }
-        let listener = tokio::net::UnixListener::bind(socket_path)?;
+        // Restrict umask to 0177 around bind() so the socket inode is created
+        // atomically with mode 0600 (eliminating any bind->chmod race window).
+        let listener = {
+            let _lock = UMASK_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let prev_umask = unsafe { libc::umask(0o177) };
+            let _restore = UmaskGuard(prev_umask);
+            tokio::net::UnixListener::bind(socket_path)?
+        };
         let _cleanup = SocketCleanup(socket_path.to_path_buf());
         std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
         if let Some(tx) = ready {
@@ -430,7 +460,14 @@ async fn resolve_and_pin(
     host: &str,
     port: u16,
     policy: &EgressPolicy,
+    total_deadline: Instant,
 ) -> Result<Vec<SocketAddr>, (u16, String)> {
+    if Instant::now() >= total_deadline {
+        return Err((
+            504,
+            format!("total timeout exceeded before DNS lookup for '{host}'"),
+        ));
+    }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if let Err(reason) = policy.ip_allowed(ip) {
             return Err((403, format!("blocked IP {ip}: {reason}")));
@@ -438,7 +475,8 @@ async fn resolve_and_pin(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let lookup = timeout(policy.idle_timeout, tokio::net::lookup_host((host, port)))
+    let deadline = operation_deadline(policy.idle_timeout, total_deadline);
+    let lookup = timeout_at(deadline, tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| (504, format!("DNS lookup timed out for '{host}'")))?
         .map_err(|e| (502, format!("DNS lookup failed for '{host}': {e}")))?;
@@ -458,13 +496,26 @@ async fn resolve_and_pin(
     Ok(addrs)
 }
 
-async fn connect_pinned(addrs: &[SocketAddr], idle_timeout: Duration) -> Result<TcpStream, String> {
+async fn connect_pinned(
+    addrs: &[SocketAddr],
+    idle_timeout: Duration,
+    total_deadline: Instant,
+) -> Result<TcpStream, String> {
     let mut last_err = "no addresses".to_owned();
     for addr in addrs {
-        match timeout(idle_timeout, TcpStream::connect(addr)).await {
+        if Instant::now() >= total_deadline {
+            return Err("total timeout exceeded during connect".to_owned());
+        }
+        let deadline = operation_deadline(idle_timeout, total_deadline);
+        match timeout_at(deadline, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(e)) => last_err = e.to_string(),
-            Err(_) => last_err = "connect timed out".to_owned(),
+            Err(_) => {
+                if Instant::now() >= total_deadline {
+                    return Err("total timeout exceeded during connect".to_owned());
+                }
+                last_err = "connect timed out".to_owned();
+            }
         }
     }
     Err(last_err)
@@ -584,14 +635,14 @@ where
             send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
             return Ok(());
         }
-        let addrs = match resolve_and_pin(&host, port, &policy).await {
+        let addrs = match resolve_and_pin(&host, port, &policy, total_deadline).await {
             Ok(a) => a,
             Err((code, msg)) => {
                 send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
                 return Ok(());
             }
         };
-        let mut upstream = match connect_pinned(&addrs, policy.idle_timeout).await {
+        let mut upstream = match connect_pinned(&addrs, policy.idle_timeout, total_deadline).await {
             Ok(u) => u,
             Err(msg) => {
                 send_error_bounded(&mut client, 502, &msg, policy.idle_timeout).await;
@@ -763,6 +814,16 @@ where
                     .await;
                     return Ok(());
                 }
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    send_error_bounded(
+                        &mut client,
+                        400,
+                        "invalid Content-Length header",
+                        policy.idle_timeout,
+                    )
+                    .await;
+                    return Ok(());
+                }
                 let Ok(cl) = val.parse::<usize>() else {
                     send_error_bounded(
                         &mut client,
@@ -843,14 +904,14 @@ where
         return Ok(());
     }
 
-    let addrs = match resolve_and_pin(&host, port, &policy).await {
+    let addrs = match resolve_and_pin(&host, port, &policy, total_deadline).await {
         Ok(a) => a,
         Err((code, msg)) => {
             send_error_bounded(&mut client, code, &msg, policy.idle_timeout).await;
             return Ok(());
         }
     };
-    let mut upstream = match connect_pinned(&addrs, policy.idle_timeout).await {
+    let mut upstream = match connect_pinned(&addrs, policy.idle_timeout, total_deadline).await {
         Ok(u) => u,
         Err(msg) => {
             send_error_bounded(&mut client, 502, &msg, policy.idle_timeout).await;
@@ -858,18 +919,22 @@ where
         }
     };
 
-    // Rebuild origin-form request with canonical Host and hop-by-hop headers stripped.
+    // Rebuild origin-form request with canonical Host/Content-Length and hop-by-hop headers stripped.
     let mut forward = format!("{method_upper} {path} HTTP/1.1\r\n");
     if port == 80 {
         forward.push_str(&format!("Host: {host}\r\n"));
     } else {
         forward.push_str(&format!("Host: {host}:{port}\r\n"));
     }
+    if has_cl {
+        forward.push_str(&format!("Content-Length: {content_length}\r\n"));
+    }
     for (name, val) in parsed_headers {
         let lower = name.to_ascii_lowercase();
         let nominated_by_connection =
             lower != "content-length" && connection_tokens.contains(&lower);
         if lower == "host"
+            || lower == "content-length"
             || lower == "connection"
             || lower == "keep-alive"
             || lower == "te"
@@ -1192,6 +1257,11 @@ mod tests {
             ),
             // Extra token on request line
             ("GET http://example.com/ HTTP/1.1 EXTRA\r\nHost: example.com\r\n\r\n", "400"),
+            // Leading '+' in Content-Length (RFC 9110 smuggling vector)
+            (
+                "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nContent-Length: +5\r\n\r\nhello",
+                "400",
+            ),
             // Connection header nominating framing/routing headers
             (
                 "POST http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: content-length\r\nContent-Length: 5\r\n\r\nhello",
@@ -1467,5 +1537,48 @@ mod tests {
             "expected 400 for 16385-byte header, got {resp:?}"
         );
         task.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_and_connect_pinned_respect_total_deadline() {
+        let policy = EgressPolicy::new(vec!["example.com".to_owned()]);
+        let already_expired = Instant::now() - Duration::from_millis(1);
+
+        // resolve_and_pin must bail immediately once total_deadline has passed.
+        let res_err = resolve_and_pin("example.com", 443, &policy, already_expired)
+            .await
+            .unwrap_err();
+        assert_eq!(res_err.0, 504);
+
+        // connect_pinned must bail immediately once total_deadline has passed.
+        let addrs: Vec<SocketAddr> = [
+            "192.0.2.1:443",
+            "192.0.2.2:443",
+            "198.51.100.1:443",
+            "203.0.113.1:443",
+        ]
+        .iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+        let err_expired = connect_pinned(&addrs, Duration::from_secs(10), already_expired)
+            .await
+            .unwrap_err();
+        assert!(
+            err_expired.contains("total timeout exceeded"),
+            "unexpected expired error: {err_expired}"
+        );
+
+        // Multi-address connect with long idle_timeout (10s each) must be
+        // bounded by the short total_deadline (150ms), not 4 * 10s.
+        let started = Instant::now();
+        let short_deadline = started + Duration::from_millis(150);
+        let err = connect_pinned(&addrs, Duration::from_secs(10), short_deadline)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "connect_pinned exceeded total_deadline: elapsed={elapsed:?}, err={err}"
+        );
     }
 }

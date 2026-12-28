@@ -75,6 +75,18 @@ pub fn is_blocked_ip(ip: IpAddr) -> Option<&'static str> {
                 let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
                 return check_ipv4_blocked(v4).or(Some("IPv4-mapped IPv6 address"));
             }
+            // RFC 2765 IPv4-translated IPv6 (::ffff:0:0:0/96)
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0
+            {
+                let v4 = Ipv4Addr::from(((seg[6] as u32) << 16) | (seg[7] as u32));
+                return check_ipv4_blocked(v4)
+                    .or(Some("IPv4-translated IPv6 address (::ffff:0:0:0/96)"));
+            }
             // Deprecated IPv4-compatible IPv6 (::/96)
             if seg[0] == 0
                 && seg[1] == 0
@@ -189,6 +201,9 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:100.99.88.48",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:1.1.1.1",
         ];
         for raw in blocked {
             let ip: IpAddr = raw.parse().unwrap();

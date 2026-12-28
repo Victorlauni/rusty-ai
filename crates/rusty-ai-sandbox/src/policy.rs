@@ -488,11 +488,74 @@ fn normalize_cmp(path: &Path) -> String {
     }
 }
 
+fn reject_unsafe_windows_path_prefix(path: &Path) -> Result<(), SandboxError> {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        for comp in path.components() {
+            if let Component::Prefix(prefix) = comp {
+                match prefix.kind() {
+                    Prefix::Disk(_) | Prefix::VerbatimDisk(_) => {}
+                    Prefix::UNC(..) | Prefix::VerbatimUNC(..) => {
+                        return Err(SandboxError::InvalidWorkdir {
+                            path: path.display().to_string(),
+                            reason: "UNC network paths are forbidden for workdir".to_owned(),
+                        });
+                    }
+                    Prefix::DeviceNS(_) | Prefix::Verbatim(_) => {
+                        return Err(SandboxError::InvalidWorkdir {
+                            path: path.display().to_string(),
+                            reason:
+                                "Windows device/volume namespace paths are forbidden for workdir"
+                                    .to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        // Catch incomplete or slash-normalized UNC/device prefixes before any filesystem I/O.
+        let raw = path.to_string_lossy();
+        let normalized = raw.replace('/', "\\");
+        if normalized.starts_with(r"\\") {
+            let is_verbatim_disk = normalized.strip_prefix(r"\\?\").is_some_and(|rest| {
+                let b = rest.as_bytes();
+                b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            });
+            if !is_verbatim_disk {
+                return Err(SandboxError::InvalidWorkdir {
+                    path: path.display().to_string(),
+                    reason: "UNC or Windows device/volume paths are forbidden for workdir"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_drive_segments_lower(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => Some(os.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Validates a host workdir to be bind-mounted into the sandbox.
-/// Refuses nonexistent paths, non-directories, filesystem/drive roots, and
-/// obvious sensitive host roots (`$HOME`, `C:\Users\<user>`, `.ssh`, `.orca`,
+/// Refuses UNC/device/volume prefixes (before any filesystem access),
+/// nonexistent paths, non-directories, filesystem/drive roots, and obvious
+/// sensitive host roots (`$HOME`, `C:\Users\<user>`, `.ssh`, `.orca`,
 /// `Windows`, `Program Files`, `/etc`, `/usr`, `/var`).
 pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
+    // Reject Windows UNC / device / verbatim-volume prefixes BEFORE touching
+    // the filesystem (`exists()`, `is_dir()`, `canonicalize()`) so SMB/NTLM
+    // egress can never be triggered.
+    reject_unsafe_windows_path_prefix(path)?;
+
     if !path.exists() {
         return Err(SandboxError::InvalidWorkdir {
             path: path.display().to_string(),
@@ -509,6 +572,7 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
         path: path.display().to_string(),
         reason: format!("failed to canonicalize: {e}"),
     })?;
+    reject_unsafe_windows_path_prefix(&canon)?;
     let clean = strip_verbatim_prefix(&canon);
 
     if is_filesystem_root(&clean) {
@@ -539,33 +603,32 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
     }
 
     // Refuse Windows user profile root (C:/Users or C:/Users/<user>), AppData, and system dirs.
-    if cfg!(windows) {
-        let parts: Vec<&str> = cmp.split('/').collect();
-        if parts.len() >= 2 && parts.len() <= 3 && parts[1] == "users" {
+    #[cfg(windows)]
+    {
+        let segs = windows_drive_segments_lower(&clean);
+        if segs.first().map(String::as_str) == Some("users") && segs.len() <= 2 {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
                 reason: "mounting Windows Users or user profile root is forbidden".to_owned(),
             });
         }
-        if parts.len() >= 2
-            && (parts[1] == "windows"
-                || parts[1] == "program files"
-                || parts[1] == "program files (x86)"
-                || parts[1] == "programdata")
-        {
+        if matches!(
+            segs.first().map(String::as_str),
+            Some("windows" | "program files" | "program files (x86)" | "programdata")
+        ) {
             return Err(SandboxError::InvalidWorkdir {
                 path: clean.display().to_string(),
                 reason: "mounting Windows system directory is forbidden".to_owned(),
             });
         }
-        if let Some(pos) = parts.iter().position(|p| *p == "appdata") {
+        if let Some(pos) = segs.iter().position(|p| p == "appdata") {
             let temp_canon = std::fs::canonicalize(std::env::temp_dir())
                 .unwrap_or_else(|_| std::env::temp_dir());
             let temp_cmp = normalize_cmp(&temp_canon);
             let is_temp_subdir = !temp_cmp.is_empty() && cmp.starts_with(&format!("{temp_cmp}/"));
-            let is_local_temp_subdir = parts.get(pos + 1) == Some(&"local")
-                && parts.get(pos + 2) == Some(&"temp")
-                && parts.len() >= pos + 4;
+            let is_local_temp_subdir = segs.get(pos + 1).map(String::as_str) == Some("local")
+                && segs.get(pos + 2).map(String::as_str) == Some("temp")
+                && segs.len() >= pos + 4;
             if !is_temp_subdir && !is_local_temp_subdir {
                 return Err(SandboxError::InvalidWorkdir {
                     path: clean.display().to_string(),
@@ -573,7 +636,9 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
                 });
             }
         }
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         for sys_root in [
             "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/proc", "/sys", "/dev",
             "/root", "/boot", "/mnt", "/run", "/media", "/opt",
@@ -595,13 +660,18 @@ pub fn validate_workdir(path: &Path) -> Result<PathBuf, SandboxError> {
     }
 
     // Refuse any path inside sensitive credential/runtime directories on all platforms.
-    for seg in cmp.split('/') {
-        let seg_lower = fold_name_for_policy(seg);
-        if matches!(seg_lower.as_str(), ".git" | ".orca") || is_credential_dir_folded(&seg_lower) {
-            return Err(SandboxError::InvalidWorkdir {
-                path: clean.display().to_string(),
-                reason: format!("mounting sensitive directory '{seg}' is forbidden"),
-            });
+    for comp in clean.components() {
+        if let Component::Normal(os) = comp {
+            let seg = os.to_string_lossy();
+            let seg_lower = fold_name_for_policy(&seg);
+            if matches!(seg_lower.as_str(), ".git" | ".orca")
+                || is_credential_dir_folded(&seg_lower)
+            {
+                return Err(SandboxError::InvalidWorkdir {
+                    path: clean.display().to_string(),
+                    reason: format!("mounting sensitive directory '{seg}' is forbidden"),
+                });
+            }
         }
     }
 
@@ -685,6 +755,7 @@ fn is_credential_filename_folded(folded: &str) -> bool {
 pub fn is_danger_filename(name: &str) -> bool {
     let folded = fold_name_for_policy(name);
     folded == ".git"
+        || folded == ".orca"
         || folded == ".env"
         || folded.starts_with(".env.")
         || folded == "soul.md"
@@ -694,10 +765,11 @@ pub fn is_danger_filename(name: &str) -> bool {
 }
 
 /// Returns `true` if `name` is a directory skipped during staging and refused
-/// on sync-back (Unicode-folded `.git`, build dirs, credential stores).
+/// on sync-back (Unicode-folded `.git`, `.orca`, build dirs, credential stores).
 pub fn is_staging_excluded_dir(name: &str) -> bool {
     let folded = fold_name_for_policy(name);
     folded == ".git"
+        || folded == ".orca"
         || folded == "target"
         || folded == "node_modules"
         || is_credential_dir_folded(&folded)
@@ -744,7 +816,7 @@ fn walk_danger_masks(root: &Path, rel_prefix: &str, depth: usize, out: &mut BTre
             continue;
         }
         let folded = fold_name_for_policy(&name);
-        if folded == ".git" {
+        if folded == ".git" || folded == ".orca" {
             if ft.is_file() {
                 out.insert(DangerMask {
                     rel_path: rel,
@@ -963,6 +1035,24 @@ mod tests {
             if let Ok(up) = std::env::var("USERPROFILE") {
                 assert!(validate_workdir(Path::new(&up)).is_err());
             }
+            // UNC, verbatim UNC, device namespace, and verbatim volume paths
+            // must be rejected BEFORE any filesystem I/O (no SMB/NTLM).
+            for bad_win_prefix in [
+                r"\\localhost\c$\Users\Public",
+                r"\\?\UNC\localhost\c$\Users\Public",
+                r"\\attacker\share",
+                "//attacker/share",
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\",
+                r"\\.\C:\Windows",
+            ] {
+                let err = validate_workdir(Path::new(bad_win_prefix))
+                    .expect_err(&format!("expected '{bad_win_prefix}' rejected"));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("UNC") || msg.contains("device/volume"),
+                    "expected prefix rejection (not exists/io error) for '{bad_win_prefix}', got: {msg}"
+                );
+            }
         } else {
             assert!(validate_workdir(Path::new("/")).is_err());
             assert!(validate_workdir(Path::new("/etc")).is_err());
@@ -1003,6 +1093,9 @@ mod tests {
         for bad in [
             ".GİT",
             "．ｇｉｔ",
+            ".orca",
+            ".ORCA",
+            "．ｏｒｃａ",
             "ｓｏｕｌ.ｍｄ",
             "𝔰𝔬𝔲𝔩.𝔪𝔡",
             ".ＥＮＶ",
@@ -1025,11 +1118,16 @@ mod tests {
         for excluded_dir in [
             ".GIT",
             "．ｇｉｔ",
+            ".orca",
+            ".ORCA",
+            "．ｏｒｃａ",
             ".SSH",
             ".aws",
             ".Gnupg",
             ".kube",
             ".docker",
+            ".azure",
+            ".password-store",
             "target",
             "node_modules",
         ] {
@@ -1054,6 +1152,8 @@ mod tests {
         let root = tmp.path();
         fs::create_dir_all(root.join(".git/hooks")).unwrap();
         fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::create_dir_all(root.join(".orca")).unwrap();
+        fs::write(root.join(".orca/state.json"), "{}\n").unwrap();
         fs::write(root.join(".env"), "FOO=bar\n").unwrap();
         fs::write(root.join(".env.local"), "BAZ=qux\n").unwrap();
         fs::write(root.join("SOUL.md"), "identity\n").unwrap();
@@ -1078,6 +1178,7 @@ mod tests {
             );
         };
         expect(".git", DangerMaskKind::Dir);
+        expect(".orca", DangerMaskKind::Dir);
         expect("sub/.GIT", DangerMaskKind::Dir);
         expect("nested/.git", DangerMaskKind::File);
         expect(".env", DangerMaskKind::File);

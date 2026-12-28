@@ -7,42 +7,118 @@ use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-pub const SCRATCH_PLACEHOLDER: &str = "__RUSTY_AI_SBX_SCRATCH__";
 pub const EGRESS_SOCK_GUEST_PATH: &str = "/run/rusty-egress.sock";
 pub const TMP_SIZE_LIMIT_BYTES: &str = "67108864"; // 64 MiB
+/// Grace buffer added to the Linux-side `timeout` backstop in WSL2 so the
+/// host's `tokio::time::timeout` is always authoritative for `timed_out = true`
+/// and suppressing sync-back, while Linux `timeout` still kills orphans if
+/// `wsl.exe` terminates unexpectedly.
+pub const WSL_LINUX_TIMEOUT_GRACE_SECS: u64 = 5;
 
-/// Fixed POSIX wrapper executed inside WSL2 for scratch/offline invocations.
-/// Replaces `__RUSTY_AI_SBX_SCRATCH__` ONLY before `--`, runs `bwrap` under
-/// Linux `timeout --kill-after=2s <secs>`, disables globbing (`set -f`), and
-/// cleans up `$SBX_DIR` then exits with the proper status on `HUP INT TERM EXIT`.
-#[cfg(windows)]
-const WSL_SCRATCH_WRAPPER: &str = r#"set -f
-TIMEOUT_SECS="$1"; shift
-PLACEHOLDER="$1"; shift
-SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
-cleanup() { rm -rf "$SBX_DIR"; }
-on_exit() { status=$?; trap - EXIT; cleanup; exit "$status"; }
-on_signal() { status="$1"; trap - HUP INT TERM EXIT; cleanup; exit "$status"; }
-trap on_exit EXIT
-trap 'on_signal 129' HUP
-trap 'on_signal 130' INT
-trap 'on_signal 143' TERM
-i=0
-n=$#
-seen_sep=0
-while [ "$i" -lt "$n" ]; do
-    arg="$1"; shift
-    if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
-        seen_sep=1
-        set -- "$@" "$arg"
-    elif [ "$seen_sep" -eq 0 ] && [ "$arg" = "$PLACEHOLDER" ]; then
-        set -- "$@" "$SBX_DIR"
-    else
-        set -- "$@" "$arg"
-    fi
-    i=$((i + 1))
-done
-timeout --kill-after=2s "$TIMEOUT_SECS" bwrap "$@""#;
+#[cfg(any(windows, test))]
+pub(crate) fn compute_wsl_linux_timeout_secs(timeout_dur: std::time::Duration) -> u64 {
+    let ceil_secs = timeout_dur
+        .as_millis()
+        .saturating_add(999)
+        .checked_div(1000)
+        .unwrap_or(1)
+        .max(1) as u64;
+    ceil_secs.saturating_add(WSL_LINUX_TIMEOUT_GRACE_SECS)
+}
+
+/// RAII guard that aborts a spawned Tokio task if dropped early (e.g., on
+/// async cancellation or error return).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+#[cfg(unix)]
+struct ProcessGroupGuard(Option<i32>);
+
+#[cfg(unix)]
+impl ProcessGroupGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self(pid.map(|p| p as i32))
+    }
+
+    fn kill_now(&self) {
+        if let Some(pgid) = self.0 {
+            unsafe {
+                let _ = libc::killpg(pgid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Recursively restores `0o700` on directories without following symlinks so
+/// host cleanup succeeds even if the guest ran `chmod 000` inside `/work`.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn restore_dir_permissions_no_symlinks(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(m) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if m.file_type().is_symlink() {
+            continue;
+        }
+        if m.is_dir() {
+            restore_dir_permissions_no_symlinks(&path);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct StagedDirGuard(Option<tempfile::TempDir>);
+
+#[cfg(target_os = "linux")]
+impl StagedDirGuard {
+    fn path(&self) -> Option<&std::path::Path> {
+        self.0.as_ref().map(|d| d.path())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for StagedDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            restore_dir_permissions_no_symlinks(dir.path());
+            drop(dir);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ProxyGuard {
+    _sock_dir: tempfile::TempDir,
+    _task: AbortOnDrop<()>,
+}
 
 /// Fixed POSIX wrapper run *inside* the bwrap jail when `EgressProxy` is enabled.
 /// Starts `socat` forwarding `127.0.0.1:3128` -> `/run/rusty-egress.sock`, waits
@@ -106,20 +182,24 @@ pub fn validate_command(cmd: &[String]) -> Result<(), SandboxError> {
 }
 
 /// Builds the exact discrete `bwrap` argv vector (without the leading `bwrap`
-/// binary name). Thoroughly unit-tested for anti-escape invariants.
+/// binary name). When `workdir_guest` is `None`, mounts a size-capped 64 MiB
+/// `tmpfs` at `/work` directly inside the sandbox namespace. Thoroughly
+/// unit-tested for anti-escape invariants.
 pub fn build_bwrap_args(
     cfg: &SandboxConfig,
-    workdir_guest: &str,
+    workdir_guest: Option<&str>,
     danger_masks: &[DangerMask],
     egress_sock_host: Option<&str>,
     cmd_and_args: &[String],
 ) -> Result<Vec<String>, SandboxError> {
     let (_hosts, _canon) = cfg.validate()?;
     validate_command(cmd_and_args)?;
-    if workdir_guest.is_empty() || workdir_guest.contains('\0') {
-        return Err(SandboxError::InvalidConfig(
-            "workdir_guest must be non-empty without NUL bytes".to_owned(),
-        ));
+    if let Some(dir) = workdir_guest {
+        if dir.is_empty() || dir.contains('\0') {
+            return Err(SandboxError::InvalidConfig(
+                "workdir_guest must be non-empty without NUL bytes".to_owned(),
+            ));
+        }
     }
 
     let mut args: Vec<String> = Vec::with_capacity(64);
@@ -166,15 +246,26 @@ pub fn build_bwrap_args(
     args.extend(["--dev", "/dev"].map(str::to_owned));
     args.extend(["--size", TMP_SIZE_LIMIT_BYTES, "--tmpfs", "/tmp"].map(str::to_owned));
 
-    // Workdir bind mount.
-    let bind_flag = if cfg.workdir_writable {
-        "--bind"
-    } else {
-        "--ro-bind"
-    };
-    args.push(bind_flag.to_owned());
-    args.push(workdir_guest.to_owned());
-    args.push("/work".to_owned());
+    // Workdir mount: size-capped tmpfs scratch when `workdir_guest` is `None`,
+    // otherwise bind-mount the staged workdir.
+    match workdir_guest {
+        Some(guest_dir) => {
+            let bind_flag = if cfg.workdir_writable {
+                "--bind"
+            } else {
+                "--ro-bind"
+            };
+            args.push(bind_flag.to_owned());
+            args.push(guest_dir.to_owned());
+            args.push("/work".to_owned());
+        }
+        None => {
+            args.extend(["--size", TMP_SIZE_LIMIT_BYTES, "--tmpfs", "/work"].map(str::to_owned));
+            if !cfg.workdir_writable {
+                args.extend(["--remount-ro", "/work"].map(str::to_owned));
+            }
+        }
+    }
 
     // Danger-path masks MUST follow the /work bind mount so they shadow sensitive entries.
     // On Linux, `.git` directories are masked on `/work/.git` itself with RO tmpfs so
@@ -350,7 +441,16 @@ async fn wsl_create_stage_dir(distro: &str) -> Result<String, SandboxError> {
 #[cfg(windows)]
 async fn wsl_remove_stage_dir(distro: &str, stage_dir: &str) {
     let _ = Command::new("wsl.exe")
-        .args(["-d", distro, "--exec", "rm", "-rf", "--", stage_dir])
+        .args([
+            "-d",
+            distro,
+            "--exec",
+            "sh",
+            "-c",
+            r#"chmod -R u+rwx -- "$1" 2>/dev/null || true; rm -rf -- "$1""#,
+            "_",
+            stage_dir,
+        ])
         .status()
         .await;
 }
@@ -528,10 +628,13 @@ async fn run_sandboxed_wsl(
 ) -> Result<SandboxResult, SandboxError> {
     let backend = format!("wsl2:{}", cfg.wsl_distro);
     let started = Instant::now();
-    let linux_timeout_secs = timeout_dur.as_secs().max(1).to_string();
+    // Strictly higher than Windows' `tokio::time::timeout` so Windows is always
+    // authoritative for `timed_out = true` and suppressing sync-back.
+    let linux_timeout_secs = compute_wsl_linux_timeout_secs(timeout_dur).to_string();
 
     // If a Windows workdir is provided, stage ONLY vetted regular files into a
     // clean Linux-native ext4 directory inside WSL2 (never bind-mounting DrvFs).
+    // When no workdir is provided, bwrap mounts a 64 MiB tmpfs directly at /work.
     let staged_dir = if let Some(win_dir) = canon_workdir {
         let tar_bytes = crate::tar_stage::pack_workdir_to_tar(win_dir)?;
         let stage_root = wsl_create_stage_dir(&cfg.wsl_distro).await?;
@@ -545,16 +648,13 @@ async fn run_sandboxed_wsl(
         None
     };
 
-    let workdir_guest = match &staged_dir {
-        Some((_root, work)) => work.clone(),
-        None => SCRATCH_PLACEHOLDER.to_owned(),
-    };
+    let workdir_guest = staged_dir.as_ref().map(|(_root, work)| work.as_str());
 
     let exec_res = if cfg.profile == SandboxProfile::EgressProxy {
         run_wsl_egress(
             cfg,
             normalized_hosts,
-            &workdir_guest,
+            workdir_guest,
             cmd_and_args,
             timeout_dur,
             &linux_timeout_secs,
@@ -564,34 +664,18 @@ async fn run_sandboxed_wsl(
         )
         .await
     } else {
-        let bwrap_args = build_bwrap_args(cfg, &workdir_guest, &[], None, cmd_and_args)?;
+        let bwrap_args = build_bwrap_args(cfg, workdir_guest, &[], None, cmd_and_args)?;
         let mut cmd = Command::new("wsl.exe");
-        if staged_dir.is_none() {
-            cmd.args([
-                "-d",
-                &cfg.wsl_distro,
-                "--exec",
-                "sh",
-                "-eu",
-                "-c",
-                WSL_SCRATCH_WRAPPER,
-                "_",
-                &linux_timeout_secs,
-                SCRATCH_PLACEHOLDER,
-            ]);
-            cmd.args(&bwrap_args);
-        } else {
-            cmd.args([
-                "-d",
-                &cfg.wsl_distro,
-                "--exec",
-                "timeout",
-                "--kill-after=2s",
-                &linux_timeout_secs,
-                "bwrap",
-            ]);
-            cmd.args(&bwrap_args);
-        }
+        cmd.args([
+            "-d",
+            &cfg.wsl_distro,
+            "--exec",
+            "timeout",
+            "--kill-after=2s",
+            &linux_timeout_secs,
+            "bwrap",
+        ]);
+        cmd.args(&bwrap_args);
         cmd.stdin(Stdio::null());
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
@@ -626,7 +710,7 @@ async fn run_sandboxed_wsl(
 async fn run_wsl_egress(
     cfg: &SandboxConfig,
     normalized_hosts: &[String],
-    workdir_guest: &str,
+    workdir_guest: Option<&str>,
     cmd_and_args: &[String],
     timeout_dur: std::time::Duration,
     linux_timeout_secs: &str,
@@ -660,10 +744,10 @@ async fn run_wsl_egress(
 
     // Fixed POSIX wrapper with `set -f` (no globbing of `*.example.com`),
     // discrete positional args (no unquoted `$HOST_ARGS`), `HUP INT TERM EXIT`
-    // trap, sentinel substitution stopped at `--`, and Linux-side `timeout`.
+    // trap with chmod-before-rm, sentinel substitution stopped at `--`, and
+    // Linux-side `timeout` backstop.
     let script = r#"set -f
 TIMEOUT_SECS="$1"; shift
-SBX_DIR="$(mktemp -d /tmp/rusty-sbx-XXXXXX)"
 SOCK_DIR="$(mktemp -d /tmp/rusty-egress-XXXXXX)"
 chmod 0700 "$SOCK_DIR"
 SOCK="$SOCK_DIR/egress.sock"
@@ -672,7 +756,8 @@ cleanup() {
     if [ -n "$PROXY_PID" ]; then
         kill "$PROXY_PID" 2>/dev/null || true
     fi
-    rm -rf "$SBX_DIR" "$SOCK_DIR"
+    chmod -R u+rwx -- "$SOCK_DIR" 2>/dev/null || true
+    rm -rf -- "$SOCK_DIR"
 }
 on_exit() { status=$?; trap - EXIT; cleanup; exit "$status"; }
 on_signal() { status="$1"; trap - HUP INT TERM EXIT; cleanup; exit "$status"; }
@@ -717,7 +802,6 @@ if [ ! -S "$SOCK" ]; then
     echo "egress proxy socket failed to appear" >&2
     exit 125
 fi
-PLACEHOLDER="$1"; shift
 SOCK_PLACEHOLDER="$1"; shift
 i=0
 n=$#
@@ -727,8 +811,6 @@ while [ "$i" -lt "$n" ]; do
     if [ "$seen_sep" -eq 0 ] && [ "$arg" = "--" ]; then
         seen_sep=1
         set -- "$@" "$arg"
-    elif [ "$seen_sep" -eq 0 ] && [ "$arg" = "$PLACEHOLDER" ]; then
-        set -- "$@" "$SBX_DIR"
     elif [ "$seen_sep" -eq 0 ] && [ "$arg" = "$SOCK_PLACEHOLDER" ]; then
         set -- "$@" "$SOCK"
     else
@@ -755,7 +837,6 @@ timeout --kill-after=2s "$TIMEOUT_SECS" bwrap "$@""#;
     for h in normalized_hosts {
         cmd.arg(h);
     }
-    cmd.arg(SCRATCH_PLACEHOLDER);
     cmd.arg("__RUSTY_AI_EGRESS_SOCK__");
     cmd.args(&bwrap_args);
     cmd.stdin(Stdio::null());
@@ -781,35 +862,22 @@ async fn run_sandboxed_linux(
     // Never bind-mount the host workdir directly: per-path `.git` masks over a
     // writable host bind can be bypassed by renaming a parent directory. Stage
     // a filtered private copy (same tar filters as Windows) and sync back with
-    // filters instead.
+    // filters instead. When no workdir is specified, mount a 64 MiB tmpfs at /work.
     let staged_workdir = match canon_workdir {
         Some(host_dir) => {
             let tar_bytes = crate::tar_stage::pack_workdir_to_tar(host_dir)?;
             let stage = tempfile::TempDir::new()?;
             std::fs::set_permissions(stage.path(), std::fs::Permissions::from_mode(0o700))?;
             crate::tar_stage::unpack_safe_tar_to_workdir(&tar_bytes, stage.path())?;
-            Some(stage)
+            StagedDirGuard(Some(stage))
         }
-        None => None,
+        None => StagedDirGuard(None),
     };
-    let scratch_dir = if canon_workdir.is_none() {
-        let scratch = tempfile::TempDir::new()?;
-        std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700))?;
-        Some(scratch)
-    } else {
-        None
-    };
-    let workdir_guest = match (&staged_workdir, &scratch_dir) {
-        (Some(stage), _) => stage.path().to_string_lossy().into_owned(),
-        (None, Some(scratch)) => scratch.path().to_string_lossy().into_owned(),
-        (None, None) => {
-            return Err(SandboxError::BwrapUnavailable(
-                "missing staged or scratch workdir".to_owned(),
-            ))
-        }
-    };
+    let workdir_guest = staged_workdir
+        .path()
+        .map(|p| p.to_string_lossy().into_owned());
 
-    let mut proxy_guard: Option<(tempfile::TempDir, tokio::task::JoinHandle<()>)> = None;
+    let mut proxy_guard: Option<ProxyGuard> = None;
     let egress_sock_host = if cfg.profile == SandboxProfile::EgressProxy {
         let sock_dir = tempfile::TempDir::new()?;
         std::fs::set_permissions(sock_dir.path(), std::fs::Permissions::from_mode(0o700))?;
@@ -825,16 +893,20 @@ async fn run_sandboxed_linux(
             )
             .await;
         });
+        let guard = ProxyGuard {
+            _sock_dir: sock_dir,
+            _task: AbortOnDrop(handle),
+        };
         match tokio::time::timeout(std::time::Duration::from_secs(3), rx).await {
             Ok(Ok(())) => {}
             _ => {
-                handle.abort();
+                drop(guard);
                 return Err(SandboxError::BwrapUnavailable(
                     "egress proxy UDS failed to become ready".to_owned(),
                 ));
             }
         }
-        proxy_guard = Some((sock_dir, handle));
+        proxy_guard = Some(guard);
         Some(sock_str)
     } else {
         None
@@ -842,7 +914,7 @@ async fn run_sandboxed_linux(
 
     let bwrap_args = build_bwrap_args(
         cfg,
-        &workdir_guest,
+        workdir_guest.as_deref(),
         &[],
         egress_sock_host.as_deref(),
         cmd_and_args,
@@ -853,6 +925,7 @@ async fn run_sandboxed_linux(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
+    cmd.kill_on_drop(true);
     unsafe {
         cmd.pre_exec(|| {
             if libc::setpgid(0, 0) != 0 {
@@ -864,22 +937,19 @@ async fn run_sandboxed_linux(
 
     let result =
         exec_command_with_timeout(cmd, timeout_dur, max_out, started, backend, cfg.profile).await;
-    if let Some((_sock_dir, handle)) = proxy_guard {
-        handle.abort();
-    }
+    drop(proxy_guard);
 
     // Sync back filtered files ONLY if writable and execution did not time out.
-    if let (Some(host_dir), Some(stage)) = (canon_workdir, staged_workdir.as_ref()) {
+    if let (Some(host_dir), Some(stage_path)) = (canon_workdir, staged_workdir.path()) {
         if cfg.workdir_writable {
             if let Ok(ref res) = result {
                 if !res.timed_out {
-                    let out_tar = crate::tar_stage::pack_sync_back_tar(stage.path())?;
+                    let out_tar = crate::tar_stage::pack_sync_back_tar(stage_path)?;
                     crate::tar_stage::unpack_safe_tar_to_workdir(&out_tar, host_dir)?;
                 }
             }
         }
     }
-    drop(scratch_dir);
     drop(staged_workdir);
     result
 }
@@ -892,6 +962,7 @@ async fn exec_command_with_timeout(
     backend: String,
     profile: SandboxProfile,
 ) -> Result<SandboxResult, SandboxError> {
+    cmd.kill_on_drop(true);
     let mut child = cmd.spawn().map_err(SandboxError::Io)?;
 
     #[cfg(windows)]
@@ -900,30 +971,32 @@ async fn exec_command_with_timeout(
         .and_then(|h| win_job::JobGuard::assign_process(h as _));
 
     #[cfg(unix)]
-    let child_pid = child.id();
+    let mut pg_guard = ProcessGroupGuard::new(child.id());
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let mut stdout_task = tokio::spawn(async move {
+    let mut stdout_task = AbortOnDrop(tokio::spawn(async move {
         match stdout_pipe {
             Some(p) => read_bounded_stream(p, max_out).await,
             None => (String::new(), false),
         }
-    });
-    let mut stderr_task = tokio::spawn(async move {
+    }));
+    let mut stderr_task = AbortOnDrop(tokio::spawn(async move {
         match stderr_pipe {
             Some(p) => read_bounded_stream(p, max_out).await,
             None => (String::new(), false),
         }
-    });
+    }));
 
     let wait_res = tokio::time::timeout(timeout_dur, child.wait()).await;
     let (timed_out, exit_code) = match wait_res {
-        Ok(Ok(status)) => (false, status.code().unwrap_or(-1)),
+        Ok(Ok(status)) => {
+            #[cfg(unix)]
+            pg_guard.disarm();
+            (false, status.code().unwrap_or(-1))
+        }
         Ok(Err(e)) => {
-            stdout_task.abort();
-            stderr_task.abort();
             return Err(SandboxError::Io(e));
         }
         Err(_) => {
@@ -932,30 +1005,33 @@ async fn exec_command_with_timeout(
                 j.terminate();
             }
             #[cfg(unix)]
-            if let Some(pid) = child_pid {
-                unsafe {
-                    let _ = libc::killpg(pid as i32, libc::SIGKILL);
-                }
-            }
+            pg_guard.kill_now();
             let _ = child.kill().await;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            let reaped =
+                tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            #[cfg(unix)]
+            if matches!(reaped, Ok(Ok(_))) {
+                pg_guard.disarm();
+            }
+            #[cfg(not(unix))]
+            let _ = reaped;
             (true, -1)
         }
     };
 
     let (stdout, stdout_truncated) =
-        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stdout_task).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stdout_task.0).await {
             Ok(Ok(v)) => v,
             _ => {
-                stdout_task.abort();
+                stdout_task.0.abort();
                 (String::new(), false)
             }
         };
     let (stderr, stderr_truncated) =
-        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task).await {
+        match tokio::time::timeout(std::time::Duration::from_secs(2), &mut stderr_task.0).await {
             Ok(Ok(v)) => v,
             _ => {
-                stderr_task.abort();
+                stderr_task.0.abort();
                 (String::new(), false)
             }
         };
@@ -994,7 +1070,7 @@ mod tests {
             },
         ];
         let cmd = vec!["/usr/bin/echo".to_owned(), "hello; rm -rf /".to_owned()];
-        let args = build_bwrap_args(&cfg, "/tmp/work", &masks, None, &cmd).unwrap();
+        let args = build_bwrap_args(&cfg, Some("/tmp/work"), &masks, None, &cmd).unwrap();
 
         assert!(args.contains(&"--unshare-all".to_owned()));
         assert!(args.contains(&"--die-with-parent".to_owned()));
@@ -1037,16 +1113,118 @@ mod tests {
     #[test]
     fn bwrap_rejects_empty_and_nul_commands() {
         let cfg = SandboxConfig::default();
-        assert!(build_bwrap_args(&cfg, "/tmp/work", &[], None, &[]).is_err());
-        assert!(build_bwrap_args(&cfg, "/tmp/work", &[], None, &["".to_owned()]).is_err());
+        assert!(build_bwrap_args(&cfg, Some("/tmp/work"), &[], None, &[]).is_err());
+        assert!(build_bwrap_args(&cfg, Some("/tmp/work"), &[], None, &["".to_owned()]).is_err());
         assert!(build_bwrap_args(
             &cfg,
-            "/tmp/work",
+            Some("/tmp/work"),
             &[],
             None,
             &["echo".to_owned(), "a\0b".to_owned()]
         )
         .is_err());
+    }
+
+    #[test]
+    fn bwrap_scratch_workdir_uses_size_capped_tmpfs() {
+        let cfg = SandboxConfig::default();
+        let cmd = vec!["/usr/bin/true".to_owned()];
+        let args = build_bwrap_args(&cfg, None, &[], None, &cmd).unwrap();
+        let has_work_tmpfs = args
+            .windows(4)
+            .any(|w| w == ["--size", TMP_SIZE_LIMIT_BYTES, "--tmpfs", "/work"]);
+        assert!(
+            has_work_tmpfs,
+            "expected size-capped tmpfs for /work in {args:?}"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--bind"),
+            "scratch mode must not bind-mount a host dir: {args:?}"
+        );
+    }
+
+    #[test]
+    fn wsl_linux_timeout_adds_grace_buffer_over_subsecond_durations() {
+        use std::time::Duration;
+        assert_eq!(
+            compute_wsl_linux_timeout_secs(Duration::from_millis(0)),
+            1 + WSL_LINUX_TIMEOUT_GRACE_SECS
+        );
+        assert_eq!(
+            compute_wsl_linux_timeout_secs(Duration::from_millis(500)),
+            1 + WSL_LINUX_TIMEOUT_GRACE_SECS
+        );
+        assert_eq!(
+            compute_wsl_linux_timeout_secs(Duration::from_secs(1)),
+            1 + WSL_LINUX_TIMEOUT_GRACE_SECS
+        );
+        assert_eq!(
+            compute_wsl_linux_timeout_secs(Duration::from_millis(1001)),
+            2 + WSL_LINUX_TIMEOUT_GRACE_SECS
+        );
+        assert_eq!(
+            compute_wsl_linux_timeout_secs(Duration::from_millis(1500)),
+            2 + WSL_LINUX_TIMEOUT_GRACE_SECS
+        );
+        assert_eq!(
+            compute_wsl_linux_timeout_secs(Duration::from_secs(30)),
+            30 + WSL_LINUX_TIMEOUT_GRACE_SECS
+        );
+        for ms in [1u64, 500, 1000, 1001, 1500, 2999, 30_000, 600_000] {
+            let d = Duration::from_millis(ms);
+            let secs = compute_wsl_linux_timeout_secs(d);
+            assert!(
+                Duration::from_secs(secs) >= d + Duration::from_secs(WSL_LINUX_TIMEOUT_GRACE_SECS),
+                "linux timeout {secs}s does not provide full grace buffer over {d:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_on_drop_cancels_background_task() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _hold = tx;
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let guard = AbortOnDrop(handle);
+        drop(guard);
+        // Once the task is aborted, `tx` is dropped and `rx` resolves with Err.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), rx)
+                .await
+                .is_ok_and(|r| r.is_err()),
+            "expected AbortOnDrop to abort background task promptly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_dir_permissions_recovers_chmod_000_dirs_without_following_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let outside_sub = outside.path().join("keep_mode");
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::set_permissions(&outside_sub, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let sub = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("file.txt"), "data").unwrap();
+        std::os::unix::fs::symlink(&outside_sub, tmp.path().join("ext_link")).unwrap();
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        restore_dir_permissions_no_symlinks(tmp.path());
+        assert!(std::fs::read_dir(&sub).is_ok());
+        // Symlink target permissions must remain untouched.
+        let outside_mode = std::fs::metadata(&outside_sub)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(outside_mode, 0o500);
+        // Restore outside_sub so TempDir cleanup succeeds cleanly.
+        std::fs::set_permissions(&outside_sub, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[tokio::test]

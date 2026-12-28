@@ -185,15 +185,24 @@ pub(crate) fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
 }
 
 fn pack_workdir_with_mode(workdir: &Path, mode: PackMode) -> Result<Vec<u8>, SandboxError> {
+    pack_workdir_with_mode_and_entry_cap(workdir, mode, MAX_STAGE_FILES)
+}
+
+fn pack_workdir_with_mode_and_entry_cap(
+    workdir: &Path,
+    mode: PackMode,
+    max_entries: usize,
+) -> Result<Vec<u8>, SandboxError> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
-    let mut total_files = 0usize;
+    let mut total_entries = 0usize;
     pack_dir_recursive(
         workdir,
         "",
         &mut out,
         &mut total_bytes,
-        &mut total_files,
+        &mut total_entries,
+        max_entries,
         mode,
     )?;
     let end_len = out
@@ -211,7 +220,8 @@ fn pack_dir_recursive(
     rel_prefix: &str,
     out: &mut Vec<u8>,
     total_bytes: &mut usize,
-    total_files: &mut usize,
+    total_entries: &mut usize,
+    max_entries: usize,
     mode: PackMode,
 ) -> Result<(), SandboxError> {
     let dir = if rel_prefix.is_empty() {
@@ -274,9 +284,23 @@ fn pack_dir_recursive(
             if mode.rejects_dangerous() {
                 validate_sync_component(name, &rel)?;
             }
+            *total_entries += 1;
+            if *total_entries > max_entries {
+                return Err(SandboxError::StagingError(format!(
+                    "workdir exceeds staging entry cap ({max_entries} entries)"
+                )));
+            }
             let hdr = build_ustar_header(&format!("{rel}/"), 0, 0o755, b'5')?;
             append_tar_bytes(out, &hdr, mode.context())?;
-            pack_dir_recursive(root, &rel, out, total_bytes, total_files, mode)?;
+            pack_dir_recursive(
+                root,
+                &rel,
+                out,
+                total_bytes,
+                total_entries,
+                max_entries,
+                mode,
+            )?;
             continue;
         }
         if !ft.is_file() {
@@ -298,10 +322,10 @@ fn pack_dir_recursive(
         if mode.rejects_dangerous() {
             validate_sync_component(name, &rel)?;
         }
-        *total_files += 1;
-        if *total_files > MAX_STAGE_FILES {
+        *total_entries += 1;
+        if *total_entries > max_entries {
             return Err(SandboxError::StagingError(format!(
-                "workdir exceeds staging file cap ({MAX_STAGE_FILES} files)"
+                "workdir exceeds staging entry cap ({max_entries} entries)"
             )));
         }
         let file_len = meta.len() as usize;
@@ -326,10 +350,12 @@ fn pack_dir_recursive(
 }
 
 fn is_windows_reserved_device_component(seg: &str) -> bool {
-    let base = seg
+    use unicode_normalization::UnicodeNormalization;
+    let folded: String = seg.nfkc().collect();
+    let base = folded
         .split('.')
         .next()
-        .unwrap_or(seg)
+        .unwrap_or(&folded)
         .trim_end_matches([' ', '.']);
     if base.is_empty() {
         return false;
@@ -343,9 +369,7 @@ fn is_windows_reserved_device_component(seg: &str) -> bool {
     }
     if upper.len() == 4 {
         let bytes = upper.as_bytes();
-        if (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
-            && (b'1'..=b'9').contains(&bytes[3])
-        {
+        if (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT")) && bytes[3].is_ascii_digit() {
             return true;
         }
     }
@@ -563,6 +587,12 @@ fn parse_and_validate_tar(tar_bytes: &[u8]) -> Result<Vec<ValidatedTarEntry>, Sa
         let Some(parts) = validate_sync_rel_path(&full_rel)? else {
             continue;
         };
+        total_files += 1;
+        if total_files > MAX_STAGE_FILES {
+            return Err(SandboxError::StagingError(format!(
+                "sync-back exceeds entry cap ({MAX_STAGE_FILES} entries)"
+            )));
+        }
         if typeflag == b'5' {
             entries.push(ValidatedTarEntry {
                 parts,
@@ -573,12 +603,6 @@ fn parse_and_validate_tar(tar_bytes: &[u8]) -> Result<Vec<ValidatedTarEntry>, Sa
             continue;
         }
 
-        total_files += 1;
-        if total_files > MAX_STAGE_FILES {
-            return Err(SandboxError::StagingError(format!(
-                "sync-back exceeds file cap ({MAX_STAGE_FILES} files)"
-            )));
-        }
         total_bytes = total_bytes.saturating_add(size);
         if total_bytes > MAX_STAGE_BYTES {
             return Err(SandboxError::StagingError(format!(
@@ -746,9 +770,14 @@ mod tests {
             "NUL",
             "PRN.log",
             "AUX",
+            "COM0",
             "COM1",
             "com9.txt",
+            "COM¹",
+            "LPT0",
             "LPT1.log",
+            "LPT²",
+            "ＣＯＮ",
             "GIT~1",
             "sub/GIT~1/hooks/pre-commit",
             "PROGRA~1/file.txt",
@@ -970,9 +999,14 @@ mod tests {
             "NUL",
             "PRN.log",
             "AUX",
+            "COM0",
             "COM1",
             "com9.txt",
+            "COM¹",
+            "LPT0",
             "LPT1.log",
+            "LPT²",
+            "ＣＯＮ",
             "GIT~1",
             "PROGRA~1",
             "foo:stream",
@@ -1015,5 +1049,62 @@ mod tests {
                 "expected Stage mode to reject '{bad}'"
             );
         }
+    }
+
+    #[test]
+    fn pack_and_unpack_count_directory_entries_toward_entry_cap() {
+        // Packing 4 directories with cap 3 must fail.
+        let src = TempDir::new().unwrap();
+        for i in 0..4 {
+            fs::create_dir(src.path().join(format!("d{i}"))).unwrap();
+        }
+        let err = pack_workdir_with_mode_and_entry_cap(src.path(), PackMode::Stage, 3).unwrap_err();
+        assert!(
+            err.to_string().contains("staging entry cap"),
+            "unexpected pack dir cap error: {err}"
+        );
+        // Packing 3 directories with cap 3 must succeed.
+        let src_ok = TempDir::new().unwrap();
+        for i in 0..3 {
+            fs::create_dir(src_ok.path().join(format!("d{i}"))).unwrap();
+        }
+        assert!(pack_workdir_with_mode_and_entry_cap(src_ok.path(), PackMode::Stage, 3).is_ok());
+
+        // Unpacking MAX_STAGE_FILES + 1 directory entries must fail before any host mkdir.
+        let mut tar = Vec::with_capacity((MAX_STAGE_FILES + 3) * TAR_BLOCK);
+        for i in 0..=MAX_STAGE_FILES {
+            let hdr = build_ustar_header(&format!("d{i}/"), 0, 0o755, b'5').unwrap();
+            tar.extend_from_slice(&hdr);
+        }
+        tar.resize(tar.len() + TAR_BLOCK * 2, 0);
+        let dst = TempDir::new().unwrap();
+        let err = unpack_safe_tar_to_workdir(&tar, dst.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("sync-back exceeds entry cap"),
+            "unexpected unpack dir cap error: {err}"
+        );
+        assert!(
+            !dst.path().join("d0").exists(),
+            "dir cap overflow must be rejected before creating any host directory"
+        );
+    }
+
+    #[test]
+    fn pack_and_unpack_exclude_and_reject_dot_orca() {
+        let src = TempDir::new().unwrap();
+        fs::create_dir_all(src.path().join(".orca")).unwrap();
+        fs::write(src.path().join(".orca/secret.json"), "secret").unwrap();
+        fs::write(src.path().join("ok.txt"), "ok").unwrap();
+
+        let tar = pack_workdir_to_tar(src.path()).unwrap();
+        let dst = TempDir::new().unwrap();
+        unpack_safe_tar_to_workdir(&tar, dst.path()).unwrap();
+        assert!(dst.path().join("ok.txt").exists());
+        assert!(!dst.path().join(".orca").exists());
+
+        assert!(pack_sync_back_tar(src.path()).is_err());
+
+        let bad_tar = one_file_tar(".orca/config.json", b"{}");
+        assert!(unpack_safe_tar_to_workdir(&bad_tar, dst.path()).is_err());
     }
 }
