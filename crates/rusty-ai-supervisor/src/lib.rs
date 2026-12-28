@@ -26,6 +26,8 @@ pub use process::{
     SpawnConfig, PROCESS_EXIT_GRACE_MS,
 };
 pub use vram::{
-    classify_vram_status, evaluate_vram_gate, parse_nvidia_smi_csv, query_gpu_vram, GpuVramInfo,
-    VramGateOutcome, VramStatus, VramStatusSummary,
+    classify_vram_status, estimate_gpu_footprint_mib, evaluate_context_vram_guardrails,
+    evaluate_context_vram_guardrails_for_platform, evaluate_vram_gate, parse_nvidia_smi_csv,
+    query_gpu_vram, ContextGuardrailOutcome, GpuVramInfo, VramGateOutcome, VramStatus,
+    VramStatusSummary, TWELVE_GB_GPU_CEILING_MIB,
 };

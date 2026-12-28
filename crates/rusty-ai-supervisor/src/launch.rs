@@ -42,6 +42,7 @@ pub fn build_llama_server_argv(
     api_key: Option<&SecretValue>,
 ) -> Result<Vec<String>, SupervisorError> {
     let inf = &manifest.inference;
+    inf.validate_context_profile()?;
     let port = port_override.unwrap_or(inf.port);
     let model_path = resolve_model_path(agent_dir, manifest, env);
 
@@ -56,6 +57,14 @@ pub fn build_llama_server_argv(
         inf.model_alias.clone(),
         "--ctx-size".to_owned(),
         inf.ctx_size.to_string(),
+        "--parallel".to_owned(),
+        inf.parallel.to_string(),
+        "--cache-reuse".to_owned(),
+        inf.cache_reuse.to_string(),
+        "--batch-size".to_owned(),
+        inf.batch_size.to_string(),
+        "--ubatch-size".to_owned(),
+        inf.ubatch_size.to_string(),
         "--n-gpu-layers".to_owned(),
         inf.n_gpu_layers.to_string(),
         "--cache-type-k".to_owned(),
@@ -67,6 +76,14 @@ pub fn build_llama_server_argv(
         "--load-mode".to_owned(),
         "none".to_owned(),
     ];
+
+    if inf.no_mmap {
+        argv.push("--no-mmap".to_owned());
+    }
+
+    if inf.metrics {
+        argv.push("--metrics".to_owned());
+    }
 
     if inf.jinja {
         argv.push("--jinja".to_owned());
@@ -229,7 +246,15 @@ mod tests {
                 vram_budget_mib: 10500,
                 warn_free_vram_mib: 9000,
                 min_free_vram_mib: 8200,
-                ctx_size: 16384,
+                ctx_size: 32768,
+                parallel: 1,
+                cache_reuse: 256,
+                batch_size: 1024,
+                ubatch_size: 512,
+                metrics: true,
+                active_step_token_cap: 16384,
+                soft_compact_tokens: 8192,
+                hard_reset_tokens: 12288,
                 cache_type_k: "q8_0".to_owned(),
                 cache_type_v: "q8_0".to_owned(),
                 flash_attn: "on".to_owned(),
@@ -260,6 +285,7 @@ mod tests {
             },
             datasets: None,
             eval_gate: None,
+            roles: rusty_ai_core::release::InferenceRolesConfig::default(),
         }
     }
 
@@ -284,7 +310,17 @@ mod tests {
 
         assert!(argv.windows(2).any(|w| w == ["--host", "127.0.0.1"]));
         assert!(argv.windows(2).any(|w| w == ["--port", "9090"]));
+        assert!(argv.windows(2).any(|w| w == ["--ctx-size", "32768"]));
+        assert!(argv.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(argv.windows(2).any(|w| w == ["--cache-reuse", "256"]));
+        assert!(argv.windows(2).any(|w| w == ["--batch-size", "1024"]));
+        assert!(argv.windows(2).any(|w| w == ["--ubatch-size", "512"]));
+        assert!(argv.windows(2).any(|w| w == ["--flash-attn", "on"]));
+        assert!(argv.windows(2).any(|w| w == ["--cache-type-k", "q8_0"]));
+        assert!(argv.windows(2).any(|w| w == ["--cache-type-v", "q8_0"]));
         assert!(argv.windows(2).any(|w| w == ["--load-mode", "none"]));
+        assert!(argv.contains(&"--no-mmap".to_owned()));
+        assert!(argv.contains(&"--metrics".to_owned()));
         assert!(argv.contains(&"--jinja".to_owned()));
         assert!(argv.iter().any(|a| a == "--lora-scaled"));
         assert!(argv.iter().any(|a| a.ends_with(":0.75")));
@@ -292,5 +328,20 @@ mod tests {
         let redacted = redact_argv_for_display(&argv);
         assert!(!redacted.iter().any(|a| a.contains(&fake_key)));
         assert!(redacted.windows(2).any(|w| w == ["--api-key", "<redacted>"]));
+    }
+
+    #[test]
+    fn omits_no_mmap_and_metrics_when_disabled_and_rejects_oversized_ctx() {
+        let env = EnvStore::from_str_content("");
+        let mut manifest = sample_manifest(false);
+        manifest.inference.no_mmap = false;
+        manifest.inference.metrics = false;
+
+        let argv = build_llama_server_argv(&manifest, Path::new("/agent"), &env, None, None).unwrap();
+        assert!(!argv.contains(&"--no-mmap".to_owned()));
+        assert!(!argv.contains(&"--metrics".to_owned()));
+
+        manifest.inference.ctx_size = 131_073;
+        assert!(build_llama_server_argv(&manifest, Path::new("/agent"), &env, None, None).is_err());
     }
 }

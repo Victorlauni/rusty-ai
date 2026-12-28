@@ -7,6 +7,23 @@ use thiserror::Error;
 
 pub const DEFAULT_WARN_FREE_VRAM_MIB: u64 = 9000;
 pub const DEFAULT_MIN_FREE_VRAM_MIB: u64 = 8200;
+pub const DEFAULT_CTX_SIZE: u32 = 32_768;
+pub const MAX_CTX_SIZE: u32 = 131_072;
+pub const HIGH_CTX_QUANT_THRESHOLD: u32 = 65_536;
+pub const DEFAULT_PARALLEL_SLOTS: u32 = 1;
+pub const DEFAULT_CACHE_REUSE: u32 = 256;
+pub const DEFAULT_BATCH_SIZE: u32 = 1024;
+pub const DEFAULT_UBATCH_SIZE: u32 = 512;
+pub const DEFAULT_ACTIVE_STEP_TOKEN_CAP: u32 = 16_384;
+pub const DEFAULT_SOFT_COMPACT_TOKENS: u32 = 8_192;
+pub const DEFAULT_HARD_RESET_TOKENS: u32 = 12_288;
+pub const DEFAULT_LOOPBACK_INFERENCE_BASE_URL: &str = "http://127.0.0.1:8081/v1";
+pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "Qwen3.5-9B-Q5_K_M";
+pub const DEFAULT_ORCHESTRATOR_TEMPERATURE: f32 = 0.2;
+pub const DEFAULT_ORCHESTRATOR_MAX_TOKENS: u32 = 2048;
+pub const DEFAULT_WORKER_TEMPERATURE: f32 = 0.0;
+pub const DEFAULT_WORKER_MAX_TOKENS: u32 = 1024;
+pub const DEFAULT_WORKER_ACTIVE_STEP_TOKEN_CAP: u32 = 8_192;
 
 fn default_warn_free_vram_mib() -> u64 {
     DEFAULT_WARN_FREE_VRAM_MIB
@@ -14,6 +31,115 @@ fn default_warn_free_vram_mib() -> u64 {
 
 fn default_min_free_vram_mib() -> u64 {
     DEFAULT_MIN_FREE_VRAM_MIB
+}
+
+fn default_parallel_slots() -> u32 {
+    DEFAULT_PARALLEL_SLOTS
+}
+
+fn default_cache_reuse() -> u32 {
+    DEFAULT_CACHE_REUSE
+}
+
+fn default_batch_size() -> u32 {
+    DEFAULT_BATCH_SIZE
+}
+
+fn default_ubatch_size() -> u32 {
+    DEFAULT_UBATCH_SIZE
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_active_step_token_cap() -> u32 {
+    DEFAULT_ACTIVE_STEP_TOKEN_CAP
+}
+
+fn default_soft_compact_tokens() -> u32 {
+    DEFAULT_SOFT_COMPACT_TOKENS
+}
+
+fn default_hard_reset_tokens() -> u32 {
+    DEFAULT_HARD_RESET_TOKENS
+}
+
+fn default_worker_max_tokens() -> u32 {
+    DEFAULT_WORKER_MAX_TOKENS
+}
+
+fn default_orchestrator_role() -> LoopRoleConfig {
+    LoopRoleConfig {
+        base_url: DEFAULT_LOOPBACK_INFERENCE_BASE_URL.to_owned(),
+        model: DEFAULT_ORCHESTRATOR_MODEL.to_owned(),
+        thinking_enabled: true,
+        temperature: DEFAULT_ORCHESTRATOR_TEMPERATURE,
+        max_tokens: DEFAULT_ORCHESTRATOR_MAX_TOKENS,
+        active_step_token_cap: DEFAULT_ACTIVE_STEP_TOKEN_CAP,
+    }
+}
+
+fn default_worker_role() -> LoopRoleConfig {
+    LoopRoleConfig {
+        base_url: DEFAULT_LOOPBACK_INFERENCE_BASE_URL.to_owned(),
+        model: DEFAULT_ORCHESTRATOR_MODEL.to_owned(),
+        thinking_enabled: false,
+        temperature: DEFAULT_WORKER_TEMPERATURE,
+        max_tokens: DEFAULT_WORKER_MAX_TOKENS,
+        active_step_token_cap: DEFAULT_WORKER_ACTIVE_STEP_TOKEN_CAP,
+    }
+}
+
+/// Returns `true` when `raw_url` uses `http` or `https` and targets a strict
+/// loopback host (`127.0.0.1`, `localhost`, or `::1`) without userinfo or backslashes.
+pub fn is_loopback_http_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.contains('\\') {
+        return false;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+            if port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        ipv6
+    } else {
+        match authority.split_once(':') {
+            Some((h, port_str)) => {
+                if port_str.is_empty()
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                    || port_str.parse::<u16>().is_err()
+                {
+                    return false;
+                }
+                h
+            }
+            None => authority,
+        }
+    };
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
 #[derive(Debug, Error)]
@@ -53,6 +179,89 @@ pub struct ReleaseManifest {
     pub datasets: Option<DatasetsConfig>,
     #[serde(default)]
     pub eval_gate: Option<EvalGateConfig>,
+    #[serde(default)]
+    pub roles: InferenceRolesConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LoopRoleConfig {
+    pub base_url: String,
+    pub model: String,
+    #[serde(default)]
+    pub thinking_enabled: bool,
+    #[serde(default)]
+    pub temperature: f32,
+    #[serde(default = "default_worker_max_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "default_active_step_token_cap")]
+    pub active_step_token_cap: u32,
+}
+
+impl LoopRoleConfig {
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_http_url(&self.base_url)
+    }
+
+    pub fn validate(&self, role_name: &str) -> Result<(), ReleaseError> {
+        let url = self.base_url.trim();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            return Err(ReleaseError::Validation(format!(
+                "roles.{role_name}.base_url must use http:// or https://, got '{url}'"
+            )));
+        }
+        if self.model.trim().is_empty() {
+            return Err(ReleaseError::Validation(format!(
+                "roles.{role_name}.model must not be empty"
+            )));
+        }
+        if !self.temperature.is_finite() || !(0.0..=2.0).contains(&self.temperature) {
+            return Err(ReleaseError::Validation(format!(
+                "roles.{role_name}.temperature must be finite and within 0.0..=2.0, got {}",
+                self.temperature
+            )));
+        }
+        if self.max_tokens == 0 {
+            return Err(ReleaseError::Validation(format!(
+                "roles.{role_name}.max_tokens must be > 0"
+            )));
+        }
+        if self.active_step_token_cap == 0 {
+            return Err(ReleaseError::Validation(format!(
+                "roles.{role_name}.active_step_token_cap must be > 0"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Independent role routing seam for the anti-rot loop.
+///
+/// Both roles default to local loopback inference; `orchestrator` runs with
+/// thinking enabled and can be pointed at a larger local or cloud endpoint
+/// without altering `worker` subcalls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceRolesConfig {
+    #[serde(default = "default_orchestrator_role")]
+    pub orchestrator: LoopRoleConfig,
+    #[serde(default = "default_worker_role")]
+    pub worker: LoopRoleConfig,
+}
+
+impl Default for InferenceRolesConfig {
+    fn default() -> Self {
+        Self {
+            orchestrator: default_orchestrator_role(),
+            worker: default_worker_role(),
+        }
+    }
+}
+
+impl InferenceRolesConfig {
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        self.orchestrator.validate("orchestrator")?;
+        self.worker.validate("worker")?;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +279,22 @@ pub struct InferenceConfig {
     #[serde(default = "default_min_free_vram_mib")]
     pub min_free_vram_mib: u64,
     pub ctx_size: u32,
+    #[serde(default = "default_parallel_slots")]
+    pub parallel: u32,
+    #[serde(default = "default_cache_reuse")]
+    pub cache_reuse: u32,
+    #[serde(default = "default_batch_size")]
+    pub batch_size: u32,
+    #[serde(default = "default_ubatch_size")]
+    pub ubatch_size: u32,
+    #[serde(default = "default_true")]
+    pub metrics: bool,
+    #[serde(default = "default_active_step_token_cap")]
+    pub active_step_token_cap: u32,
+    #[serde(default = "default_soft_compact_tokens")]
+    pub soft_compact_tokens: u32,
+    #[serde(default = "default_hard_reset_tokens")]
+    pub hard_reset_tokens: u32,
     pub cache_type_k: String,
     pub cache_type_v: String,
     pub flash_attn: String,
@@ -85,6 +310,10 @@ impl InferenceConfig {
         self.warn_free_vram_mib.max(self.min_free_vram_mib)
     }
 
+    pub fn effective_active_step_token_cap(&self) -> u32 {
+        self.active_step_token_cap.min(self.ctx_size)
+    }
+
     pub fn evaluate_vram(&self, free_mib: u64) -> VramTier {
         let effective_warn = self.effective_warn_vram_mib();
         if free_mib >= effective_warn {
@@ -94,6 +323,40 @@ impl InferenceConfig {
         } else {
             VramTier::BelowMin
         }
+    }
+
+    pub fn validate_context_profile(&self) -> Result<(), ReleaseError> {
+        if self.ctx_size == 0 || self.ctx_size > MAX_CTX_SIZE {
+            return Err(ReleaseError::Validation(format!(
+                "inference.ctx_size must be in 1..={MAX_CTX_SIZE}, got {}",
+                self.ctx_size
+            )));
+        }
+        if self.parallel == 0 {
+            return Err(ReleaseError::Validation(
+                "inference.parallel must be >= 1".to_owned(),
+            ));
+        }
+        if self.batch_size == 0 || self.ubatch_size == 0 || self.ubatch_size > self.batch_size {
+            return Err(ReleaseError::Validation(format!(
+                "inference batch sizes invalid: batch_size={}, ubatch_size={} (require 1 <= ubatch_size <= batch_size)",
+                self.batch_size, self.ubatch_size
+            )));
+        }
+        if self.active_step_token_cap == 0 {
+            return Err(ReleaseError::Validation(
+                "inference.active_step_token_cap must be > 0".to_owned(),
+            ));
+        }
+        if self.soft_compact_tokens > self.hard_reset_tokens
+            || self.hard_reset_tokens > self.active_step_token_cap
+        {
+            return Err(ReleaseError::Validation(format!(
+                "inference token thresholds must satisfy soft_compact ({}) <= hard_reset ({}) <= active_step_token_cap ({})",
+                self.soft_compact_tokens, self.hard_reset_tokens, self.active_step_token_cap
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -211,6 +474,8 @@ impl ReleaseManifest {
                 "inference.base_model_sha256 must be a 64-character hex digest".to_owned(),
             ));
         }
+        self.inference.validate_context_profile()?;
+        self.roles.validate()?;
         if self.adapter.enabled {
             let path = self.adapter.path.as_deref().unwrap_or("").trim();
             if path.is_empty() {
@@ -426,10 +691,93 @@ mod tests {
         manifest.validate().expect("live manifest must validate");
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(manifest.inference.model_alias, "Qwen3.5-9B-Q5_K_M");
+        assert_eq!(manifest.inference.ctx_size, DEFAULT_CTX_SIZE);
+        assert_eq!(manifest.inference.parallel, 1);
+        assert_eq!(manifest.inference.cache_reuse, 256);
+        assert_eq!(manifest.inference.batch_size, 1024);
+        assert_eq!(manifest.inference.ubatch_size, 512);
+        assert!(manifest.inference.metrics);
+        assert_eq!(manifest.inference.active_step_token_cap, 16_384);
+        assert_eq!(manifest.inference.soft_compact_tokens, 8_192);
+        assert_eq!(manifest.inference.hard_reset_tokens, 12_288);
+        assert!(manifest.roles.orchestrator.thinking_enabled);
+        assert!(manifest.roles.orchestrator.is_loopback());
+        assert!(!manifest.roles.worker.thinking_enabled);
+        assert_eq!(manifest.roles.worker.temperature, 0.0);
+        assert!(manifest.roles.worker.is_loopback());
         assert_eq!(manifest.inference.warn_free_vram_mib, DEFAULT_WARN_FREE_VRAM_MIB);
         // Live YAML currently sets min_free_vram_mib: 9000.
         assert_eq!(manifest.inference.min_free_vram_mib, 9000);
         assert_eq!(manifest.skills.len(), 3);
+    }
+
+    #[test]
+    fn roles_config_defaults_and_independent_orchestrator_override() {
+        let defaults = InferenceRolesConfig::default();
+        defaults.validate().unwrap();
+        assert_eq!(defaults.orchestrator.base_url, "http://127.0.0.1:8081/v1");
+        assert_eq!(defaults.worker.base_url, "http://127.0.0.1:8081/v1");
+        assert!(defaults.orchestrator.is_loopback());
+        assert!(defaults.worker.is_loopback());
+        assert!(defaults.orchestrator.thinking_enabled);
+        assert!(!defaults.worker.thinking_enabled);
+        assert_eq!(defaults.worker.temperature, 0.0);
+        assert_eq!(defaults.orchestrator.active_step_token_cap, 16_384);
+
+        let yaml = r#"
+orchestrator:
+  base_url: "https://api.example.com/v1"
+  model: "large-reasoning-model"
+  thinking_enabled: false
+  temperature: 0.4
+  max_tokens: 4096
+  active_step_token_cap: 32768
+"#;
+        let overridden: InferenceRolesConfig = serde_yaml::from_str(yaml).unwrap();
+        overridden.validate().unwrap();
+        assert_eq!(overridden.orchestrator.base_url, "https://api.example.com/v1");
+        assert_eq!(overridden.orchestrator.model, "large-reasoning-model");
+        assert!(!overridden.orchestrator.thinking_enabled);
+        assert!(!overridden.orchestrator.is_loopback());
+        assert_eq!(overridden.orchestrator.max_tokens, 4096);
+        assert_eq!(overridden.orchestrator.active_step_token_cap, 32_768);
+        // Worker keeps local defaults independently.
+        assert!(overridden.worker.is_loopback());
+        assert_eq!(overridden.worker.base_url, "http://127.0.0.1:8081/v1");
+        assert!(!overridden.worker.thinking_enabled);
+        assert_eq!(overridden.worker.temperature, 0.0);
+
+        let mut bad = overridden.clone();
+        bad.orchestrator.base_url = "ftp://example.com".to_owned();
+        assert!(bad.validate().is_err());
+
+        assert!(is_loopback_http_url("http://127.0.0.1:8081/v1"));
+        assert!(is_loopback_http_url("http://localhost:8080/tokenize"));
+        assert!(is_loopback_http_url("http://[::1]:8080"));
+        assert!(!is_loopback_http_url("http://127.0.0.1.evil.com:8080"));
+        assert!(!is_loopback_http_url("http://user:pass@127.0.0.1:8080"));
+        assert!(!is_loopback_http_url("http://127.0.0.1:8080\\evil"));
+    }
+
+    #[test]
+    fn context_profile_rejects_oversized_ctx_and_bad_thresholds() {
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.yaml");
+        let mut manifest = ReleaseManifest::load(&manifest_path).unwrap();
+
+        manifest.inference.ctx_size = MAX_CTX_SIZE + 1;
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.ctx_size = DEFAULT_CTX_SIZE;
+        manifest.inference.parallel = 0;
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.parallel = 1;
+        manifest.inference.ubatch_size = manifest.inference.batch_size + 1;
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.ubatch_size = 512;
+        manifest.inference.soft_compact_tokens = manifest.inference.hard_reset_tokens + 1;
+        assert!(manifest.validate().is_err());
     }
 
     #[test]
@@ -469,6 +817,15 @@ memory:
 "#;
         let manifest = ReleaseManifest::from_yaml_str(yaml).unwrap();
         manifest.validate().unwrap();
+        assert_eq!(manifest.inference.parallel, 1);
+        assert_eq!(manifest.inference.cache_reuse, 256);
+        assert_eq!(manifest.inference.batch_size, 1024);
+        assert_eq!(manifest.inference.ubatch_size, 512);
+        assert!(manifest.inference.metrics);
+        assert_eq!(manifest.inference.effective_active_step_token_cap(), 4096);
+        assert!(manifest.roles.orchestrator.thinking_enabled);
+        assert!(!manifest.roles.worker.thinking_enabled);
+        assert_eq!(manifest.roles.worker.temperature, 0.0);
         assert_eq!(manifest.inference.warn_free_vram_mib, 9000);
         assert_eq!(manifest.inference.min_free_vram_mib, 8200);
         assert_eq!(manifest.inference.evaluate_vram(9500), VramTier::Ok);

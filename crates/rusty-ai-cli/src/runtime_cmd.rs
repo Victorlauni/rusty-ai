@@ -8,8 +8,8 @@ use rusty_ai_proxy::{
 use rusty_ai_supervisor::{
     build_llama_server_argv, classify_vram_status, clear_runtime_metadata_if_owned,
     compute_release_fingerprint, current_process_identity, effective_llama_api_key,
-    evaluate_vram_gate, is_identity_alive, probe_http_health, query_gpu_vram,
-    read_runtime_metadata, redact_argv_for_display, send_shutdown_request,
+    evaluate_context_vram_guardrails, evaluate_vram_gate, is_identity_alive, probe_http_health,
+    query_gpu_vram, read_runtime_metadata, redact_argv_for_display, send_shutdown_request,
     spawn_detached_supervisor, spawn_managed_child, terminate_verified_process,
     wait_for_http_health, write_runtime_metadata, BrakeCheck, ControlRuntimeInfo, CrashBrakeState,
     HealthProbeResult, InferenceRuntimeInfo, ManagedChild, ProxyRuntimeInfo, RuntimeMetadata,
@@ -233,6 +233,22 @@ fn run_inference_preflight(
     }
 
     let gpu = query_gpu_vram().context("failed to query GPU VRAM via nvidia-smi")?;
+    let ctx_guard = evaluate_context_vram_guardrails(
+        &manifest.inference,
+        Some(gpu.total_mib),
+        Some(gpu.free_mib),
+    );
+    if !ctx_guard.allowed {
+        bail!(
+            "{}",
+            ctx_guard
+                .error
+                .unwrap_or_else(|| "context/KV guardrail rejected launch".to_owned())
+        );
+    }
+    for warn in &ctx_guard.warnings {
+        eprintln!("WARNING: {warn}");
+    }
     let gate = evaluate_vram_gate(gpu.free_mib, &manifest.inference, allow_tight_vram);
     if !gate.allowed {
         bail!("{}", gate.message);

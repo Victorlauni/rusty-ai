@@ -1,6 +1,162 @@
-use rusty_ai_core::release::{InferenceConfig, VramTier};
+use rusty_ai_core::release::{InferenceConfig, VramTier, HIGH_CTX_QUANT_THRESHOLD};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
+
+/// Ceiling covering 12 GB class GPUs (e.g. RTX 4070 Ti reporting 12,282 MiB).
+pub const TWELVE_GB_GPU_CEILING_MIB: u64 = 12_800;
+/// Approximate safe usable VRAM on Windows 11 WDDM after desktop overhead (~2.5 GiB).
+const WIN11_SAFE_USABLE_VRAM_MIB: u64 = 9_500;
+/// Baseline weights (~6,500 MiB Qwen3.5-9B Q5_K_M) + compute/recurrent state (~900 MiB).
+const BASE_MODEL_AND_OVERHEAD_MIB: u64 = 7_400;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextGuardrailOutcome {
+    pub allowed: bool,
+    pub estimated_total_mib: u64,
+    pub estimated_kv_mib: u64,
+    pub warnings: Vec<String>,
+    pub error: Option<String>,
+}
+
+fn kv_half_mib_per_1k_tokens(cache_type: &str) -> u64 {
+    match cache_type.trim().to_ascii_lowercase().as_str() {
+        "f32" | "fp32" => 32,
+        "f16" | "fp16" | "bf16" => 16,
+        "q8_0" | "q8_1" => 9, // 17 MiB/1k combined across K+V; 9+9 = 18 conservative
+        "q5_0" | "q5_1" => 6,
+        "q4_0" | "q4_1" => 5, // 9 MiB/1k combined across K+V; 5+5 = 10 conservative
+        _ => 16,              // Unknown quant: assume f16 worst-case
+    }
+}
+
+fn is_full_precision_kv(cache_type: &str) -> bool {
+    matches!(
+        cache_type.trim().to_ascii_lowercase().as_str(),
+        "f16" | "fp16" | "bf16" | "f32" | "fp32"
+    )
+}
+
+fn is_q8_kv(cache_type: &str) -> bool {
+    matches!(
+        cache_type.trim().to_ascii_lowercase().as_str(),
+        "q8_0" | "q8_1"
+    )
+}
+
+/// Conservative GPU footprint estimate for `Qwen3.5-9B-Q5_K_M` hybrid architecture
+/// (weights + fixed recurrent/compute overhead + K/V cache across `--parallel`).
+pub fn estimate_gpu_footprint_mib(inference: &InferenceConfig) -> (u64, u64) {
+    let k_per_1k = kv_half_mib_per_1k_tokens(&inference.cache_type_k);
+    let v_per_1k = kv_half_mib_per_1k_tokens(&inference.cache_type_v);
+    let total_per_1k = match (
+        inference.cache_type_k.trim().to_ascii_lowercase().as_str(),
+        inference.cache_type_v.trim().to_ascii_lowercase().as_str(),
+    ) {
+        ("q8_0", "q8_0") => 17,
+        ("q4_0", "q4_0") => 9,
+        _ => k_per_1k + v_per_1k,
+    };
+    let k_blocks = (inference.ctx_size as u64).div_ceil(1024);
+    let slots = inference.parallel.max(1) as u64;
+    let kv_mib = k_blocks.saturating_mul(total_per_1k).saturating_mul(slots);
+    let total_mib = BASE_MODEL_AND_OVERHEAD_MIB.saturating_add(kv_mib);
+    (total_mib, kv_mib)
+}
+
+pub fn evaluate_context_vram_guardrails(
+    inference: &InferenceConfig,
+    total_vram_mib: Option<u64>,
+    free_vram_mib: Option<u64>,
+) -> ContextGuardrailOutcome {
+    evaluate_context_vram_guardrails_for_platform(
+        inference,
+        total_vram_mib,
+        free_vram_mib,
+        cfg!(windows),
+    )
+}
+
+pub fn evaluate_context_vram_guardrails_for_platform(
+    inference: &InferenceConfig,
+    total_vram_mib: Option<u64>,
+    free_vram_mib: Option<u64>,
+    is_windows: bool,
+) -> ContextGuardrailOutcome {
+    let (estimated_total_mib, estimated_kv_mib) = estimate_gpu_footprint_mib(inference);
+    let mut warnings = Vec::new();
+
+    if let Err(err) = inference.validate_context_profile() {
+        return ContextGuardrailOutcome {
+            allowed: false,
+            estimated_total_mib,
+            estimated_kv_mib,
+            warnings,
+            error: Some(err.to_string()),
+        };
+    }
+
+    let is_12gb_class = total_vram_mib.is_some_and(|t| t <= TWELVE_GB_GPU_CEILING_MIB);
+    if is_12gb_class && inference.ctx_size > HIGH_CTX_QUANT_THRESHOLD {
+        let k = inference.cache_type_k.trim();
+        let v = inference.cache_type_v.trim();
+        if is_full_precision_kv(k) || is_full_precision_kv(v) {
+            return ContextGuardrailOutcome {
+                allowed: false,
+                estimated_total_mib,
+                estimated_kv_mib,
+                warnings,
+                error: Some(format!(
+                    "unsafe context profile for <=12 GB GPU ({} MiB total): ctx_size={} with KV cache k={k}/v={v} exceeds safe VRAM budget (est. {estimated_total_mib} MiB; use q4_0 for >{HIGH_CTX_QUANT_THRESHOLD} ctx)",
+                    total_vram_mib.unwrap_or_default(),
+                    inference.ctx_size
+                )),
+            };
+        }
+        if is_q8_kv(k) || is_q8_kv(v) {
+            let tight_win11 = is_windows && estimated_total_mib > WIN11_SAFE_USABLE_VRAM_MIB;
+            let exceeds_budget = estimated_total_mib > inference.vram_budget_mib;
+            let exceeds_free = free_vram_mib.is_some_and(|free| estimated_total_mib > free);
+            if tight_win11 || exceeds_budget || exceeds_free {
+                return ContextGuardrailOutcome {
+                    allowed: false,
+                    estimated_total_mib,
+                    estimated_kv_mib,
+                    warnings,
+                    error: Some(format!(
+                        "unsafe context profile for <=12 GB GPU: ctx_size={} with KV cache k={k}/v={v} est. {estimated_total_mib} MiB exceeds safe budget (vram_budget_mib={}, free_mib={free_vram_mib:?}, windows={is_windows}); switch to q4_0 or lower ctx_size",
+                        inference.ctx_size,
+                        inference.vram_budget_mib
+                    )),
+                };
+            }
+            warnings.push(format!(
+                "ctx_size={} with q8_0 KV is tight on <=12 GB VRAM (est. {estimated_total_mib} MiB)",
+                inference.ctx_size
+            ));
+        } else {
+            warnings.push(format!(
+                "high-context profile ctx_size={} active (k={k}/v={v}, est. {estimated_total_mib} MiB); active per-step cap remains {}",
+                inference.ctx_size,
+                inference.effective_active_step_token_cap()
+            ));
+        }
+    }
+
+    if is_12gb_class && inference.parallel > 1 && inference.ctx_size > 32_768 {
+        warnings.push(format!(
+            "parallel={} multiplies KV cache footprint at ctx_size={} (recommend parallel=1 on <=12 GB VRAM)",
+            inference.parallel, inference.ctx_size
+        ));
+    }
+
+    ContextGuardrailOutcome {
+        allowed: true,
+        estimated_total_mib,
+        estimated_kv_mib,
+        warnings,
+        error: None,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GpuVramInfo {
@@ -178,7 +334,15 @@ mod tests {
             vram_budget_mib: 10500,
             warn_free_vram_mib: warn,
             min_free_vram_mib: min,
-            ctx_size: 16384,
+            ctx_size: 32768,
+            parallel: 1,
+            cache_reuse: 256,
+            batch_size: 1024,
+            ubatch_size: 512,
+            metrics: true,
+            active_step_token_cap: 16384,
+            soft_compact_tokens: 8192,
+            hard_reset_tokens: 12288,
             cache_type_k: "q8_0".to_owned(),
             cache_type_v: "q8_0".to_owned(),
             flash_attn: "on".to_owned(),
@@ -262,5 +426,67 @@ mod tests {
         let stopped_ok = classify_vram_status(&ok_gpu, &inf, false);
         assert_eq!(stopped_ok.status, VramStatus::Ok);
         assert_eq!(stopped_ok.cold_start_tier, Some(VramTier::Ok));
+    }
+
+    #[test]
+    fn context_vram_guardrails_reject_unsafe_profiles_and_allow_safe_ones() {
+        let mut inf = test_inference(9000, 8200);
+
+        // Default 32k q8_0 on 12 GB RTX 4070 Ti (12,282 MiB, 9,500 MiB free): allowed.
+        let ok_32k = evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(9_500), true);
+        assert!(ok_32k.allowed, "unexpected error: {:?}", ok_32k.error);
+        assert_eq!(ok_32k.estimated_kv_mib, 544);
+        assert_eq!(ok_32k.estimated_total_mib, 7_944);
+
+        // 64k q8_0 on 12 GB: allowed.
+        inf.ctx_size = 65_536;
+        let ok_64k = evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(9_500), true);
+        assert!(ok_64k.allowed, "unexpected error: {:?}", ok_64k.error);
+        assert_eq!(ok_64k.estimated_kv_mib, 1_088);
+
+        // 128k q4_0 on 12 GB: allowed with warning.
+        inf.ctx_size = 131_072;
+        inf.cache_type_k = "q4_0".to_owned();
+        inf.cache_type_v = "q4_0".to_owned();
+        let ok_128k_q4 =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(9_500), true);
+        assert!(ok_128k_q4.allowed, "unexpected error: {:?}", ok_128k_q4.error);
+        assert_eq!(ok_128k_q4.estimated_kv_mib, 1_152);
+        assert!(!ok_128k_q4.warnings.is_empty());
+
+        // 128k f16 on 12 GB: rejected!
+        inf.cache_type_k = "f16".to_owned();
+        inf.cache_type_v = "f16".to_owned();
+        let bad_128k_f16 =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(11_500), false);
+        assert!(!bad_128k_f16.allowed);
+        assert!(bad_128k_f16.error.as_deref().unwrap_or("").contains("q4_0"));
+
+        // 128k f16 on 24 GB GPU: allowed (rule applies to <=12 GB GPUs).
+        let ok_24gb_f16 =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(24_576), Some(22_000), false);
+        assert!(ok_24gb_f16.allowed);
+
+        // 128k q8_0 on 12 GB Windows: rejected due to WDDM spill risk (>9,500 MiB).
+        inf.cache_type_k = "q8_0".to_owned();
+        inf.cache_type_v = "q8_0".to_owned();
+        let bad_128k_q8_win =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(9_800), true);
+        assert!(!bad_128k_q8_win.allowed);
+        assert_eq!(bad_128k_q8_win.estimated_kv_mib, 2_176);
+
+        // 128k q8_0 on 12 GB Linux with plenty of free VRAM (11,200 MiB) & budget (10,500 MiB): allowed w/ warn.
+        let ok_128k_q8_linux =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(11_200), false);
+        assert!(ok_128k_q8_linux.allowed);
+        assert!(!ok_128k_q8_linux.warnings.is_empty());
+
+        // >128k rejected on any GPU.
+        inf.ctx_size = rusty_ai_core::release::MAX_CTX_SIZE + 1;
+        inf.cache_type_k = "q4_0".to_owned();
+        inf.cache_type_v = "q4_0".to_owned();
+        let bad_over_128k =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(24_576), Some(22_000), false);
+        assert!(!bad_over_128k.allowed);
     }
 }

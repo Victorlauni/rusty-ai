@@ -15,6 +15,8 @@ pub enum SupervisorError {
         "VRAM gate refused launch: free VRAM {free_mib} MiB is below minimum {min_mib} MiB (pass --allow-tight-vram to override)"
     )]
     VramGateBlocked { free_mib: u64, min_mib: u64 },
+    #[error("context/KV guardrail rejected launch: {detail}")]
+    ContextGuardrailRejected { detail: String },
     #[error("crash-loop brake tripped after {failures} failures in 15m (pass --force or change release fingerprint to reset)")]
     CrashBrakeTripped { failures: usize },
     #[error("artifact verification failed: {detail}")]

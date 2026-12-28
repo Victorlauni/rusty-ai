@@ -14,13 +14,37 @@ inference:
   base_model_sha256: "dc2a39aef291f91a9116ad214058da0d86eb648743a124bd8c333787c4b9c91c"
   vram_budget_mib: 10500
   min_free_vram_mib: 9000
-  ctx_size: 16384
+  ctx_size: 32768
+  parallel: 1
+  cache_reuse: 256
+  batch_size: 1024
+  ubatch_size: 512
+  metrics: true
+  active_step_token_cap: 16384
+  soft_compact_tokens: 8192
+  hard_reset_tokens: 12288
   cache_type_k: "q8_0"
   cache_type_v: "q8_0"
   flash_attn: "on"
   n_gpu_layers: 999
   jinja: true
   no_mmap: true
+
+roles:
+  orchestrator:
+    base_url: "http://127.0.0.1:8081/v1"
+    model: "Qwen3.5-9B-Q5_K_M"
+    thinking_enabled: true
+    temperature: 0.2
+    max_tokens: 2048
+    active_step_token_cap: 16384
+  worker:
+    base_url: "http://127.0.0.1:8081/v1"
+    model: "Qwen3.5-9B-Q5_K_M"
+    thinking_enabled: false
+    temperature: 0.0
+    max_tokens: 1024
+    active_step_token_cap: 8192
 
 adapter:
   enabled: false
