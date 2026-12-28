@@ -1,4 +1,5 @@
 use crate::error::ApiError;
+use crate::routes::chat_loop::{finalize_chat_turn, prepare_chat_turn};
 use crate::state::WebState;
 use axum::body::Body;
 use axum::extract::State;
@@ -7,22 +8,26 @@ use axum::response::Response;
 use axum::Json;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use rusty_ai_core::identity::{assemble_system_prompt, IdentityBundle, PromptMode};
+use rusty_ai_core::identity::{assemble_split_prompt, IdentityBundle, PromptMode};
 use rusty_ai_core::secrets::{redact_secret_like, scan_text_strict};
+use rusty_ai_db::StateDb;
 use rusty_ai_memory::{build_embedder_auto, MemoryIndex, SearchMode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::convert::Infallible;
+use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 pub const MAX_CHAT_MESSAGES: usize = 64;
 pub const MAX_CHAT_MESSAGE_BYTES: usize = 32 * 1024;
-pub const MAX_SESSION_ID_BYTES: usize = 256;
+pub const MAX_SESSION_ID_BYTES: usize = 128;
 pub const MAX_SSE_LINE_BYTES: usize = 128 * 1024;
 pub const DEFAULT_RECALL_TOP_K: usize = 4;
 pub const MAX_RECALL_TOP_K: usize = 10;
 const TRACE_ID_HEADER: &str = "x-rusty-ai-trace-id";
+const LOOP_RUN_ID_HEADER: &str = "x-rusty-ai-loop-run-id";
+const STEP_INDEX_HEADER: &str = "x-rusty-ai-step-index";
 
 #[derive(Debug, Deserialize)]
 pub struct ChatMessageInput {
@@ -207,23 +212,70 @@ pub async fn handle_chat(
     let (user_messages, latest_user_query, recall_top_k) = validate_chat_request(&req)?;
 
     let state_for_blocking = state.clone();
-    let (recalled_meta, system_prompt) = tokio::task::spawn_blocking(move || {
+    let session_id_for_loop = req.session_id.clone();
+    let messages_for_loop = user_messages.clone();
+    let (recalled_meta, upstream_messages, prepared_loop) = tokio::task::spawn_blocking(move || {
         let (metas, snippets) =
             recall_memories_sync(&state_for_blocking, &latest_user_query, recall_top_k);
         let snippet_refs: Vec<&str> = snippets.iter().map(String::as_str).collect();
         let bundle = IdentityBundle::load(&state_for_blocking.config.memory_dir);
-        let prompt = assemble_system_prompt(&bundle, PromptMode::Chat, &snippet_refs);
-        (metas, prompt)
+        let split = assemble_split_prompt(&bundle, PromptMode::Chat, &snippet_refs);
+
+        let prepared = if let Some(sid) = session_id_for_loop
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match StateDb::open(&state_for_blocking.config.state_db) {
+                Ok(mut db) if !db.is_read_only() => {
+                    prepare_chat_turn(&mut db, Some(sid), &split, &messages_for_loop)?
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let upstream = if let Some(ref p) = prepared {
+            p.upstream_messages.clone()
+        } else {
+            let mut msgs = Vec::with_capacity(messages_for_loop.len() + 1);
+            msgs.push(json!({
+                "role": "system",
+                "content": split.static_system_prefix,
+            }));
+            if let Some((first, rest)) = messages_for_loop.split_first() {
+                if first.get("role").and_then(Value::as_str) == Some("user")
+                    && !split.dynamic_step_context.trim().is_empty()
+                {
+                    let content = first.get("content").and_then(Value::as_str).unwrap_or("");
+                    msgs.push(json!({
+                        "role": "user",
+                        "content": format!("{}\n\n{content}", split.dynamic_step_context.trim()),
+                    }));
+                } else {
+                    if !split.dynamic_step_context.trim().is_empty() {
+                        msgs.push(json!({
+                            "role": "user",
+                            "content": split.dynamic_step_context.trim(),
+                        }));
+                    }
+                    msgs.push(first.clone());
+                }
+                msgs.extend(rest.iter().cloned());
+            } else if !split.dynamic_step_context.trim().is_empty() {
+                msgs.push(json!({
+                    "role": "user",
+                    "content": split.dynamic_step_context.trim(),
+                }));
+            }
+            msgs
+        };
+
+        Ok::<_, ApiError>((metas, upstream, prepared))
     })
     .await
-    .map_err(|err| ApiError::internal("internal_error", format!("prompt assembly failed: {err}")))?;
-
-    let mut upstream_messages = Vec::with_capacity(user_messages.len() + 1);
-    upstream_messages.push(json!({
-        "role": "system",
-        "content": system_prompt,
-    }));
-    upstream_messages.extend(user_messages);
+    .map_err(|err| ApiError::internal("internal_error", format!("prompt assembly failed: {err}")))??;
 
     let mut payload = json!({
         "model": state.config.model_alias,
@@ -237,11 +289,17 @@ pub async fn handle_chat(
     }
 
     let url = state.proxy_chat_completions_url();
+    let started_at = Instant::now();
     let mut upstream_req = state
         .chat_client
         .post(&url)
         .header(header::CONTENT_TYPE, "application/json")
         .json(&payload);
+    if let Some(ref p) = prepared_loop {
+        upstream_req = upstream_req
+            .header(LOOP_RUN_ID_HEADER, &p.state.run_id)
+            .header(STEP_INDEX_HEADER, p.active_step_index.to_string());
+    }
     if let Some(key) = state.config.api_key.as_deref().filter(|k| !k.is_empty()) {
         upstream_req = upstream_req.bearer_auth(key);
     }
@@ -276,6 +334,7 @@ pub async fn handle_chat(
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     let trace_id_for_header = trace_id.clone();
+    let state_for_finalize = state.clone();
 
     tokio::spawn(async move {
         let meta = json!({
@@ -290,11 +349,21 @@ pub async fn handle_chat(
         let mut line_buf: Vec<u8> = Vec::new();
         let mut finish_reason: Option<String> = None;
         let mut errored = false;
+        let mut assistant_acc = String::new();
+        let mut ttft_ms: Option<i64> = None;
+        let mut prompt_tokens_actual: Option<i64> = None;
+        let mut completion_tokens_actual: Option<i64> = None;
+        let mut cached_tokens_actual: Option<i64> = None;
 
         let process_line = |line: &str,
                             finish_reason: &mut Option<String>,
                             out: &mut Vec<Bytes>,
-                            errored: &mut bool| {
+                            errored: &mut bool,
+                            assistant_acc: &mut String,
+                            ttft_ms: &mut Option<i64>,
+                            prompt_tokens_actual: &mut Option<i64>,
+                            completion_tokens_actual: &mut Option<i64>,
+                            cached_tokens_actual: &mut Option<i64>| {
             let trimmed = line.strip_suffix('\r').unwrap_or(line);
             if trimmed.is_empty() || trimmed.starts_with(':') {
                 return;
@@ -309,6 +378,30 @@ pub async fn handle_chat(
             let Ok(parsed) = serde_json::from_str::<Value>(data) else {
                 return;
             };
+            if let Some(usage) = parsed.get("usage") {
+                if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_i64) {
+                    *prompt_tokens_actual = Some(pt);
+                }
+                if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_i64) {
+                    *completion_tokens_actual = Some(ct);
+                }
+                if let Some(c) = usage
+                    .get("prompt_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_i64)
+                {
+                    *cached_tokens_actual = Some(c);
+                }
+            }
+            if cached_tokens_actual.is_none() {
+                if let Some(c) = parsed
+                    .get("timings")
+                    .and_then(|t| t.get("cache_n"))
+                    .and_then(Value::as_i64)
+                {
+                    *cached_tokens_actual = Some(c);
+                }
+            }
             if let Some(err_val) = parsed.get("error") {
                 let err_msg = err_val
                     .get("message")
@@ -338,6 +431,12 @@ pub async fn handle_chat(
                     .and_then(Value::as_str)
                 {
                     if !content.is_empty() {
+                        if ttft_ms.is_none() {
+                            *ttft_ms = Some(started_at.elapsed().as_millis() as i64);
+                        }
+                        if assistant_acc.len() < MAX_CHAT_MESSAGE_BYTES {
+                            assistant_acc.push_str(content);
+                        }
                         out.push(format_sse_event("delta", &json!({ "content": content })));
                     }
                 }
@@ -364,7 +463,17 @@ pub async fn handle_chat(
                             remaining = &remaining[pos + 1..];
                             let line = String::from_utf8_lossy(&line_buf);
                             let mut events = Vec::new();
-                            process_line(&line, &mut finish_reason, &mut events, &mut errored);
+                            process_line(
+                                &line,
+                                &mut finish_reason,
+                                &mut events,
+                                &mut errored,
+                                &mut assistant_acc,
+                                &mut ttft_ms,
+                                &mut prompt_tokens_actual,
+                                &mut completion_tokens_actual,
+                                &mut cached_tokens_actual,
+                            );
                             line_buf.clear();
                             for ev in events {
                                 if tx.send(Ok(ev)).await.is_err() {
@@ -414,7 +523,17 @@ pub async fn handle_chat(
             }
             let line = String::from_utf8_lossy(&line_buf);
             let mut events = Vec::new();
-            process_line(&line, &mut finish_reason, &mut events, &mut errored);
+            process_line(
+                &line,
+                &mut finish_reason,
+                &mut events,
+                &mut errored,
+                &mut assistant_acc,
+                &mut ttft_ms,
+                &mut prompt_tokens_actual,
+                &mut completion_tokens_actual,
+                &mut cached_tokens_actual,
+            );
             for ev in events {
                 if tx.send(Ok(ev)).await.is_err() {
                     return;
@@ -422,6 +541,24 @@ pub async fn handle_chat(
             }
             if errored {
                 return;
+            }
+        }
+
+        if let Some(prepared) = prepared_loop {
+            let total_ms = started_at.elapsed().as_millis() as i64;
+            if let Err(err) = finalize_chat_turn(
+                &state_for_finalize,
+                prepared,
+                &assistant_acc,
+                prompt_tokens_actual,
+                completion_tokens_actual,
+                cached_tokens_actual,
+                ttft_ms,
+                total_ms,
+            )
+            .await
+            {
+                eprintln!("WARNING: chat loop finalize failed: {err}");
             }
         }
 

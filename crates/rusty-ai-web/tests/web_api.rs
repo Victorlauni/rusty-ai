@@ -600,14 +600,16 @@ async fn chat_streams_sse_with_recall_fences_trace_id_and_rejects_secrets() {
     assert_eq!(done.1["trace_id"], "trace-abc-999");
     assert_eq!(done.1["finish_reason"], "stop");
 
-    // Verify forwarded system prompt contains balanced <<< ... >>> fences around recalled data.
+    // Verify static system prefix stays clean (KV-cache locked) while dynamic context holds balanced <<< ... >>> fences.
     {
         let sent = proxy.captured_requests.lock().unwrap();
         assert_eq!(sent.len(), 1);
         let sys_prompt = sent[0]["messages"][0]["content"].as_str().unwrap();
         assert!(sys_prompt.contains("=== SOUL ==="));
-        let open_count = sys_prompt.matches("<<<").count();
-        let close_count = sys_prompt.matches(">>>").count();
+        assert!(!sys_prompt.contains("RECALLED MEMORIES"));
+        let dyn_user = sent[0]["messages"][1]["content"].as_str().unwrap();
+        let open_count = dyn_user.matches("<<<").count();
+        let close_count = dyn_user.matches(">>>").count();
         assert!(open_count >= 1);
         assert_eq!(open_count, close_count);
     }
@@ -1949,4 +1951,257 @@ async fn explore_guard_stays_held_inside_spawn_blocking_after_client_disconnect(
     }
     assert!(freed, "guard was never released after blocking work finished");
     server.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn chat_long_session_compaction_bounds_tokens() {
+    use rusty_ai_core::budget::estimate_tokens_fallback;
+
+    type RecordedStreamCall = (Option<String>, Option<String>, Value);
+
+    #[derive(Clone)]
+    struct ReplayState {
+        stream_calls: Arc<Mutex<Vec<RecordedStreamCall>>>,
+        distill_calls: Arc<Mutex<usize>>,
+        distill_mode: Arc<Mutex<&'static str>>,
+    }
+
+    async fn mock_replay_chat(
+        State(st): State<ReplayState>,
+        headers: axum::http::HeaderMap,
+        Json(body): Json<Value>,
+    ) -> Response {
+        let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        if !is_stream {
+            let mode = {
+                let mut cnt = st.distill_calls.lock().unwrap();
+                *cnt += 1;
+                *st.distill_mode.lock().unwrap()
+            };
+            return match mode {
+                "bad_json" => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "choices": [{ "message": { "content": "{not valid json" } }]
+                    })),
+                )
+                    .into_response(),
+                "http_500" => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": "worker busy" })),
+                )
+                    .into_response(),
+                _ => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "choices": [{
+                            "message": {
+                                "content": r#"{"summary":"Distilled chat turns cleanly.","facts":["fact-alpha"],"constraints":[]}"#
+                            }
+                        }]
+                    })),
+                )
+                    .into_response(),
+            };
+        }
+
+        let run_hdr = headers
+            .get("x-rusty-ai-loop-run-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let step_hdr = headers
+            .get("x-rusty-ai-step-index")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let turn_no = {
+            let mut calls = st.stream_calls.lock().unwrap();
+            calls.push((run_hdr, step_hdr, body));
+            calls.len()
+        };
+
+        let chunks = vec![
+            Ok::<Bytes, Infallible>(Bytes::from(format!(
+                "data: {{\"choices\":[{{\"delta\":{{\"content\":\"Reply {turn_no}\"}}}}]}}\n\n"
+            ))),
+            Ok(Bytes::from(format!(
+                "data: {{\"choices\":[{{\"finish_reason\":\"stop\",\"delta\":{{}}}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":8}},\"timings\":{{\"cache_n\":600}}}}\n\n",
+                1200 + (turn_no.min(6) * 50)
+            ))),
+            Ok(Bytes::from("data: [DONE]\n\n")),
+        ];
+        let mut resp = Response::new(Body::from_stream(tokio_stream::iter(chunks)));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        resp.headers_mut().insert(
+            "x-rusty-ai-trace-id",
+            HeaderValue::from_str(&format!("trace-t{turn_no}")).unwrap(),
+        );
+        resp
+    }
+
+    let temp = TempDir::new().unwrap();
+    init_memory_git_repo(&temp.path().join("memory"));
+
+    let st = ReplayState {
+        stream_calls: Arc::new(Mutex::new(Vec::new())),
+        distill_calls: Arc::new(Mutex::new(0)),
+        distill_mode: Arc::new(Mutex::new("ok")),
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route("/v1/chat/completions", post(mock_replay_chat))
+        .with_state(st.clone());
+    let upstream_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = WebServer::start(make_test_config(&temp, &format!("http://{addr}")))
+        .await
+        .unwrap();
+    let base = format!("http://{}/api", server.local_addr);
+    let client = reqwest::Client::new();
+
+    // Negative case: invalid session_id (CRLF / >128 bytes) -> 400 Bad Request.
+    for bad_sid in ["bad\r\nsid".to_owned(), "s".repeat(129)] {
+        let bad = client
+            .post(format!("{base}/chat"))
+            .json(&json!({
+                "session_id": bad_sid,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+    }
+
+    // Replay a 24-turn cumulative conversation with a locked constraint on turn 1.
+    // Exercise ok -> bad_json -> http_500 Worker distiller modes across compaction boundaries.
+    let session_id = "sess-ac5-24";
+    let constraint_text = "Constraint: Always answer using numbered Rust facts.";
+    let mut history: Vec<Value> = Vec::new();
+    for turn in 1..=24 {
+        let mode = match turn {
+            12 => "bad_json",
+            18 => "http_500",
+            _ => "ok",
+        };
+        *st.distill_mode.lock().unwrap() = mode;
+
+        let user_text = if turn == 1 {
+            format!("{constraint_text}\nUNIQUE_MARKER_TURN_01 initial question about memory layout.")
+        } else {
+            format!(
+                "UNIQUE_MARKER_TURN_{turn:02} {}",
+                "padding words describing local inference context budget ".repeat(18)
+            )
+        };
+        history.push(json!({ "role": "user", "content": user_text }));
+
+        let resp = client
+            .post(format!("{base}/chat"))
+            .json(&json!({
+                "session_id": session_id,
+                "messages": history
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "turn {turn} failed");
+        let sse = resp.text().await.unwrap();
+        assert!(sse.contains("event: done"), "turn {turn} missing done event");
+
+        history.push(json!({ "role": "assistant", "content": format!("Reply {turn}") }));
+    }
+
+    // Verify upstream captured all 24 turns with identical static system prefix,
+    // bounded tokens <= 12,288, loop headers attached, and turns 1..=18 raw messages absent on turn 24.
+    let (turn24_serialized, turn24_msg_count) = {
+        let calls = st.stream_calls.lock().unwrap();
+        assert_eq!(calls.len(), 24);
+        let baseline_sys = calls[0].2["messages"][0]["content"].as_str().unwrap();
+        assert!(baseline_sys.contains("=== SOUL ==="));
+        for (idx, (run_hdr, step_hdr, payload)) in calls.iter().enumerate() {
+            assert_eq!(run_hdr.as_deref(), Some("chat-sess-ac5-24"));
+            assert_eq!(step_hdr.as_deref(), Some(idx.to_string().as_str()));
+            let sys = payload["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(sys, baseline_sys, "system prefix drifted on turn {}", idx + 1);
+        }
+
+        let msgs24 = calls[23].2["messages"].as_array().unwrap();
+        let serialized = serde_json::to_string(msgs24).unwrap();
+        // Raw turns 1..=18 must be dropped (only turns 19..=24 remain: <= 12 messages total,
+        // instead of 48 raw messages).
+        assert!(
+            msgs24.len() <= 13,
+            "expected compacted turn 24 message count <= 13, got {}",
+            msgs24.len()
+        );
+        for old_turn in 1..=18 {
+            let full_marker = format!(
+                "UNIQUE_MARKER_TURN_{old_turn:02} padding words describing local inference context budget padding words describing local inference context budget padding words"
+            );
+            assert!(
+                !serialized.contains(&full_marker),
+                "compacted raw message from turn {old_turn} leaked into turn 24 payload"
+            );
+        }
+        (serialized, msgs24.len())
+    };
+    let est_turn24_tokens = estimate_tokens_fallback(&turn24_serialized);
+    assert!(
+        est_turn24_tokens <= 12_288,
+        "turn 24 estimated tokens {est_turn24_tokens} exceeded 12,288 (msgs={turn24_msg_count})"
+    );
+    assert!(turn24_serialized.contains("UNIQUE_MARKER_TURN_24"));
+    assert!(turn24_serialized.contains(constraint_text));
+    assert!(*st.distill_calls.lock().unwrap() >= 3);
+
+    // Inspector API: GET /api/loops, GET /api/loops/:id, GET /api/loops/nonexistent -> 404.
+    let list_json: Value = client
+        .get(format!("{base}/loops?session_id={session_id}&limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let runs = list_json["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0]["run_id"], "chat-sess-ac5-24");
+    assert_eq!(runs[0]["status"], "waiting_user");
+
+    let detail: Value = client
+        .get(format!("{base}/loops/chat-sess-ac5-24"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wm: Value = serde_json::from_str(detail["run"]["working_memory_json"].as_str().unwrap()).unwrap();
+    assert!(wm["compacted_through_turn"].as_u64().unwrap() >= 18);
+    assert!(
+        wm["locked_constraints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("numbered Rust facts")),
+        "turn 1 locked constraint was lost: {wm}"
+    );
+    assert_eq!(detail["steps"].as_array().unwrap().len(), 24);
+
+    let missing = client
+        .get(format!("{base}/loops/nonexistent"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    server.shutdown().await.unwrap();
+    upstream_task.abort();
 }

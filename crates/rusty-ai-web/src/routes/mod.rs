@@ -1,4 +1,6 @@
 pub mod chat;
+pub mod chat_loop;
+pub mod loops;
 pub mod mind;
 pub mod ops;
 
@@ -79,6 +81,8 @@ pub fn build_router(state: WebState) -> Router {
         )
         .route("/traces", get(ops::handle_traces_list))
         .route("/traces/:id/tag", post(ops::handle_trace_tag))
+        .route("/loops", get(loops::handle_loops_list))
+        .route("/loops/:id", get(loops::handle_loop_detail))
         .route("/explore", post(ops::handle_explore_trigger))
         .route("/heartbeat", post(ops::handle_heartbeat_trigger));
 
