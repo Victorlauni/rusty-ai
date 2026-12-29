@@ -14,8 +14,8 @@ use rusty_ai_supervisor::{
     run_strata_stop, send_shutdown_request, spawn_detached_supervisor, spawn_managed_child,
     terminate_verified_process, wait_for_http_health, write_runtime_metadata, BrakeCheck,
     ControlRuntimeInfo, CrashBrakeState, HealthProbeResult, InferenceRuntimeInfo, ManagedChild,
-    ProxyRuntimeInfo, RuntimeMetadata, SpawnConfig, VramStatus, DEFAULT_STRATA_STOP_TIMEOUT_SECS,
-    PROCESS_EXIT_GRACE_MS, STRATA_API_KEY_ENV_VAR,
+    ProxyRuntimeInfo, RuntimeMetadata, SpawnConfig, VramStatus, strata_env_with_data_dir,
+    DEFAULT_STRATA_STOP_TIMEOUT_SECS, PROCESS_EXIT_GRACE_MS, STRATA_API_KEY_ENV_VAR,
 };
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -792,6 +792,13 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
 
         let mut inference_child: Option<ManagedChild> = None;
         let mut strata_active_bin: Option<PathBuf> = None;
+        let strata_control_env = strata_env_with_data_dir(
+            manifest
+                .inference
+                .strata
+                .as_ref()
+                .and_then(|s| s.data_dir.as_deref()),
+        );
         let mut strata_last_healthy = true;
         let mut strata_consecutive_failures: u32 = 0;
         let mut strata_probe_in_flight = false;
@@ -843,7 +850,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                         display_path(strata_bin),
                         redact_argv_for_display(&argv).join(" ")
                     );
-                    let mut child_env = Vec::new();
+                    let mut child_env = strata_control_env.clone();
                     if let Some(ref key) = upstream_key {
                         child_env.push((
                             STRATA_API_KEY_ENV_VAR.to_owned(),
@@ -922,6 +929,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                         let _ = run_strata_stop(
                             sbin,
                             &paths.agent_dir,
+                            &strata_control_env,
                             Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
                             Some(&log_dir),
                         );
@@ -1014,10 +1022,12 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                     let sbin_c = sbin.clone();
                                     let cwd_c = paths.agent_dir.clone();
                                     let logs_c = log_dir.clone();
+                                    let env_c = strata_control_env.clone();
                                     let res = tokio::task::spawn_blocking(move || {
                                         run_strata_status(
                                             &sbin_c,
                                             &cwd_c,
+                                            &env_c,
                                             Duration::from_secs(5),
                                             Some(&logs_c),
                                         )
@@ -1104,6 +1114,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                 match run_strata_stop(
                                     &sbin,
                                     &paths.agent_dir,
+                                    &strata_control_env,
                                     Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
                                     Some(&log_dir),
                                 ) {
@@ -1312,6 +1323,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
             match run_strata_stop(
                 &sbin,
                 &paths.agent_dir,
+                &strata_control_env,
                 Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
                 Some(&log_dir),
             ) {
@@ -1451,9 +1463,15 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
         if still_healthy || !stopped {
             if let Some(strata_bin) = paths.find_strata(&env) {
                 let log_dir = paths.agent_dir.join("logs");
+                let stop_env = ReleaseManifest::load(&paths.release_manifest)
+                    .ok()
+                    .and_then(|m| m.inference.strata.and_then(|s| s.data_dir))
+                    .map(|d| strata_env_with_data_dir(Some(&d)))
+                    .unwrap_or_default();
                 if run_strata_stop(
                     &strata_bin,
                     &paths.agent_dir,
+                    &stop_env,
                     Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
                     Some(&log_dir),
                 )? {

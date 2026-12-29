@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_HEALTH_TIMEOUT_SECS: u64 = 60;
 pub const STRATA_API_KEY_ENV_VAR: &str = "STRATA_API_KEY";
+pub const STRATA_DATA_DIR_ENV_VAR: &str = "STRATA_DATA_DIR";
 pub const DEFAULT_STRATA_STOP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -441,11 +442,23 @@ pub async fn run_strata_launch_and_wait(
     Ok(())
 }
 
+/// Build child environment overrides with `STRATA_DATA_DIR` set when `data_dir` is non-empty.
+pub fn strata_env_with_data_dir(
+    data_dir: Option<&str>,
+) -> Vec<(String, String)> {
+    data_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|d| vec![(STRATA_DATA_DIR_ENV_VAR.to_owned(), d.to_owned())])
+        .unwrap_or_default()
+}
+
 /// Query Strata daemon status via `strata launch --status`, bounded by `timeout`.
 /// Returns `Ok(Some(exit_success))` when command finished, or `Ok(None)` on timeout.
 pub fn run_strata_status(
     strata_bin: &Path,
     cwd: &Path,
+    env: &[(String, String)],
     timeout: Duration,
     log_dir: Option<&Path>,
 ) -> Result<Option<bool>, SupervisorError> {
@@ -456,7 +469,7 @@ pub fn run_strata_status(
         strata_bin,
         &argv,
         cwd,
-        &[],
+        env,
         stdout_log.as_deref(),
         stderr_log.as_deref(),
     )?;
@@ -481,6 +494,7 @@ pub fn run_strata_status(
 pub fn run_strata_stop(
     strata_bin: &Path,
     cwd: &Path,
+    env: &[(String, String)],
     timeout: Duration,
     log_dir: Option<&Path>,
 ) -> Result<bool, SupervisorError> {
@@ -491,7 +505,7 @@ pub fn run_strata_stop(
         strata_bin,
         &argv,
         cwd,
-        &[],
+        env,
         stdout_log.as_deref(),
         stderr_log.as_deref(),
     )?;
@@ -814,6 +828,15 @@ mod tests {
         assert_eq!(
             build_health_url("http://127.0.0.1:8080", ""),
             "http://127.0.0.1:8080/health"
+        );
+        assert!(strata_env_with_data_dir(None).is_empty());
+        assert!(strata_env_with_data_dir(Some("  ")).is_empty());
+        assert_eq!(
+            strata_env_with_data_dir(Some(" D:\\Strata-data ")),
+            vec![(
+                STRATA_DATA_DIR_ENV_VAR.to_owned(),
+                "D:\\Strata-data".to_owned()
+            )]
         );
     }
 

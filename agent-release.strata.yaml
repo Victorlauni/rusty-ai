@@ -13,9 +13,16 @@ inference:
   health_path: "/health"
   send_chat_template_kwargs: false
   strata:
-    family: "qwen4"
-    model: "35b-a3b-compact"
+    family: "qwen4-35b-a3b"
+    model: "Compact"
+    data_dir: "D:\\Strata-data"
     context: "32k"
+    vision: "off"
+    extra_args:
+      - "--mtp"
+      - "off"
+      - "--ple"
+      - "q4"
     no_api_key: true
 
 roles:

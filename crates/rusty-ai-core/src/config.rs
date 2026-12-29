@@ -338,18 +338,22 @@ impl WorkspacePaths {
     pub fn find_strata(&self, env: &EnvStore) -> Option<PathBuf> {
         let mut fallback_candidates = Vec::new();
         if cfg!(windows) {
+            if let Some(local_app_data) = env.get_raw("LOCALAPPDATA") {
+                let strata_root = PathBuf::from(local_app_data).join("Strata");
+                fallback_candidates.push(
+                    strata_root
+                        .join("terminal")
+                        .join("current")
+                        .join("bin")
+                        .join("strata.cmd"),
+                );
+                fallback_candidates.push(strata_root.join(Self::strata_binary_name()));
+            }
             if let Some(user_profile) = env.get_raw("USERPROFILE") {
                 fallback_candidates.push(
                     PathBuf::from(user_profile)
                         .join(".local")
                         .join("bin")
-                        .join(Self::strata_binary_name()),
-                );
-            }
-            if let Some(local_app_data) = env.get_raw("LOCALAPPDATA") {
-                fallback_candidates.push(
-                    PathBuf::from(local_app_data)
-                        .join("Strata")
                         .join(Self::strata_binary_name()),
                 );
             }
@@ -617,6 +621,20 @@ mod tests {
         assert_eq!(
             paths.find_strata_with_fallbacks(&empty_env, std::slice::from_ref(&fallback_bin)),
             Some(fallback_bin.canonicalize().unwrap())
+        );
+
+        let cmd_fallback = temp
+            .path()
+            .join("Strata")
+            .join("terminal")
+            .join("current")
+            .join("bin")
+            .join("strata.cmd");
+        fs::create_dir_all(cmd_fallback.parent().unwrap()).unwrap();
+        fs::write(&cmd_fallback, b"@echo off\n").unwrap();
+        assert_eq!(
+            paths.find_strata_with_fallbacks(&empty_env, &[cmd_fallback.clone(), fallback_bin]),
+            Some(cmd_fallback.canonicalize().unwrap())
         );
     }
 
