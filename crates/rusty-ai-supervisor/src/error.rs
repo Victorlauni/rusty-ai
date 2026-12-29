@@ -23,6 +23,10 @@ pub enum SupervisorError {
     ArtifactVerificationFailed { detail: String },
     #[error("llama-server binary not found (set LLAMA_SERVER_BIN or place it under .tools/llama.cpp)")]
     BinaryNotFound,
+    #[error("strata binary not found (set RUSTY_AI_STRATA_BIN or STRATA_BIN, or add strata to PATH)")]
+    StrataBinaryNotFound,
+    #[error("invalid strata configuration: {detail}")]
+    InvalidStrataConfig { detail: String },
     #[error("model file not found: {0}")]
     ModelNotFound(PathBuf),
     #[error("failed to query GPU VRAM via nvidia-smi")]

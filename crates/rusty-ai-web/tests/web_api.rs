@@ -113,6 +113,7 @@ fn make_test_config(temp: &TempDir, proxy_url: &str) -> WebConfig {
         state_db: data_dir.join("state.db"),
         memory_index_db: data_dir.join("memory-index.db"),
         model_alias: "rusty-local".to_owned(),
+        send_chat_template_kwargs: true,
         api_key: None,
         embedder_selection: EmbedderSelection {
             kind: rusty_ai_memory::EmbedderKind::Hash,

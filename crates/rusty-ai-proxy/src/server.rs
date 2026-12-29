@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 pub const DEFAULT_PROXY_BIND: &str = "127.0.0.1:8081";
 pub const DEFAULT_UPSTREAM_URL: &str = "http://127.0.0.1:8080";
+pub const DEFAULT_UPSTREAM_HEALTH_PATH: &str = "/health";
 pub const TRACE_ID_HEADER: &str = "x-rusty-ai-trace-id";
 pub const LOOP_RUN_ID_HEADER: &str = "x-rusty-ai-loop-run-id";
 pub const STEP_INDEX_HEADER: &str = "x-rusty-ai-step-index";
@@ -102,6 +103,8 @@ pub type ShutdownCallback = Arc<dyn Fn(ShutdownTarget) + Send + Sync>;
 pub struct ProxyConfig {
     pub bind_addr: SocketAddr,
     pub upstream_base_url: String,
+    pub upstream_health_path: String,
+    pub upstream_model_override: Option<String>,
     pub db_path: PathBuf,
     pub capture_limit_bytes: usize,
     pub shutdown_token: Option<String>,
@@ -115,6 +118,8 @@ impl ProxyConfig {
         Self {
             bind_addr,
             upstream_base_url,
+            upstream_health_path: DEFAULT_UPSTREAM_HEALTH_PATH.to_owned(),
+            upstream_model_override: None,
             db_path,
             capture_limit_bytes: DEFAULT_CAPTURE_LIMIT_BYTES,
             shutdown_token: None,
@@ -125,10 +130,40 @@ impl ProxyConfig {
     }
 }
 
+fn normalize_health_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        DEFAULT_UPSTREAM_HEALTH_PATH.to_owned()
+    } else if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn rewrite_request_model(body: Bytes, override_model: Option<&str>) -> (Bytes, Option<String>) {
+    let target = override_model.map(str::trim).filter(|s| !s.is_empty());
+    let Ok(mut val) = serde_json::from_slice::<Value>(&body) else {
+        return (body, None);
+    };
+    let original_model = val.get("model").and_then(Value::as_str).map(str::to_owned);
+    if let Some(model_id) = target {
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("model".to_owned(), Value::String(model_id.to_owned()));
+            if let Ok(encoded) = serde_json::to_vec(&val) {
+                return (Bytes::from(encoded), Some(model_id.to_owned()));
+            }
+        }
+    }
+    (body, original_model)
+}
+
 #[derive(Clone)]
 struct AppState {
     client: reqwest::Client,
     upstream_base_url: String,
+    upstream_health_path: String,
+    upstream_model_override: Option<String>,
     writer: TraceWriter,
     capture_limit_bytes: usize,
     shutdown_token: Option<String>,
@@ -207,7 +242,7 @@ fn resolve_upstream_auth(
 }
 
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    let url = format!("{}/health", state.upstream_base_url);
+    let url = format!("{}{}", state.upstream_base_url, state.upstream_health_path);
     let upstream = match state
         .client
         .get(&url)
@@ -413,12 +448,11 @@ async fn forward_completion(
     let started_at = Instant::now();
     let free_vram_mib = sample_free_vram(&state.vram_sampler);
 
+    let (body, request_model) =
+        rewrite_request_model(body, state.upstream_model_override.as_deref());
     let req_cap = BoundedCapture::from_redacted_bytes(&body, state.capture_limit_bytes);
     let request_truncated = req_cap.truncated;
     let request_json = req_cap.into_non_empty();
-    let request_model = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|v| v.get("model").and_then(Value::as_str).map(str::to_owned));
 
     let url = format!("{}{endpoint}", state.upstream_base_url);
     let mut upstream_req = state
@@ -661,6 +695,11 @@ impl ProxyServer {
         let state = AppState {
             client,
             upstream_base_url: config.upstream_base_url.trim_end_matches('/').to_owned(),
+            upstream_health_path: normalize_health_path(&config.upstream_health_path),
+            upstream_model_override: config
+                .upstream_model_override
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
             writer,
             capture_limit_bytes: config.capture_limit_bytes,
             shutdown_token: config.shutdown_token,
@@ -851,5 +890,26 @@ mod tests {
             HeaderValue::from_bytes(b"bad\tid").unwrap(),
         );
         assert_eq!(parse_loop_run_id_header(&bad4), None);
+    }
+
+    #[test]
+    fn normalizes_health_path_and_rewrites_model_override() {
+        assert_eq!(normalize_health_path(""), "/health");
+        assert_eq!(normalize_health_path("  "), "/health");
+        assert_eq!(normalize_health_path("ready"), "/ready");
+        assert_eq!(normalize_health_path("/v1/health"), "/v1/health");
+
+        let raw = Bytes::from(
+            serde_json::to_vec(&json!({ "model": "logical-alias", "messages": [] })).unwrap(),
+        );
+        let (unchanged, orig) = rewrite_request_model(raw.clone(), None);
+        assert_eq!(orig.as_deref(), Some("logical-alias"));
+        let unchanged_val: Value = serde_json::from_slice(&unchanged).unwrap();
+        assert_eq!(unchanged_val["model"], "logical-alias");
+
+        let (rewritten, eff) = rewrite_request_model(raw, Some("strata/qwen4-35b-a3b"));
+        assert_eq!(eff.as_deref(), Some("strata/qwen4-35b-a3b"));
+        let rewritten_val: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert_eq!(rewritten_val["model"], "strata/qwen4-35b-a3b");
     }
 }

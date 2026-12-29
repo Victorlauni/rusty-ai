@@ -1,8 +1,9 @@
 use anyhow::Context;
 use clap::Args;
 use rusty_ai_core::config::{display_path, EnvStore, WorkspacePaths};
+use rusty_ai_core::release::{InferenceBackend, ReleaseManifest};
 use rusty_ai_proxy::{ProxyConfig, ProxyServer, DEFAULT_PROXY_BIND, DEFAULT_UPSTREAM_URL};
-use rusty_ai_supervisor::query_gpu_vram;
+use rusty_ai_supervisor::{effective_inference_api_key, query_gpu_vram};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -51,12 +52,26 @@ pub fn run(args: ProxyArgs) -> anyhow::Result<()> {
     let env = EnvStore::load(&base_paths.env_file)?;
     let paths = base_paths.with_env(&env);
     let db_path = args.db.unwrap_or(paths.state_db);
-    let upstream_api_key = rusty_ai_supervisor::effective_llama_api_key(&env);
+    let manifest = ReleaseManifest::load(&paths.release_manifest).ok();
+    let backend = manifest
+        .as_ref()
+        .and_then(|m| m.inference.backend().ok())
+        .unwrap_or(InferenceBackend::LlamaServer);
+    let upstream_key = effective_inference_api_key(backend, &env);
+    let upstream_health_path = manifest
+        .as_ref()
+        .map(|m| m.inference.effective_health_path().to_owned())
+        .unwrap_or_else(|| "/health".to_owned());
+    let upstream_model_override = manifest
+        .as_ref()
+        .and_then(|m| m.inference.effective_rewrite_model_alias().map(str::to_owned));
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         let mut cfg = ProxyConfig::new(bind_addr, args.upstream.clone(), db_path.clone());
-        cfg.upstream_api_key = upstream_api_key;
+        cfg.upstream_health_path = upstream_health_path;
+        cfg.upstream_model_override = upstream_model_override;
+        cfg.upstream_api_key = upstream_key;
         cfg.vram_sampler = Some(cached_vram_sampler());
 
         let server = ProxyServer::bind(cfg).await?;

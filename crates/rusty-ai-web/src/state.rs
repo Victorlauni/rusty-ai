@@ -125,6 +125,7 @@ pub struct WebConfig {
     pub state_db: PathBuf,
     pub memory_index_db: PathBuf,
     pub model_alias: String,
+    pub send_chat_template_kwargs: bool,
     pub api_key: Option<String>,
     pub embedder_selection: EmbedderSelection,
     pub feed_urls: Vec<String>,
@@ -143,10 +144,15 @@ impl WebConfig {
         env: &EnvStore,
     ) -> Result<Self, WebError> {
         let proxy_base_url = normalize_proxy_base_url(proxy_url)?;
-        let model_alias = ReleaseManifest::load(&paths.release_manifest)
-            .ok()
-            .map(|m| m.inference.model_alias)
+        let manifest = ReleaseManifest::load(&paths.release_manifest).ok();
+        let model_alias = manifest
+            .as_ref()
+            .map(|m| m.inference.model_alias.clone())
             .unwrap_or_else(|| DEFAULT_MODEL_ALIAS.to_owned());
+        let send_chat_template_kwargs = manifest
+            .as_ref()
+            .map(|m| m.inference.should_send_chat_template_kwargs())
+            .unwrap_or(true);
         let embedder_selection =
             resolve_embedder_selection(None, false, None, None, env).unwrap_or_default();
         let api_key = effective_llama_api_key(env).map(|s| s.expose().to_owned());
@@ -185,6 +191,7 @@ impl WebConfig {
             state_db: paths.state_db.clone(),
             memory_index_db: paths.memory_index_db.clone(),
             model_alias,
+            send_chat_template_kwargs,
             api_key,
             embedder_selection,
             feed_urls,

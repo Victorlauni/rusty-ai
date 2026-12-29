@@ -58,6 +58,7 @@ pub struct ExploreOptions {
     pub endpoint: String,
     pub model: String,
     pub api_key: Option<String>,
+    pub send_chat_template_kwargs: bool,
     pub curiosity_id: Option<i64>,
     pub topic: Option<String>,
     pub dry_run: bool,
@@ -83,6 +84,7 @@ impl Default for ExploreOptions {
             endpoint: DEFAULT_EXPLORE_ENDPOINT.to_owned(),
             model: DEFAULT_MODEL_ALIAS.to_owned(),
             api_key: None,
+            send_chat_template_kwargs: true,
             curiosity_id: None,
             topic: None,
             dry_run: false,
@@ -609,6 +611,7 @@ async fn call_tool_free_explore(
     temperature: f32,
     max_tokens: Option<u32>,
     enable_thinking: Option<bool>,
+    send_chat_template_kwargs: bool,
 ) -> Result<ExploreLlmReply, ProactiveError> {
     let url = normalize_chat_completions_url(endpoint);
     let client = reqwest::Client::builder()
@@ -627,8 +630,10 @@ async fn call_tool_free_explore(
     if let Some(mt) = max_tokens {
         body["max_tokens"] = json!(mt);
     }
-    if let Some(think) = enable_thinking {
-        body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+    if send_chat_template_kwargs {
+        if let Some(think) = enable_thinking {
+            body["chat_template_kwargs"] = json!({ "enable_thinking": think });
+        }
     }
     let mut req = client
         .post(&url)
@@ -1235,6 +1240,7 @@ async fn execute_live_pulse(
         0.4,
         Some(EXPLORE_SYNTH_MAX_OUTPUT_TOKENS as u32),
         None,
+        opts.send_chat_template_kwargs,
     )
     .await
     {
@@ -1279,6 +1285,7 @@ async fn execute_live_pulse(
             0.0,
             Some(EXPLORE_WORKER_REPAIR_MAX_TOKENS),
             Some(false),
+            opts.send_chat_template_kwargs,
         )
         .await
         {
@@ -2583,5 +2590,80 @@ mod tests {
             let mode = fs::metadata(&art_path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "spilled artifact perms expected 0600, got {mode:o}");
         }
+    }
+
+    #[tokio::test]
+    async fn explore_omits_chat_template_kwargs_when_disabled() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+
+        let tmp = TempDir::new().unwrap();
+        let mem = TempDir::new().unwrap();
+        fs::create_dir_all(mem.path().join("journal")).unwrap();
+        let db_path = tmp.path().join("state.db");
+        let _ = StateDb::open(&db_path).unwrap();
+
+        let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let sb = seen_bodies.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let sb = sb.clone();
+                async move {
+                    let call_idx = {
+                        let mut g = sb.lock().unwrap();
+                        let i = g.len();
+                        g.push(body);
+                        i
+                    };
+                    let content = if call_idx == 0 {
+                        "not json".to_owned()
+                    } else {
+                        serde_json::json!({
+                            "thought_journal": "Clean retry without kwargs.",
+                            "thought_summary": "Retried cleanly.",
+                            "novelty_score": 50,
+                            "teaser": "short",
+                            "belief_update": null,
+                            "follow_up_curiosities": [],
+                            "mood_shift": null,
+                            "new_obsession": null
+                        })
+                        .to_string()
+                    };
+                    Json(serde_json::json!({
+                        "choices": [{ "index": 0, "message": { "role": "assistant", "content": content } }],
+                        "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+                    }))
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let report = run(ExploreOptions {
+            memory_dir: mem.path().to_path_buf(),
+            state_db: db_path,
+            memory_index_db: tmp.path().join("index.db"),
+            endpoint: format!("http://{addr}/v1"),
+            no_web: true,
+            topic: Some("No kwargs check".to_owned()),
+            date_override: Some("2026-12-26".to_owned()),
+            send_chat_template_kwargs: false,
+            ..ExploreOptions::default()
+        })
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(report.status, "completed");
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0].get("chat_template_kwargs").is_none());
+        assert!(bodies[1].get("chat_template_kwargs").is_none());
     }
 }

@@ -739,3 +739,154 @@ async fn captures_kv_timings_and_loop_linkage_headers_with_safe_fallback() {
     assert_eq!(t4.prompt_ms, None);
     assert_eq!(t4.predicted_ms, None);
 }
+
+#[tokio::test]
+async fn supports_custom_health_path_and_model_override_for_streaming_and_non_streaming() {
+    use std::sync::Mutex;
+
+    #[derive(Clone, Default)]
+    struct SeenModels(Arc<Mutex<Vec<String>>>);
+
+    async fn custom_health() -> impl IntoResponse {
+        (StatusCode::OK, Json(json!({ "status": "strata-ready" })))
+    }
+
+    async fn echo_chat(State(seen): State<SeenModels>, Json(payload): Json<Value>) -> Response {
+        let model = payload["model"].as_str().unwrap_or("").to_owned();
+        seen.0.lock().unwrap().push(model.clone());
+        let stream = payload.get("stream").and_then(Value::as_bool).unwrap_or(false);
+        if stream {
+            let chunk = format!(
+                "data: {{\"id\":\"s1\",\"model\":\"{model}\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"streamed\"}}}}]}}\n\n"
+            );
+            let chunks = vec![
+                Ok::<Bytes, std::io::Error>(Bytes::from(chunk)),
+                Ok(Bytes::from("data: [DONE]\n\n")),
+            ];
+            let mut resp = Response::new(Body::from_stream(tokio_stream::iter(chunks)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            resp
+        } else {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "id": "c1",
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "message": { "role": "assistant", "content": "ok" },
+                        "finish_reason": "stop"
+                    }],
+                    "usage": { "prompt_tokens": 5, "completion_tokens": 2 }
+                })),
+            )
+                .into_response()
+        }
+    }
+
+    let seen = SeenModels::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let up_addr = listener.local_addr().unwrap();
+    let up_app = Router::new()
+        .route("/v1/ready", get(custom_health))
+        .route("/v1/chat/completions", post(echo_chat))
+        .with_state(seen.clone());
+    let up_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, up_app).await;
+    });
+
+    let temp = TempDir::new().unwrap();
+    let db_path = temp.path().join("state.db");
+    let mut cfg = ProxyConfig::new(
+        "127.0.0.1:0".parse().unwrap(),
+        format!("http://{up_addr}"),
+        db_path.clone(),
+    );
+    cfg.upstream_health_path = "/v1/ready".to_owned();
+    cfg.upstream_model_override = Some("strata-exact-id".to_owned());
+    cfg.shutdown_token = Some("tok-override".to_owned());
+
+    let server = ProxyServer::bind(cfg).await.unwrap();
+    let base = format!("http://{}", server.local_addr());
+    let proxy_task = tokio::spawn(async move { server.run_until_shutdown().await });
+
+    let client = reqwest::Client::new();
+    let health: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["upstream"]["status_code"], 200);
+    assert_eq!(health["upstream"]["body"]["status"], "strata-ready");
+
+    let non_stream_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "client-alias",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tid_non_stream = non_stream_resp
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let non_stream_json: Value = non_stream_resp.json().await.unwrap();
+    assert_eq!(non_stream_json["model"], "strata-exact-id");
+
+    let stream_resp = client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "client-alias",
+            "messages": [{ "role": "user", "content": "hi stream" }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    let tid_stream = stream_resp
+        .headers()
+        .get("x-rusty-ai-trace-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let stream_text = stream_resp.text().await.unwrap();
+    assert!(stream_text.contains("\"model\":\"strata-exact-id\""));
+    assert!(stream_text.contains("streamed"));
+
+    assert_eq!(
+        *seen.0.lock().unwrap(),
+        vec!["strata-exact-id".to_owned(), "strata-exact-id".to_owned()]
+    );
+
+    client
+        .post(format!("{base}/_internal/shutdown"))
+        .bearer_auth("tok-override")
+        .send()
+        .await
+        .unwrap();
+    let stats = proxy_task.await.unwrap().unwrap();
+    assert_eq!(stats.written, 2);
+    up_task.abort();
+
+    let db = StateDb::open(&db_path).unwrap();
+    for sid in [&tid_non_stream, &tid_stream] {
+        let id = db.resolve_trace_id(sid).unwrap();
+        let detail = db.get_trace(id).unwrap();
+        assert_eq!(detail.trace.model.as_deref(), Some("strata-exact-id"));
+    }
+}

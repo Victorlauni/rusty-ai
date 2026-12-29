@@ -2,12 +2,12 @@ use clap::Args;
 use rusty_ai_core::config::{display_path, strip_verbatim_prefix, EnvStore, WorkspacePaths};
 use rusty_ai_core::identity::IdentityBundle;
 use rusty_ai_core::release::{
-    ReleaseManifest, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
+    InferenceBackend, ReleaseManifest, DEFAULT_MIN_FREE_VRAM_MIB, DEFAULT_WARN_FREE_VRAM_MIB,
 };
 use rusty_ai_db::StateDb;
 use rusty_ai_memory::{probe_embedder, resolve_embedder_selection};
 use rusty_ai_supervisor::{
-    classify_vram_status, is_identity_alive, probe_http_health, query_gpu_vram,
+    build_health_url, classify_vram_status, is_identity_alive, probe_http_health, query_gpu_vram,
     read_runtime_metadata, ProcessIdentity, VramStatus,
 };
 use serde::Serialize;
@@ -79,14 +79,26 @@ fn is_supervised_inference_active(runtime_json: &Path) -> bool {
     let Some(inf) = meta.inference else {
         return false;
     };
-    let id = ProcessIdentity {
-        pid: inf.pid,
-        start_time_ticks: inf.start_time_ticks,
-    };
-    if !is_identity_alive(&id) {
+    if inf.is_managed_process() {
+        let id = ProcessIdentity {
+            pid: inf.pid,
+            start_time_ticks: inf.start_time_ticks,
+        };
+        if !is_identity_alive(&id) {
+            return false;
+        }
+    } else if inf.effective_backend() != "strata" {
         return false;
     }
-    let url = format!("http://127.0.0.1:{}/health", inf.port);
+    let host = if inf.host.trim().is_empty() {
+        "127.0.0.1"
+    } else {
+        inf.host.trim()
+    };
+    let url = build_health_url(
+        &format!("http://{host}:{}", inf.port),
+        inf.effective_health_path(),
+    );
     tokio::runtime::Runtime::new()
         .ok()
         .map(|rt| {
@@ -159,16 +171,21 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         detail: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
     });
 
-    // Load & validate release manifest first so VRAM thresholds come from it.
+    // Load & validate release manifest first so VRAM thresholds & backend come from it.
     let manifest = match ReleaseManifest::load(&paths.release_manifest) {
         Ok(m) => match m.validate() {
             Ok(()) => {
+                let backend_str = m
+                    .inference
+                    .backend()
+                    .map(|b| b.as_str())
+                    .unwrap_or(m.inference.runtime.as_str());
                 checks.push(CheckRow {
                     area: "Release".to_owned(),
                     item: "agent-release.yaml".to_owned(),
                     status: CheckStatus::Ok,
                     detail: format!(
-                        "schema_v{} release_id={} alias={}",
+                        "schema_v{} release_id={} backend={backend_str} alias={}",
                         m.schema_version, m.release_id, m.inference.model_alias
                     ),
                 });
@@ -204,17 +221,37 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         ),
         None => (DEFAULT_WARN_FREE_VRAM_MIB, DEFAULT_MIN_FREE_VRAM_MIB),
     };
+    let backend = manifest
+        .as_ref()
+        .and_then(|m| m.inference.backend().ok())
+        .unwrap_or(InferenceBackend::LlamaServer);
     let inference_active = is_supervised_inference_active(&paths.runtime_json);
     if let Some(gpu) = query_gpu_vram() {
         let (status, detail) = if let Some(m) = &manifest {
-            let summary = classify_vram_status(&gpu, &m.inference, inference_active);
-            (
-                gpu_check_status(summary.status),
-                format!(
-                    "{}, {} MiB total, {} MiB free [{}] (warn>={}, min>={}), driver {}",
-                    gpu.name, gpu.total_mib, gpu.free_mib, summary.label, warn_mib, min_mib, gpu.driver_version
-                ),
-            )
+            if backend != InferenceBackend::LlamaServer {
+                (
+                    CheckStatus::Ok,
+                    format!(
+                        "{}, {} MiB total, {} MiB free [backend={backend} manages own tiering], driver {}",
+                        gpu.name, gpu.total_mib, gpu.free_mib, gpu.driver_version
+                    ),
+                )
+            } else {
+                let summary = classify_vram_status(&gpu, &m.inference, inference_active);
+                (
+                    gpu_check_status(summary.status),
+                    format!(
+                        "{}, {} MiB total, {} MiB free [{}] (warn>={}, min>={}), driver {}",
+                        gpu.name,
+                        gpu.total_mib,
+                        gpu.free_mib,
+                        summary.label,
+                        warn_mib,
+                        min_mib,
+                        gpu.driver_version
+                    ),
+                )
+            }
         } else {
             let st = if inference_active || gpu.free_mib >= warn_mib {
                 CheckStatus::Ok
@@ -246,23 +283,104 @@ pub fn run(args: DoctorArgs) -> anyhow::Result<bool> {
         });
     }
 
-    // llama-server check
-    match paths.find_llama_server(&env) {
-        Some(bin) => checks.push(CheckRow {
-            area: "Stack".to_owned(),
-            item: "llama-server".to_owned(),
-            status: CheckStatus::Ok,
-            detail: display_path(&bin),
-        }),
-        None => checks.push(CheckRow {
-            area: "Stack".to_owned(),
-            item: "llama-server".to_owned(),
-            status: CheckStatus::Fail,
-            detail: format!(
-                "not found in LLAMA_SERVER_BIN, {}, or PATH",
-                display_path(&paths.tools_llama_dir)
-            ),
-        }),
+    // Configured inference backend check
+    match backend {
+        InferenceBackend::LlamaServer => match paths.find_llama_server(&env) {
+            Some(bin) => checks.push(CheckRow {
+                area: "Stack".to_owned(),
+                item: "llama-server".to_owned(),
+                status: CheckStatus::Ok,
+                detail: display_path(&bin),
+            }),
+            None => checks.push(CheckRow {
+                area: "Stack".to_owned(),
+                item: "llama-server".to_owned(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "not found in LLAMA_SERVER_BIN, {}, or PATH",
+                    display_path(&paths.tools_llama_dir)
+                ),
+            }),
+        },
+        InferenceBackend::Strata => {
+            match paths.find_strata(&env) {
+                Some(bin) => checks.push(CheckRow {
+                    area: "Stack".to_owned(),
+                    item: "strata".to_owned(),
+                    status: CheckStatus::Ok,
+                    detail: display_path(&bin),
+                }),
+                None => checks.push(CheckRow {
+                    area: "Stack".to_owned(),
+                    item: "strata".to_owned(),
+                    status: CheckStatus::Fail,
+                    detail: "not found in RUSTY_AI_STRATA_BIN/STRATA_BIN, PATH, or common Windows user paths"
+                        .to_owned(),
+                }),
+            }
+            if let Some(m) = &manifest {
+                match m.inference.strata.as_ref() {
+                    Some(strata) => {
+                        checks.push(CheckRow {
+                            area: "Stack".to_owned(),
+                            item: "strata config".to_owned(),
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "{} (port={}, health={}, timeout={}s)",
+                                strata.selection_fingerprint(),
+                                m.inference.port,
+                                m.inference.effective_health_path(),
+                                m.inference.effective_startup_timeout_secs()
+                            ),
+                        });
+                    }
+                    None => checks.push(CheckRow {
+                        area: "Stack".to_owned(),
+                        item: "strata config".to_owned(),
+                        status: CheckStatus::Fail,
+                        detail: "inference.strata missing in release manifest".to_owned(),
+                    }),
+                }
+            }
+        }
+        InferenceBackend::External => {
+            if let Some(m) = &manifest {
+                let upstream_url = m.inference.effective_upstream_url(None);
+                let health_url =
+                    build_health_url(&upstream_url, m.inference.effective_health_path());
+                let probe = tokio::runtime::Runtime::new()
+                    .ok()
+                    .map(|rt| rt.block_on(probe_http_health(&health_url, Duration::from_secs(2))));
+                match probe {
+                    Some(p) if p.status_code.is_some_and(|c| (200..300).contains(&c)) => {
+                        checks.push(CheckRow {
+                            area: "Stack".to_owned(),
+                            item: "external".to_owned(),
+                            status: CheckStatus::Ok,
+                            detail: format!(
+                                "reachable HTTP {} at {health_url}",
+                                p.status_code.unwrap_or_default()
+                            ),
+                        });
+                    }
+                    Some(p) => checks.push(CheckRow {
+                        area: "Stack".to_owned(),
+                        item: "external".to_owned(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "upstream not healthy at {health_url} (status={:?}, err={:?})",
+                            p.status_code, p.error
+                        ),
+                    }),
+                    None => checks.push(CheckRow {
+                        area: "Stack".to_owned(),
+                        item: "external".to_owned(),
+                        status: CheckStatus::Warn,
+                        detail: format!("could not initialize HTTP probe for {health_url}"),
+                    }),
+                }
+            }
+        }
     }
 
     // dsh check

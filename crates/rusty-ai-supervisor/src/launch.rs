@@ -1,12 +1,16 @@
 use crate::error::SupervisorError;
 use rusty_ai_core::config::{display_path, resolve_relative, strip_verbatim_prefix, EnvStore, SecretValue};
-use rusty_ai_core::release::ReleaseManifest;
+use rusty_ai_core::release::{InferenceBackend, ReleaseManifest};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_HEALTH_TIMEOUT_SECS: u64 = 60;
+pub const STRATA_API_KEY_ENV_VAR: &str = "STRATA_API_KEY";
+pub const DEFAULT_STRATA_STOP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthProbeResult {
@@ -24,6 +28,41 @@ pub fn effective_llama_api_key(env: &EnvStore) -> Option<SecretValue> {
         None
     } else {
         Some(SecretValue::new(trimmed.to_owned()))
+    }
+}
+
+/// Extract `STRATA_API_KEY` from `.env`, falling back to `LLAMA_API_KEY` if unset.
+pub fn effective_strata_api_key(env: &EnvStore) -> Option<SecretValue> {
+    if let Some(raw) = env.get_prefixed("STRATA_API_KEY") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local-no-auth") {
+            return Some(SecretValue::new(trimmed.to_owned()));
+        }
+    }
+    effective_llama_api_key(env)
+}
+
+/// Extract the effective upstream API key for the configured inference backend.
+pub fn effective_inference_api_key(
+    backend: InferenceBackend,
+    env: &EnvStore,
+) -> Option<SecretValue> {
+    match backend {
+        InferenceBackend::LlamaServer => effective_llama_api_key(env),
+        InferenceBackend::Strata | InferenceBackend::External => effective_strata_api_key(env),
+    }
+}
+
+/// Normalize a base URL and health path into a full HTTP health probe URL.
+pub fn build_health_url(base_url: &str, health_path: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let path = health_path.trim();
+    if path.is_empty() {
+        format!("{base}/health")
+    } else if path.starts_with('/') {
+        format!("{base}{path}")
+    } else {
+        format!("{base}/{path}")
     }
 }
 
@@ -115,6 +154,128 @@ pub fn build_llama_server_argv(
     Ok(argv)
 }
 
+pub fn build_strata_launch_argv(
+    manifest: &ReleaseManifest,
+    port_override: Option<u16>,
+    api_key: Option<&SecretValue>,
+) -> Result<Vec<String>, SupervisorError> {
+    let inf = &manifest.inference;
+    let strata = inf
+        .strata
+        .as_ref()
+        .ok_or_else(|| SupervisorError::InvalidStrataConfig {
+            detail: "inference.strata config is missing".to_owned(),
+        })?;
+    strata.validate()?;
+
+    let port = port_override.unwrap_or(inf.port);
+    let mut argv = vec!["launch".to_owned()];
+
+    if let Some(preset) = strata
+        .preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        argv.push("--preset".to_owned());
+        argv.push(preset.to_owned());
+    } else if let (Some(family), Some(model)) = (
+        strata
+            .family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        strata
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        argv.push("--family".to_owned());
+        argv.push(family.to_owned());
+        argv.push("--model".to_owned());
+        argv.push(model.to_owned());
+    }
+
+    if let Some(model_path) = strata
+        .model_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        argv.push("--model-path".to_owned());
+        argv.push(model_path.to_owned());
+    }
+    if let Some(data_dir) = strata
+        .data_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        argv.push("--data-dir".to_owned());
+        argv.push(data_dir.to_owned());
+    }
+    if let Some(context) = strata
+        .context
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        argv.push("--context".to_owned());
+        argv.push(context.to_owned());
+    }
+    if let Some(vision) = strata
+        .vision
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        argv.push("--vision".to_owned());
+        argv.push(vision.to_owned());
+    }
+    if let Some(parallel) = strata.parallel {
+        argv.push("--parallel".to_owned());
+        argv.push(parallel.to_string());
+    }
+
+    argv.push("--port".to_owned());
+    argv.push(port.to_string());
+    argv.push("--access".to_owned());
+    argv.push("local".to_owned());
+
+    let has_key = api_key.is_some_and(|k| !k.expose().trim().is_empty());
+    if strata.no_api_key || !has_key {
+        argv.push("--no-api-key".to_owned());
+    } else {
+        argv.push("--api-key-env".to_owned());
+        argv.push(STRATA_API_KEY_ENV_VAR.to_owned());
+    }
+
+    argv.push("--yes".to_owned());
+    argv.push("--no-tui".to_owned());
+
+    for extra in &strata.extra_args {
+        argv.push(extra.clone());
+    }
+
+    Ok(argv)
+}
+
+pub fn build_strata_status_argv() -> Vec<String> {
+    vec!["launch".to_owned(), "--status".to_owned()]
+}
+
+pub fn build_strata_stop_argv() -> Vec<String> {
+    vec!["launch".to_owned(), "--stop".to_owned()]
+}
+
+fn is_sensitive_flag(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--api-key" | "--token" | "--secret" | "--password" | "--authorization"
+    )
+}
+
 pub fn redact_argv_for_display(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
     let mut redact_next = false;
@@ -124,14 +285,166 @@ pub fn redact_argv_for_display(argv: &[String]) -> Vec<String> {
             redact_next = false;
             continue;
         }
-        if arg == "--api-key" {
+        if is_sensitive_flag(arg.as_str()) {
             out.push(arg.clone());
             redact_next = true;
+        } else if let Some((flag, _)) = arg.split_once('=') {
+            if is_sensitive_flag(flag) {
+                out.push(format!("{flag}=<redacted>"));
+            } else {
+                out.push(arg.clone());
+            }
         } else {
             out.push(arg.clone());
         }
     }
     out
+}
+
+fn open_command_log(path: &Path) -> Result<std::fs::File, SupervisorError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    Ok(OpenOptions::new().create(true).append(true).open(path)?)
+}
+
+fn configure_background_command(
+    program: &Path,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    stdout_log: Option<&Path>,
+    stderr_log: Option<&Path>,
+) -> Result<Command, SupervisorError> {
+    let mut cmd = Command::new(strip_verbatim_prefix(program));
+    cmd.args(args).current_dir(strip_verbatim_prefix(cwd));
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null());
+    match stdout_log {
+        Some(path) => {
+            cmd.stdout(Stdio::from(open_command_log(path)?));
+        }
+        None => {
+            cmd.stdout(Stdio::null());
+        }
+    }
+    match stderr_log {
+        Some(path) => {
+            cmd.stderr(Stdio::from(open_command_log(path)?));
+        }
+        None => {
+            cmd.stderr(Stdio::null());
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(cmd)
+}
+
+/// Launch Strata via `strata launch ...` and poll `health_url` up to `timeout`.
+///
+/// Fails fast if the launcher exits with a non-zero exit code before health is ready.
+/// If the launcher exits with code 0 (either after startup or while finishing background
+/// initialization), continues polling `health_url` until healthy or `timeout` elapses.
+pub async fn run_strata_launch_and_wait(
+    strata_bin: &Path,
+    argv: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    log_dir: Option<&Path>,
+    health_url: &str,
+    timeout: Duration,
+) -> Result<(), SupervisorError> {
+    let stdout_log = log_dir.map(|d| d.join("strata-launch.out.log"));
+    let stderr_log = log_dir.map(|d| d.join("strata-launch.err.log"));
+    let mut cmd = configure_background_command(
+        strata_bin,
+        argv,
+        cwd,
+        env,
+        stdout_log.as_deref(),
+        stderr_log.as_deref(),
+    )?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| SupervisorError::ProcessSpawn(format!("failed to spawn strata: {e}")))?;
+    let mut launcher_done = false;
+
+    let res = wait_for_http_health(health_url, timeout, || {
+        if launcher_done {
+            return Ok(None);
+        }
+        match child.try_wait()? {
+            Some(status) => {
+                launcher_done = true;
+                if status.success() {
+                    Ok(None)
+                } else {
+                    Ok(Some(status.code().unwrap_or(-1)))
+                }
+            }
+            None => Ok(None),
+        }
+    })
+    .await;
+
+    if res.is_err() && !launcher_done {
+        if let Ok(None) = child.try_wait() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    res
+}
+
+/// Stop a running Strata daemon via `strata launch --stop`, bounded by `timeout`.
+pub fn run_strata_stop(
+    strata_bin: &Path,
+    cwd: &Path,
+    timeout: Duration,
+    log_dir: Option<&Path>,
+) -> Result<bool, SupervisorError> {
+    let argv = build_strata_stop_argv();
+    let stdout_log = log_dir.map(|d| d.join("strata-stop.out.log"));
+    let stderr_log = log_dir.map(|d| d.join("strata-stop.err.log"));
+    let mut cmd = configure_background_command(
+        strata_bin,
+        &argv,
+        cwd,
+        &[],
+        stdout_log.as_deref(),
+        stderr_log.as_deref(),
+    )?;
+    let mut child = cmd.spawn().map_err(|e| {
+        SupervisorError::ProcessControl(format!("failed to spawn strata launch --stop: {e}"))
+    })?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status.success());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub async fn wait_for_detached_http_health(
+    url: &str,
+    timeout: Duration,
+) -> Result<(), SupervisorError> {
+    wait_for_http_health(url, timeout, || Ok(None)).await
 }
 
 pub async fn probe_http_health(url: &str, timeout: Duration) -> HealthProbeResult {
@@ -261,6 +574,12 @@ mod tests {
                 n_gpu_layers: 999,
                 jinja: true,
                 no_mmap: true,
+                startup_timeout_secs: None,
+                health_path: None,
+                upstream_url: None,
+                send_chat_template_kwargs: None,
+                rewrite_model_alias: None,
+                strata: None,
             },
             adapter: AdapterConfig {
                 enabled: adapter_enabled,
@@ -343,5 +662,125 @@ mod tests {
 
         manifest.inference.ctx_size = 131_073;
         assert!(build_llama_server_argv(&manifest, Path::new("/agent"), &env, None, None).is_err());
+    }
+
+    #[test]
+    fn builds_strata_launch_status_stop_argv_and_redacts_secrets() {
+        use rusty_ai_core::release::StrataConfig;
+
+        let mut manifest = sample_manifest(false);
+        manifest.inference.runtime = "strata".to_owned();
+        manifest.inference.strata = Some(StrataConfig {
+            family: Some("qwen4".to_owned()),
+            model: Some("35b-a3b-compact".to_owned()),
+            data_dir: Some("D:\\StrataData".to_owned()),
+            context: Some("32k".to_owned()),
+            vision: Some("off".to_owned()),
+            parallel: Some(1),
+            extra_args: vec!["--kv-quant".to_owned(), "q8_0".to_owned()],
+            no_api_key: false,
+            ..Default::default()
+        });
+
+        let fake_key = ["strata", "test", "secret"].join("-");
+        let key_env = EnvStore::from_str_content(&format!("RUSTY_AI_STRATA_API_KEY={fake_key}\n"));
+        let strata_key = effective_strata_api_key(&key_env).unwrap();
+
+        let argv = build_strata_launch_argv(&manifest, Some(8080), Some(&strata_key)).unwrap();
+        assert_eq!(argv[0], "launch");
+        assert!(argv.windows(2).any(|w| w == ["--family", "qwen4"]));
+        assert!(argv.windows(2).any(|w| w == ["--model", "35b-a3b-compact"]));
+        assert!(argv.windows(2).any(|w| w == ["--data-dir", "D:\\StrataData"]));
+        assert!(argv.windows(2).any(|w| w == ["--context", "32k"]));
+        assert!(argv.windows(2).any(|w| w == ["--vision", "off"]));
+        assert!(argv.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(argv.windows(2).any(|w| w == ["--port", "8080"]));
+        assert!(argv.windows(2).any(|w| w == ["--access", "local"]));
+        assert!(argv.windows(2).any(|w| w == ["--api-key-env", STRATA_API_KEY_ENV_VAR]));
+        assert!(argv.contains(&"--yes".to_owned()));
+        assert!(argv.contains(&"--no-tui".to_owned()));
+        assert!(argv.windows(2).any(|w| w == ["--kv-quant", "q8_0"]));
+        assert!(!argv.iter().any(|a| a.contains(&fake_key)));
+
+        // Preset takes precedence and no_api_key forces --no-api-key.
+        manifest.inference.strata = Some(StrataConfig {
+            preset: Some("qwen4-compact".to_owned()),
+            family: Some("ignored".to_owned()),
+            model: Some("ignored".to_owned()),
+            no_api_key: true,
+            ..Default::default()
+        });
+        let preset_argv = build_strata_launch_argv(&manifest, None, Some(&strata_key)).unwrap();
+        assert!(preset_argv.windows(2).any(|w| w == ["--preset", "qwen4-compact"]));
+        assert!(!preset_argv.contains(&"--family".to_owned()));
+        assert!(preset_argv.contains(&"--no-api-key".to_owned()));
+
+        assert_eq!(build_strata_status_argv(), vec!["launch", "--status"]);
+        assert_eq!(build_strata_stop_argv(), vec!["launch", "--stop"]);
+
+        let redacted = redact_argv_for_display(&[
+            "--api-key".to_owned(),
+            "abc".to_owned(),
+            "--token=xyz".to_owned(),
+            "--port".to_owned(),
+            "8080".to_owned(),
+        ]);
+        assert_eq!(
+            redacted,
+            vec!["--api-key", "<redacted>", "--token=<redacted>", "--port", "8080"]
+        );
+
+        assert_eq!(
+            build_health_url("http://127.0.0.1:8080/", "/v1/health"),
+            "http://127.0.0.1:8080/v1/health"
+        );
+        assert_eq!(
+            build_health_url("http://127.0.0.1:8080", "ready"),
+            "http://127.0.0.1:8080/ready"
+        );
+        assert_eq!(
+            build_health_url("http://127.0.0.1:8080", ""),
+            "http://127.0.0.1:8080/health"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_detached_http_health_succeeds_and_times_out() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let resp = if req.starts_with("GET /custom/ready ") {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let ok_url = format!("http://{addr}/custom/ready");
+        wait_for_detached_http_health(&ok_url, Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let miss_url = format!("http://{addr}/never");
+        let err = wait_for_detached_http_health(&miss_url, Duration::from_millis(350))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SupervisorError::HealthTimeout { .. }));
+
+        server.abort();
     }
 }

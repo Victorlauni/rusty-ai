@@ -313,6 +313,14 @@ impl WorkspacePaths {
         }
     }
 
+    pub fn strata_binary_name() -> &'static str {
+        if cfg!(windows) {
+            "strata.exe"
+        } else {
+            "strata"
+        }
+    }
+
     pub fn find_llama_server(&self, env: &EnvStore) -> Option<PathBuf> {
         if let Some(raw_bin) = env.get_prefixed("LLAMA_SERVER_BIN") {
             let path = resolve_relative(&raw_bin, &self.agent_dir);
@@ -325,6 +333,62 @@ impl WorkspacePaths {
             return Some(local_tool);
         }
         which::which("llama-server").ok()
+    }
+
+    pub fn find_strata(&self, env: &EnvStore) -> Option<PathBuf> {
+        let mut fallback_candidates = Vec::new();
+        if cfg!(windows) {
+            if let Some(user_profile) = env.get_raw("USERPROFILE") {
+                fallback_candidates.push(
+                    PathBuf::from(user_profile)
+                        .join(".local")
+                        .join("bin")
+                        .join(Self::strata_binary_name()),
+                );
+            }
+            if let Some(local_app_data) = env.get_raw("LOCALAPPDATA") {
+                fallback_candidates.push(
+                    PathBuf::from(local_app_data)
+                        .join("Strata")
+                        .join(Self::strata_binary_name()),
+                );
+            }
+        }
+        self.find_strata_with_fallbacks(env, &fallback_candidates)
+    }
+
+    pub fn find_strata_with_fallbacks(
+        &self,
+        env: &EnvStore,
+        fallback_candidates: &[PathBuf],
+    ) -> Option<PathBuf> {
+        if let Some(raw_bin) = env.get_prefixed("STRATA_BIN") {
+            let path = resolve_relative(&raw_bin, &self.agent_dir);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+        if let Ok(found) = which::which("strata") {
+            return Some(found);
+        }
+        for candidate in fallback_candidates {
+            if candidate.is_file() {
+                return Some(candidate.canonicalize().unwrap_or_else(|_| candidate.clone()));
+            }
+        }
+        None
+    }
+
+    pub fn find_inference_binary(
+        &self,
+        backend: crate::release::InferenceBackend,
+        env: &EnvStore,
+    ) -> Option<PathBuf> {
+        match backend {
+            crate::release::InferenceBackend::LlamaServer => self.find_llama_server(env),
+            crate::release::InferenceBackend::Strata => self.find_strata(env),
+            crate::release::InferenceBackend::External => None,
+        }
     }
 }
 
@@ -514,6 +578,45 @@ mod tests {
         assert_eq!(
             paths.find_llama_server(&override_env),
             Some(custom_bin.canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn find_strata_checks_env_override_and_fallbacks() {
+        let temp = TempDir::new().unwrap();
+        let ws = temp.path();
+        let agent = ws.join("agent");
+        fs::create_dir_all(&agent).unwrap();
+        fs::write(agent.join("agent-release.yaml"), "").unwrap();
+
+        let paths = WorkspacePaths::resolve_with_inputs(Some(ws), None, None, ws).unwrap();
+        let custom_bin = temp.path().join("custom-strata.exe");
+        fs::write(&custom_bin, b"strata").unwrap();
+
+        let env_rusty = EnvStore::from_str_content(&format!(
+            "RUSTY_AI_STRATA_BIN={}\n",
+            custom_bin.display()
+        ));
+        assert_eq!(
+            paths.find_strata(&env_rusty),
+            Some(custom_bin.canonicalize().unwrap())
+        );
+        assert_eq!(
+            paths.find_inference_binary(crate::release::InferenceBackend::Strata, &env_rusty),
+            Some(custom_bin.canonicalize().unwrap())
+        );
+        assert_eq!(
+            paths.find_inference_binary(crate::release::InferenceBackend::External, &env_rusty),
+            None
+        );
+
+        let fallback_bin = temp.path().join("local-bin").join("strata.exe");
+        fs::create_dir_all(fallback_bin.parent().unwrap()).unwrap();
+        fs::write(&fallback_bin, b"strata").unwrap();
+        let empty_env = EnvStore::default();
+        assert_eq!(
+            paths.find_strata_with_fallbacks(&empty_env, std::slice::from_ref(&fallback_bin)),
+            Some(fallback_bin.canonicalize().unwrap())
         );
     }
 

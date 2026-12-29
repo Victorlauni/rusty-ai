@@ -1,0 +1,74 @@
+# Example atomic release manifest for running rusty-ai with Strata LLM.
+# Keep agent-release.yaml as the default llama-server manifest until live E2E sign-off.
+schema_version: 1
+release_id: "0.1.0-strata-qwen4-35b-a3b"
+status: "experimental"
+
+inference:
+  runtime: "strata"
+  host: "127.0.0.1"
+  port: 8080
+  model_alias: "Qwen4-35B-A3B"
+  startup_timeout_secs: 240
+  health_path: "/health"
+  send_chat_template_kwargs: false
+  strata:
+    family: "qwen4"
+    model: "35b-a3b-compact"
+    context: "32k"
+    no_api_key: true
+
+roles:
+  orchestrator:
+    base_url: "http://127.0.0.1:8081/v1"
+    model: "Qwen4-35B-A3B"
+    thinking_enabled: true
+    temperature: 0.2
+    max_tokens: 2048
+    active_step_token_cap: 16384
+  worker:
+    base_url: "http://127.0.0.1:8081/v1"
+    model: "Qwen4-35B-A3B"
+    thinking_enabled: false
+    temperature: 0.0
+    max_tokens: 1024
+    active_step_token_cap: 8192
+
+adapter:
+  enabled: false
+  path: null
+  sha256: null
+  scale: 1.0
+  training_run_id: null
+
+prompts:
+  system_prompt_path: "prompts/partner-system.v1.md"
+  system_prompt_sha256: "49a85aadee6bbc55d33d09264cff57ffa710be7a03090473330d58b5b681b08a"
+  reflection_prompt_path: "prompts/proactive-reflection.v1.md"
+  reflection_prompt_sha256: "a9a4380cb12cd1d1531a78098852d1da5c67cf4898f1ababb433bdf221ed5cc4"
+
+skills:
+  - path: "skills/daily-proactive-brief/SKILL.md"
+    sha256: "4bd7cae0aa077d81ce4a3eda6a081b2939368f24dd4e6f82d7d726fdd598f7b8"
+  - path: "skills/safe-memory-curate/SKILL.md"
+    sha256: "06d04df4d00b9c157c843ab8b29a6c2eee4520e82beadd40a70ef2b1f6fc2dc1"
+  - path: "skills/hitl-feedback-triage/SKILL.md"
+    sha256: "2b85320de73ab6ab3041945bb7f14d284df994d53965a741874a5ec678e1b79f"
+
+memory:
+  repo_path: "../memory"
+  git_object_format: "sha256"
+  commit_sha: "38878a59f84ea8170be9917cf3070d21b1a7f398c52e95b61fa96fc2692cb50f"
+  embed_model: "nomic-ai/nomic-embed-text-v1.5"
+  embed_device: "cpu"
+
+datasets:
+  sft_dvc: "datasets/sft.dvc"
+  dpo_dvc: "datasets/dpo.dvc"
+  dvc_remote: "localstore"
+
+eval_gate:
+  suite: "evals/promptfooconfig.yaml"
+  min_pass_rate: 0.90
+  last_run_id: null
+  passed: false

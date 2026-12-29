@@ -1,19 +1,21 @@
 use anyhow::{bail, Context};
 use clap::{Args, ValueEnum};
 use rusty_ai_core::config::{display_path, EnvStore, WorkspacePaths};
-use rusty_ai_core::release::{ReleaseManifest, VramTier};
+use rusty_ai_core::release::{InferenceBackend, ReleaseManifest, VramTier};
 use rusty_ai_proxy::{
     start_minimal_control_server, ProxyConfig, ProxyServer, ShutdownCallback, ShutdownTarget,
 };
 use rusty_ai_supervisor::{
-    build_llama_server_argv, classify_vram_status, clear_runtime_metadata_if_owned,
-    compute_release_fingerprint, current_process_identity, effective_llama_api_key,
-    evaluate_context_vram_guardrails, evaluate_vram_gate, is_identity_alive, probe_http_health,
-    query_gpu_vram, read_runtime_metadata, redact_argv_for_display, send_shutdown_request,
-    spawn_detached_supervisor, spawn_managed_child, terminate_verified_process,
-    wait_for_http_health, write_runtime_metadata, BrakeCheck, ControlRuntimeInfo, CrashBrakeState,
-    HealthProbeResult, InferenceRuntimeInfo, ManagedChild, ProxyRuntimeInfo, RuntimeMetadata,
-    SpawnConfig, VramStatus, DEFAULT_HEALTH_TIMEOUT_SECS, PROCESS_EXIT_GRACE_MS,
+    build_health_url, build_llama_server_argv, build_strata_launch_argv, classify_vram_status,
+    clear_runtime_metadata_if_owned, compute_release_fingerprint, current_process_identity,
+    effective_inference_api_key, effective_llama_api_key, evaluate_context_vram_guardrails,
+    evaluate_vram_gate, is_identity_alive, probe_http_health, query_gpu_vram,
+    read_runtime_metadata, redact_argv_for_display, run_strata_launch_and_wait, run_strata_stop,
+    send_shutdown_request, spawn_detached_supervisor, spawn_managed_child,
+    terminate_verified_process, wait_for_http_health, write_runtime_metadata, BrakeCheck,
+    ControlRuntimeInfo, CrashBrakeState, HealthProbeResult, InferenceRuntimeInfo, ManagedChild,
+    ProxyRuntimeInfo, RuntimeMetadata, SpawnConfig, VramStatus, DEFAULT_STRATA_STOP_TIMEOUT_SECS,
+    PROCESS_EXIT_GRACE_MS, STRATA_API_KEY_ENV_VAR,
 };
 use serde::Serialize;
 use std::net::SocketAddr;
@@ -117,6 +119,7 @@ pub struct SuperviseArgs {
 #[derive(Debug, Serialize)]
 struct StartReport {
     ok: bool,
+    backend: String,
     runtime_id: String,
     supervisor_pid: u32,
     inference_pid: Option<u32>,
@@ -140,6 +143,7 @@ struct StopReport {
 #[derive(Debug, Serialize)]
 struct StatusReport {
     running: bool,
+    backend: String,
     runtime_id: Option<String>,
     release_id: String,
     supervisor_pid: Option<u32>,
@@ -193,6 +197,46 @@ fn cached_vram_sampler() -> Arc<dyn Fn() -> Option<u64> + Send + Sync> {
     })
 }
 
+struct PreflightResult {
+    binary: Option<PathBuf>,
+    fingerprint: String,
+    vram_free_mib: Option<u64>,
+    vram_tier: Option<VramTier>,
+}
+
+fn check_and_reset_crash_brake(
+    paths: &WorkspacePaths,
+    fingerprint: &str,
+    force: bool,
+) -> anyhow::Result<()> {
+    let mut brake = CrashBrakeState::load(&paths.crash_brake_json)?
+        .unwrap_or_else(|| CrashBrakeState::new(fingerprint.to_owned()));
+    match brake.check(fingerprint, now_ms(), force) {
+        BrakeCheck::Tripped { failures_in_window } => {
+            bail!(
+                "crash-loop brake is tripped ({failures_in_window} failures in 15m; pass --force or change release fingerprint to reset)"
+            );
+        }
+        BrakeCheck::Allow { reset_reason } => {
+            if let Some(reason) = reset_reason {
+                brake.save(&paths.crash_brake_json)?;
+                eprintln!("[INFO] Reset crash-loop brake ({reason}).");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn strata_fingerprint(manifest: &ReleaseManifest, strata_bin: &Path) -> String {
+    let selection = manifest
+        .inference
+        .strata
+        .as_ref()
+        .map(|s| s.selection_fingerprint())
+        .unwrap_or_default();
+    compute_release_fingerprint(&manifest.release_id, &selection, None, Some(strata_bin))
+}
+
 fn run_inference_preflight(
     paths: &WorkspacePaths,
     env: &EnvStore,
@@ -201,7 +245,68 @@ fn run_inference_preflight(
     skip_hash: bool,
     force: bool,
     quiet_stdout: bool,
-) -> anyhow::Result<(PathBuf, String, Option<u64>, VramTier)> {
+) -> anyhow::Result<PreflightResult> {
+    let backend = manifest.inference.backend()?;
+    match backend {
+        InferenceBackend::External => {
+            let gpu = query_gpu_vram();
+            if let Some(g) = &gpu {
+                if !quiet_stdout {
+                    eprintln!(
+                        "[INFO] External backend mode: skipping binary/GGUF/VRAM gate ({} MiB free on {}).",
+                        g.free_mib, g.name
+                    );
+                }
+            }
+            return Ok(PreflightResult {
+                binary: None,
+                fingerprint: String::new(),
+                vram_free_mib: gpu.map(|g| g.free_mib),
+                vram_tier: None,
+            });
+        }
+        InferenceBackend::Strata => {
+            let strata_bin = paths.find_strata(env).context(
+                "strata binary not found (set RUSTY_AI_STRATA_BIN or STRATA_BIN, or add strata to PATH)",
+            )?;
+            let fingerprint = strata_fingerprint(manifest, &strata_bin);
+            check_and_reset_crash_brake(paths, &fingerprint, force)?;
+            let gpu = query_gpu_vram();
+            if let Some(g) = &gpu {
+                let _ = evaluate_context_vram_guardrails(
+                    &manifest.inference,
+                    Some(g.total_mib),
+                    Some(g.free_mib),
+                );
+                if !quiet_stdout {
+                    eprintln!(
+                        "[INFO] Strata backend telemetry: {} MiB free / {} MiB total on {} (Strata manages its own VRAM/RAM tiering).",
+                        g.free_mib, g.total_mib, g.name
+                    );
+                }
+            } else if !quiet_stdout {
+                eprintln!("[INFO] nvidia-smi unavailable; continuing Strata launch without VRAM telemetry.");
+            }
+            let verification = manifest.verify_artifacts(&paths.agent_dir, skip_hash);
+            if !verification.ok {
+                let failures: Vec<String> = verification
+                    .checks
+                    .iter()
+                    .filter(|c| c.status == "fail")
+                    .map(|c| format!("{}: {} ({})", c.name, c.detail, display_path(&c.path)))
+                    .collect();
+                bail!("artifact verification failed: {}", failures.join("; "));
+            }
+            return Ok(PreflightResult {
+                binary: Some(strata_bin),
+                fingerprint,
+                vram_free_mib: gpu.map(|g| g.free_mib),
+                vram_tier: None,
+            });
+        }
+        InferenceBackend::LlamaServer => {}
+    }
+
     let llama_bin = paths
         .find_llama_server(env)
         .context("llama-server binary not found (set LLAMA_SERVER_BIN or place in .tools/llama.cpp)")?;
@@ -216,21 +321,7 @@ fn run_inference_preflight(
         },
         Some(&llama_bin),
     );
-    let mut brake = CrashBrakeState::load(&paths.crash_brake_json)?
-        .unwrap_or_else(|| CrashBrakeState::new(fingerprint.clone()));
-    match brake.check(&fingerprint, now_ms(), force) {
-        BrakeCheck::Tripped { failures_in_window } => {
-            bail!(
-                "crash-loop brake is tripped ({failures_in_window} failures in 15m; pass --force or change release fingerprint to reset)"
-            );
-        }
-        BrakeCheck::Allow { reset_reason } => {
-            if let Some(reason) = reset_reason {
-                brake.save(&paths.crash_brake_json)?;
-                eprintln!("[INFO] Reset crash-loop brake ({reason}).");
-            }
-        }
-    }
+    check_and_reset_crash_brake(paths, &fingerprint, force)?;
 
     let gpu = query_gpu_vram().context("failed to query GPU VRAM via nvidia-smi")?;
     let ctx_guard = evaluate_context_vram_guardrails(
@@ -276,7 +367,12 @@ fn run_inference_preflight(
         eprintln!("[OK] Artifact SHA-256 verified.");
     }
 
-    Ok((llama_bin, fingerprint, Some(gpu.free_mib), gate.tier))
+    Ok(PreflightResult {
+        binary: Some(llama_bin),
+        fingerprint,
+        vram_free_mib: Some(gpu.free_mib),
+        vram_tier: Some(gate.tier),
+    })
 }
 
 fn spawn_and_wait_inference(
@@ -315,14 +411,11 @@ fn spawn_and_wait_inference(
 async fn wait_child_health(
     child: &mut ManagedChild,
     inference_port: u16,
+    health_path: &str,
+    timeout: Duration,
 ) -> anyhow::Result<()> {
-    let health_url = format!("http://127.0.0.1:{inference_port}/health");
-    wait_for_http_health(
-        &health_url,
-        Duration::from_secs(DEFAULT_HEALTH_TIMEOUT_SECS),
-        || child.try_wait(),
-    )
-    .await?;
+    let health_url = build_health_url(&format!("http://127.0.0.1:{inference_port}"), health_path);
+    wait_for_http_health(&health_url, timeout, || child.try_wait()).await?;
     Ok(())
 }
 
@@ -346,9 +439,12 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
     let manifest = ReleaseManifest::load(&paths.release_manifest)?;
     manifest.validate()?;
 
+    let backend = manifest.inference.backend()?;
     let run_inference = !matches!(args.only, Some(OnlyComponent::Proxy));
     let run_proxy = !matches!(args.only, Some(OnlyComponent::Inference));
     let inference_port = args.inference_port.unwrap_or(manifest.inference.port);
+    let startup_timeout_secs = manifest.inference.effective_startup_timeout_secs();
+    let health_path = manifest.inference.effective_health_path().to_owned();
 
     if let Some(existing) = read_runtime_metadata(&paths.runtime_json)? {
         if is_identity_alive(&existing.supervisor) {
@@ -366,7 +462,7 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
     }
 
     let (vram_free_mib, vram_tier) = if run_inference {
-        let (_, _, free_mib, tier) = run_inference_preflight(
+        let pre = run_inference_preflight(
             &paths,
             &env,
             &manifest,
@@ -375,10 +471,15 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
             args.force,
             args.json,
         )?;
-        (free_mib, Some(tier))
+        (pre.vram_free_mib, pre.vram_tier)
     } else {
         let gpu = query_gpu_vram();
-        let tier = gpu.as_ref().map(|g| manifest.inference.evaluate_vram(g.free_mib));
+        let tier = if backend == InferenceBackend::LlamaServer {
+            gpu.as_ref()
+                .map(|g| manifest.inference.evaluate_vram(g.free_mib))
+        } else {
+            None
+        };
         (gpu.map(|g| g.free_mib), tier)
     };
 
@@ -432,7 +533,11 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
     let sup_log = paths.agent_dir.join("logs").join("supervisor.log");
     let sup_id = spawn_detached_supervisor(&exe, &cmd_args, &paths.agent_dir, Some(&sup_log))?;
 
-    let wait_secs = if run_inference { 90 } else { 15 };
+    let wait_secs = if run_inference && backend != InferenceBackend::External {
+        startup_timeout_secs + 30
+    } else {
+        15
+    };
     let deadline = Instant::now() + Duration::from_secs(wait_secs);
     let rt = tokio::runtime::Runtime::new()?;
 
@@ -440,9 +545,17 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
         loop {
             if let Ok(Some(meta)) = read_runtime_metadata(&paths.runtime_json) {
                 if meta.runtime_id == runtime_id {
-                    let inf_ok = if run_inference {
+                    let inf_ok = if run_inference && backend != InferenceBackend::External {
                         if let Some(inf) = &meta.inference {
-                            let url = format!("http://127.0.0.1:{}/health", inf.port);
+                            let host = if inf.host.trim().is_empty() {
+                                "127.0.0.1"
+                            } else {
+                                inf.host.trim()
+                            };
+                            let url = build_health_url(
+                                &format!("http://{host}:{}", inf.port),
+                                inf.effective_health_path(),
+                            );
                             let p = probe_http_health(&url, Duration::from_secs(2)).await;
                             p.status_code.is_some_and(|c| (200..300).contains(&c))
                         } else {
@@ -487,13 +600,26 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
 
     let report = StartReport {
         ok: true,
+        backend: backend.as_str().to_owned(),
         runtime_id: ready_meta.runtime_id,
         supervisor_pid: ready_meta.supervisor.pid,
-        inference_pid: ready_meta.inference.as_ref().map(|i| i.pid),
+        inference_pid: ready_meta
+            .inference
+            .as_ref()
+            .filter(|i| i.is_managed_process())
+            .map(|i| i.pid),
         inference_url: ready_meta
             .inference
             .as_ref()
-            .map(|i| format!("http://127.0.0.1:{}/v1", i.port)),
+            .map(|i| format!("http://127.0.0.1:{}/v1", i.port))
+            .or_else(|| {
+                (backend == InferenceBackend::External).then(|| {
+                    format!(
+                        "{}/v1",
+                        manifest.inference.effective_upstream_url(args.inference_port)
+                    )
+                })
+            }),
         proxy_url: ready_meta
             .proxy
             .as_ref()
@@ -505,15 +631,24 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("rusty-ai started (supervisor PID {})", report.supervisor_pid);
-        if let (Some(pid), Some(url)) = (report.inference_pid, &report.inference_url) {
-            println!("  inference: PID {pid} | {url}");
+        println!(
+            "rusty-ai started (backend={}, supervisor PID {})",
+            report.backend, report.supervisor_pid
+        );
+        if let Some(url) = &report.inference_url {
+            if let Some(pid) = report.inference_pid {
+                println!("  inference: PID {pid} | {url} ({health_path})");
+            } else {
+                println!("  inference: {} | {url} ({health_path})", report.backend);
+            }
         }
         if let Some(url) = &report.proxy_url {
             println!("  proxy:     {url}");
         }
         if let (Some(free), Some(tier)) = (report.vram_free_mib, &report.vram_tier) {
             println!("  VRAM:      {free} MiB free ({tier:?})");
+        } else if let Some(free) = report.vram_free_mib {
+            println!("  VRAM:      {free} MiB free");
         }
     }
 
@@ -549,33 +684,50 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
     let manifest = ReleaseManifest::load(&paths.release_manifest)?;
     manifest.validate()?;
 
+    let backend = manifest.inference.backend()?;
     let run_inference = !matches!(args.only, Some(OnlyComponent::Proxy));
     let run_proxy = !matches!(args.only, Some(OnlyComponent::Inference));
     let inference_port = args.inference_port.unwrap_or(manifest.inference.port);
+    let startup_timeout = Duration::from_secs(manifest.inference.effective_startup_timeout_secs());
+    let health_path = manifest.inference.effective_health_path().to_owned();
+    let upstream_url = manifest
+        .inference
+        .effective_upstream_url(args.inference_port);
+    let upstream_key = effective_inference_api_key(backend, &env);
     let runtime_id = args
         .runtime_id
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let shutdown_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let self_id = current_process_identity()?;
 
-    let llama_info = if run_inference {
+    let backend_info = if run_inference && backend != InferenceBackend::External {
         if args.preflight_verified {
-            let llama_bin = paths
-                .find_llama_server(&env)
-                .context("llama-server binary not found")?;
-            let fp = compute_release_fingerprint(
-                &manifest.release_id,
-                &manifest.inference.base_model_sha256,
-                if manifest.adapter.enabled {
-                    manifest.adapter.sha256.as_deref()
-                } else {
-                    None
-                },
-                Some(&llama_bin),
-            );
-            Some((llama_bin, fp))
+            match backend {
+                InferenceBackend::LlamaServer => {
+                    let llama_bin = paths
+                        .find_llama_server(&env)
+                        .context("llama-server binary not found")?;
+                    let fp = compute_release_fingerprint(
+                        &manifest.release_id,
+                        &manifest.inference.base_model_sha256,
+                        if manifest.adapter.enabled {
+                            manifest.adapter.sha256.as_deref()
+                        } else {
+                            None
+                        },
+                        Some(&llama_bin),
+                    );
+                    Some((llama_bin, fp))
+                }
+                InferenceBackend::Strata => {
+                    let strata_bin = paths.find_strata(&env).context("strata binary not found")?;
+                    let fp = strata_fingerprint(&manifest, &strata_bin);
+                    Some((strata_bin, fp))
+                }
+                InferenceBackend::External => None,
+            }
         } else {
-            let (bin, fp, _, _) = run_inference_preflight(
+            let pre = run_inference_preflight(
                 &paths,
                 &env,
                 &manifest,
@@ -584,7 +736,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                 args.force,
                 true,
             )?;
-            Some((bin, fp))
+            pre.binary.map(|bin| (bin, pre.fingerprint))
         }
     } else {
         None
@@ -598,25 +750,109 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
         });
 
         let mut inference_child: Option<ManagedChild> = None;
+        let mut strata_active_bin: Option<PathBuf> = None;
+        let mut strata_last_healthy = true;
+        let mut last_strata_probe = Instant::now();
         let mut inference_info: Option<InferenceRuntimeInfo> = None;
+        let log_dir = paths.agent_dir.join("logs");
 
-        if let Some((ref llama_bin, ref fp)) = llama_info {
-            let mut child =
-                spawn_and_wait_inference(&paths, &env, &manifest, llama_bin, inference_port)?;
-            if let Err(err) = wait_child_health(&mut child, inference_port).await {
-                let _ = child.stop(PROCESS_EXIT_GRACE_MS);
-                record_crash(&paths, fp, err.to_string());
-                return Err(err);
+        match backend {
+            InferenceBackend::LlamaServer => {
+                if let Some((ref llama_bin, ref fp)) = backend_info {
+                    let mut child = spawn_and_wait_inference(
+                        &paths,
+                        &env,
+                        &manifest,
+                        llama_bin,
+                        inference_port,
+                    )?;
+                    if let Err(err) =
+                        wait_child_health(&mut child, inference_port, &health_path, startup_timeout)
+                            .await
+                    {
+                        let _ = child.stop(PROCESS_EXIT_GRACE_MS);
+                        record_crash(&paths, fp, err.to_string());
+                        return Err(err);
+                    }
+                    let id = child.identity().clone();
+                    inference_info = Some(InferenceRuntimeInfo {
+                        pid: id.pid,
+                        start_time_ticks: id.start_time_ticks,
+                        port: inference_port,
+                        host: "127.0.0.1".to_owned(),
+                        model_alias: manifest.inference.model_alias.clone(),
+                        backend: backend.as_str().to_owned(),
+                        health_path: health_path.clone(),
+                    });
+                    inference_child = Some(child);
+                }
             }
-            let id = child.identity().clone();
-            inference_info = Some(InferenceRuntimeInfo {
-                pid: id.pid,
-                start_time_ticks: id.start_time_ticks,
-                port: inference_port,
-                host: "127.0.0.1".to_owned(),
-                model_alias: manifest.inference.model_alias.clone(),
-            });
-            inference_child = Some(child);
+            InferenceBackend::Strata => {
+                if let Some((ref strata_bin, ref fp)) = backend_info {
+                    let argv = build_strata_launch_argv(
+                        &manifest,
+                        Some(inference_port),
+                        upstream_key.as_ref(),
+                    )?;
+                    eprintln!(
+                        "[INFO] Launching {} {}",
+                        display_path(strata_bin),
+                        redact_argv_for_display(&argv).join(" ")
+                    );
+                    let mut child_env = Vec::new();
+                    let no_key = manifest
+                        .inference
+                        .strata
+                        .as_ref()
+                        .is_some_and(|s| s.no_api_key);
+                    if !no_key {
+                        if let Some(ref key) = upstream_key {
+                            child_env.push((
+                                STRATA_API_KEY_ENV_VAR.to_owned(),
+                                key.expose().to_owned(),
+                            ));
+                        }
+                    }
+                    let health_url =
+                        build_health_url(&format!("http://127.0.0.1:{inference_port}"), &health_path);
+                    if let Err(err) = run_strata_launch_and_wait(
+                        strata_bin,
+                        &argv,
+                        &paths.agent_dir,
+                        &child_env,
+                        Some(&log_dir),
+                        &health_url,
+                        startup_timeout,
+                    )
+                    .await
+                    {
+                        record_crash(&paths, fp, err.to_string());
+                        return Err(err.into());
+                    }
+                    inference_info = Some(InferenceRuntimeInfo {
+                        pid: 0,
+                        start_time_ticks: 0,
+                        port: inference_port,
+                        host: "127.0.0.1".to_owned(),
+                        model_alias: manifest.inference.model_alias.clone(),
+                        backend: backend.as_str().to_owned(),
+                        health_path: health_path.clone(),
+                    });
+                    strata_active_bin = Some(strata_bin.clone());
+                }
+            }
+            InferenceBackend::External => {
+                let probe_url = build_health_url(&upstream_url, &health_path);
+                let probe = probe_http_health(&probe_url, Duration::from_secs(2)).await;
+                if probe.status_code.is_some_and(|c| (200..300).contains(&c)) {
+                    eprintln!("[OK] External inference upstream healthy at {probe_url}");
+                } else {
+                    eprintln!(
+                        "[WARN] External inference upstream degraded at {probe_url} (status={:?}, err={:?}); proxy will still start.",
+                        probe.status_code, probe.error
+                    );
+                }
+            }
         }
 
         let mut proxy_shutdown_tx = None;
@@ -628,10 +864,14 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
 
         if run_proxy {
             let bind_addr: SocketAddr = format!("127.0.0.1:{}", args.proxy_port).parse()?;
-            let upstream_url = format!("http://127.0.0.1:{inference_port}");
             let mut cfg = ProxyConfig::new(bind_addr, upstream_url.clone(), paths.state_db.clone());
+            cfg.upstream_health_path = health_path.clone();
+            cfg.upstream_model_override = manifest
+                .inference
+                .effective_rewrite_model_alias()
+                .map(str::to_owned);
             cfg.shutdown_token = Some(shutdown_token.clone());
-            cfg.upstream_api_key = effective_llama_api_key(&env);
+            cfg.upstream_api_key = upstream_key.clone();
             cfg.vram_sampler = Some(cached_vram_sampler());
             cfg.shutdown_callback = Some(cb.clone());
 
@@ -640,6 +880,14 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                 Err(err) => {
                     if let Some(ref mut ch) = inference_child {
                         let _ = ch.stop(PROCESS_EXIT_GRACE_MS);
+                    }
+                    if let Some(ref sbin) = strata_active_bin {
+                        let _ = run_strata_stop(
+                            sbin,
+                            &paths.agent_dir,
+                            Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
+                            Some(&log_dir),
+                        );
                     }
                     return Err(err.into());
                 }
@@ -712,7 +960,9 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                             }
                             meta.proxy = None;
                             // Spin up minimal control endpoint if inference stays alive so `stop` can still reach us.
-                            if inference_child.is_some() && control_task.is_none() {
+                            if (inference_child.is_some() || strata_active_bin.is_some())
+                                && control_task.is_none()
+                            {
                                 if let Ok(ctrl) = start_minimal_control_server(
                                     "127.0.0.1:0".parse().unwrap(),
                                     shutdown_token.clone(),
@@ -730,7 +980,10 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                 }
                             }
                             let _ = write_runtime_metadata(&paths.runtime_json, &meta);
-                            if inference_child.is_none() && pending_restart_at.is_none() {
+                            if inference_child.is_none()
+                                && strata_active_bin.is_none()
+                                && pending_restart_at.is_none()
+                            {
                                 break;
                             }
                         }
@@ -739,6 +992,14 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                             restart_blocked = true;
                             if let Some(ref mut ch) = inference_child.take() {
                                 let _ = ch.stop(PROCESS_EXIT_GRACE_MS);
+                            }
+                            if let Some(sbin) = strata_active_bin.take() {
+                                let _ = run_strata_stop(
+                                    &sbin,
+                                    &paths.agent_dir,
+                                    Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
+                                    Some(&log_dir),
+                                );
                             }
                             meta.inference = None;
                             let _ = write_runtime_metadata(&paths.runtime_json, &meta);
@@ -749,13 +1010,33 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                     }
                 }
                 _ = monitor_tick.tick() => {
+                    if strata_active_bin.is_some()
+                        && last_strata_probe.elapsed() >= Duration::from_secs(5)
+                    {
+                        last_strata_probe = Instant::now();
+                        let url = build_health_url(
+                            &format!("http://127.0.0.1:{inference_port}"),
+                            &health_path,
+                        );
+                        let p = probe_http_health(&url, Duration::from_secs(2)).await;
+                        let ok = p.status_code.is_some_and(|c| (200..300).contains(&c));
+                        if ok && !strata_last_healthy {
+                            eprintln!("[INFO] Strata health recovered at {url}");
+                        } else if !ok && strata_last_healthy {
+                            eprintln!(
+                                "[WARN] Strata health check degraded at {url} (status={:?}, err={:?})",
+                                p.status_code, p.error
+                            );
+                        }
+                        strata_last_healthy = ok;
+                    }
                     if let Some(ref mut ch) = inference_child {
                         if let Ok(Some(code)) = ch.try_wait() {
                             eprintln!("[WARN] llama-server exited unexpectedly with code {code}.");
                             inference_child = None;
                             meta.inference = None;
                             let _ = write_runtime_metadata(&paths.runtime_json, &meta);
-                            if let Some((_, ref fp)) = llama_info {
+                            if let Some((_, ref fp)) = backend_info {
                                 let (tripped, backoff_ms, count) = record_crash(
                                     &paths,
                                     fp,
@@ -778,11 +1059,11 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                 }
                             }
                         }
-                    } else if !restart_blocked {
+                    } else if backend == InferenceBackend::LlamaServer && !restart_blocked {
                         if let Some(restart_at) = pending_restart_at {
                             if Instant::now() >= restart_at {
                                 pending_restart_at = None;
-                                if let Some((ref llama_bin, ref fp)) = llama_info {
+                                if let Some((ref llama_bin, ref fp)) = backend_info {
                                     let gpu = query_gpu_vram();
                                     let vram_ok = gpu
                                         .as_ref()
@@ -820,7 +1101,13 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                         inference_port,
                                     ) {
                                         Ok(mut child) => {
-                                            match wait_child_health(&mut child, inference_port).await
+                                            match wait_child_health(
+                                                &mut child,
+                                                inference_port,
+                                                &health_path,
+                                                startup_timeout,
+                                            )
+                                            .await
                                             {
                                                 Ok(()) => {
                                                     let id = child.identity().clone();
@@ -833,6 +1120,8 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                                             .inference
                                                             .model_alias
                                                             .clone(),
+                                                        backend: backend.as_str().to_owned(),
+                                                        health_path: health_path.clone(),
                                                     });
                                                     let _ = write_runtime_metadata(
                                                         &paths.runtime_json,
@@ -882,7 +1171,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
             }
         }
 
-        // Graceful shutdown: drain proxy traces first, then stop control server and llama-server.
+        // Graceful shutdown: drain proxy traces first, then stop control server and inference backend.
         if let Some(tx) = proxy_shutdown_tx.take() {
             let _ = tx.send(true);
         }
@@ -897,6 +1186,18 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
         }
         if let Some(ref mut ch) = inference_child.take() {
             let _ = ch.stop(PROCESS_EXIT_GRACE_MS);
+        }
+        if let Some(sbin) = strata_active_bin.take() {
+            match run_strata_stop(
+                &sbin,
+                &paths.agent_dir,
+                Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
+                Some(&log_dir),
+            ) {
+                Ok(true) => eprintln!("[INFO] Stopped Strata daemon cleanly."),
+                Ok(false) => eprintln!("[WARN] Strata stop command did not exit successfully."),
+                Err(err) => eprintln!("[WARN] Failed running strata launch --stop: {err}"),
+            }
         }
         let _ = clear_runtime_metadata_if_owned(&paths.runtime_json, self_id.pid, &runtime_id);
         Ok::<(), anyhow::Error>(())
@@ -936,6 +1237,16 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
     let rt = tokio::runtime::Runtime::new()?;
     let mut method = "control_http".to_owned();
     let mut stopped = false;
+    let is_strata_inference = meta
+        .inference
+        .as_ref()
+        .is_some_and(|i| i.effective_backend() == "strata")
+        && !matches!(args.only, Some(OnlyComponent::Proxy));
+    let shutdown_wait = if is_strata_inference {
+        Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS + 5)
+    } else {
+        Duration::from_secs(5)
+    };
 
     if let Some((bind_addr, token)) = meta.control_endpoint() {
         let sent = rt
@@ -948,7 +1259,7 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
             .unwrap_or(false);
         if sent {
             stopped = true;
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + shutdown_wait;
             while Instant::now() < deadline {
                 if args.only.is_some() {
                     if let Ok(Some(cur)) = read_runtime_metadata(&paths.runtime_json) {
@@ -979,9 +1290,23 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
             }
         }
         if let Some(inf) = &meta.inference {
-            if is_identity_alive(&inf.identity()) {
+            if inf.is_managed_process() && is_identity_alive(&inf.identity()) {
                 method = "verified_os_terminate".to_owned();
                 if terminate_verified_process(&inf.identity(), PROCESS_EXIT_GRACE_MS)? {
+                    stopped = true;
+                }
+            }
+        }
+        if is_strata_inference && (!stopped || method != "control_http") {
+            if let Some(strata_bin) = paths.find_strata(&env) {
+                let log_dir = paths.agent_dir.join("logs");
+                if run_strata_stop(
+                    &strata_bin,
+                    &paths.agent_dir,
+                    Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
+                    Some(&log_dir),
+                )? {
+                    method = "strata_launch_stop".to_owned();
                     stopped = true;
                 }
             }
@@ -991,6 +1316,19 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
             meta.supervisor.pid,
             &meta.runtime_id,
         );
+    } else if is_strata_inference && !stopped {
+        if let Some(strata_bin) = paths.find_strata(&env) {
+            let log_dir = paths.agent_dir.join("logs");
+            if run_strata_stop(
+                &strata_bin,
+                &paths.agent_dir,
+                Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
+                Some(&log_dir),
+            )? {
+                method = "strata_launch_stop".to_owned();
+                stopped = true;
+            }
+        }
     }
 
     if stopped {
@@ -1036,6 +1374,8 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
     let env = EnvStore::load(&base_paths.env_file)?;
     let paths = base_paths.with_env(&env);
     let manifest = ReleaseManifest::load(&paths.release_manifest)?;
+    let backend = manifest.inference.backend().unwrap_or_default();
+    let default_health_path = manifest.inference.effective_health_path().to_owned();
 
     let meta = read_runtime_metadata(&paths.runtime_json)?;
     let gpu = query_gpu_vram();
@@ -1051,51 +1391,96 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
 
     let rt = tokio::runtime::Runtime::new()?;
 
-    let (supervisor_pid, supervisor_alive, inference_pid, inference_alive, inf_url, inf_health, prx_url, prx_health, runtime_id) =
-        match meta {
-            Some(m) => {
-                let sup_alive = is_identity_alive(&m.supervisor);
-                let (inf_pid, inf_alive, inf_url, inf_health) = match &m.inference {
-                    Some(inf) => {
-                        let alive = is_identity_alive(&inf.identity());
-                        let host = if inf.host.is_empty() {
-                            "127.0.0.1"
-                        } else {
-                            inf.host.as_str()
-                        };
-                        let health_url = format!("http://{host}:{}/health", inf.port);
-                        let probe = rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
-                        (
-                            Some(inf.pid),
-                            alive,
-                            Some(format!("http://{host}:{}/v1", inf.port)),
-                            Some(probe),
-                        )
-                    }
-                    None => (None, false, None, None),
-                };
-                let (prx_url, prx_health) = match &m.proxy {
-                    Some(prx) => {
-                        let health_url = format!("http://{}/health", prx.bind_addr);
-                        let probe = rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
-                        (Some(format!("http://{}", prx.bind_addr)), Some(probe))
-                    }
-                    None => (None, None),
-                };
-                (
-                    Some(m.supervisor.pid),
-                    sup_alive,
-                    inf_pid,
-                    inf_alive,
-                    inf_url,
-                    inf_health,
-                    prx_url,
-                    prx_health,
-                    Some(m.runtime_id),
-                )
-            }
-            None => (None, false, None, false, None, None, None, None, None),
-        };
+    let (
+        supervisor_pid,
+        supervisor_alive,
+        inference_pid,
+        inference_alive,
+        inf_url,
+        inf_health,
+        prx_url,
+        prx_health,
+        runtime_id,
+    ) = match meta {
+        Some(m) => {
+            let sup_alive = is_identity_alive(&m.supervisor);
+            let (inf_pid, inf_alive, inf_url, inf_health) = match &m.inference {
+                Some(inf) => {
+                    let host = if inf.host.is_empty() {
+                        "127.0.0.1"
+                    } else {
+                        inf.host.as_str()
+                    };
+                    let hp = if inf.health_path.trim().is_empty() {
+                        default_health_path.as_str()
+                    } else {
+                        inf.health_path.trim()
+                    };
+                    let health_url = build_health_url(&format!("http://{host}:{}", inf.port), hp);
+                    let probe =
+                        rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
+                    let alive = if inf.is_managed_process() {
+                        is_identity_alive(&inf.identity())
+                    } else {
+                        probe.status_code.is_some_and(|c| (200..300).contains(&c))
+                    };
+                    (
+                        inf.is_managed_process().then_some(inf.pid),
+                        alive,
+                        Some(format!("http://{host}:{}/v1", inf.port)),
+                        Some(probe),
+                    )
+                }
+                None if backend == InferenceBackend::External => {
+                    let upstream = manifest.inference.effective_upstream_url(None);
+                    let health_url = build_health_url(&upstream, &default_health_path);
+                    let probe =
+                        rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
+                    let alive = probe.status_code.is_some_and(|c| (200..300).contains(&c));
+                    (None, alive, Some(format!("{upstream}/v1")), Some(probe))
+                }
+                None => (None, false, None, None),
+            };
+            let (prx_url, prx_health) = match &m.proxy {
+                Some(prx) => {
+                    let health_url = format!("http://{}/health", prx.bind_addr);
+                    let probe =
+                        rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
+                    (Some(format!("http://{}", prx.bind_addr)), Some(probe))
+                }
+                None => (None, None),
+            };
+            (
+                Some(m.supervisor.pid),
+                sup_alive,
+                inf_pid,
+                inf_alive,
+                inf_url,
+                inf_health,
+                prx_url,
+                prx_health,
+                Some(m.runtime_id),
+            )
+        }
+        None if backend == InferenceBackend::External => {
+            let upstream = manifest.inference.effective_upstream_url(None);
+            let health_url = build_health_url(&upstream, &default_health_path);
+            let probe = rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
+            let alive = probe.status_code.is_some_and(|c| (200..300).contains(&c));
+            (
+                None,
+                false,
+                None,
+                alive,
+                Some(format!("{upstream}/v1")),
+                Some(probe),
+                None,
+                None,
+                None,
+            )
+        }
+        None => (None, false, None, false, None, None, None, None, None),
+    };
 
     let running = supervisor_alive || inference_alive;
     let inference_healthy = is_inference_running_and_healthy(inference_alive, inf_health.as_ref());
@@ -1104,6 +1489,7 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
         .map(|g| classify_vram_status(g, &manifest.inference, inference_healthy));
     let report = StatusReport {
         running,
+        backend: backend.as_str().to_owned(),
         runtime_id,
         release_id: manifest.release_id,
         supervisor_pid,
@@ -1128,7 +1514,10 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
     if args.json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
-        println!("=== rusty-ai Status ({}) ===", report.release_id);
+        println!(
+            "=== rusty-ai Status ({}, backend={}) ===",
+            report.release_id, report.backend
+        );
         println!("State:       {}", if report.running { "RUNNING" } else { "STOPPED" });
         if let Some(pid) = report.supervisor_pid {
             println!(
@@ -1136,18 +1525,25 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
                 if report.supervisor_alive { "alive" } else { "stale/dead" }
             );
         }
-        if let Some(pid) = report.inference_pid {
+        if let Some(url) = &report.inference_url {
             let health_str = report
                 .inference_health
                 .as_ref()
                 .and_then(|h| h.status_code)
                 .map(|c| format!("HTTP {c}"))
                 .unwrap_or_else(|| "unreachable".to_owned());
-            println!(
-                "Inference:   PID {pid} ({}) | {health_str} | {}",
-                if report.inference_alive { "alive" } else { "dead" },
-                report.inference_url.as_deref().unwrap_or("-")
-            );
+            if let Some(pid) = report.inference_pid {
+                println!(
+                    "Inference:   PID {pid} ({}) | {health_str} | {url}",
+                    if report.inference_alive { "alive" } else { "dead" },
+                );
+            } else {
+                println!(
+                    "Inference:   {} ({}) | {health_str} | {url}",
+                    report.backend,
+                    if report.inference_alive { "healthy" } else { "offline" },
+                );
+            }
         }
         if let Some(url) = &report.proxy_url {
             let health_str = report

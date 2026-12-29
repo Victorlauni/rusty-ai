@@ -169,12 +169,19 @@ pub fn run(args: ExploreArgs) -> anyhow::Result<()> {
         .index_db
         .or_else(|| ws.as_ref().map(|p| p.memory_index_db.clone()))
         .context("could not determine --index-db")?;
+    let manifest = ws
+        .as_ref()
+        .and_then(|p| ReleaseManifest::load(&p.release_manifest).ok());
     let model = args.model.unwrap_or_else(|| {
-        ws.as_ref()
-            .and_then(|p| ReleaseManifest::load(&p.release_manifest).ok())
-            .map(|m| m.inference.model_alias)
+        manifest
+            .as_ref()
+            .map(|m| m.inference.model_alias.clone())
             .unwrap_or_else(|| DEFAULT_MODEL_ALIAS.to_owned())
     });
+    let send_chat_template_kwargs = manifest
+        .as_ref()
+        .map(|m| m.inference.should_send_chat_template_kwargs())
+        .unwrap_or(true);
     let cli_emb = match args.embedder.as_deref() {
         Some(raw) => Some(EmbedderKind::from_str(raw)?),
         None => None,
@@ -194,6 +201,7 @@ pub fn run(args: ExploreArgs) -> anyhow::Result<()> {
         endpoint: args.endpoint,
         model,
         api_key,
+        send_chat_template_kwargs,
         curiosity_id: args.curiosity_id,
         topic: args.topic,
         dry_run: args.dry_run,

@@ -96,6 +96,7 @@ pub struct HttpRoleClient {
     roles: InferenceRolesConfig,
     orchestrator_api_key: Option<String>,
     worker_api_key: Option<String>,
+    send_chat_template_kwargs: bool,
 }
 
 impl HttpRoleClient {
@@ -108,6 +109,7 @@ impl HttpRoleClient {
             roles,
             orchestrator_api_key: None,
             worker_api_key: None,
+            send_chat_template_kwargs: true,
         })
     }
 
@@ -118,6 +120,11 @@ impl HttpRoleClient {
 
     pub fn with_worker_api_key(mut self, key: Option<String>) -> Self {
         self.worker_api_key = key.filter(|k| !k.trim().is_empty());
+        self
+    }
+
+    pub fn with_send_chat_template_kwargs(mut self, enabled: bool) -> Self {
+        self.send_chat_template_kwargs = enabled;
         self
     }
 
@@ -145,7 +152,7 @@ impl LlmRoleClient for HttpRoleClient {
             let temperature = req.temperature.unwrap_or(cfg.temperature);
             let max_tokens = req.max_tokens.min(cfg.max_tokens).max(1);
 
-            let body = json!({
+            let mut body = json!({
                 "model": cfg.model,
                 "messages": [
                     { "role": "system", "content": req.system_prompt },
@@ -153,9 +160,11 @@ impl LlmRoleClient for HttpRoleClient {
                 ],
                 "temperature": temperature,
                 "max_tokens": max_tokens,
-                "stream": false,
-                "chat_template_kwargs": { "enable_thinking": thinking }
+                "stream": false
             });
+            if self.send_chat_template_kwargs {
+                body["chat_template_kwargs"] = json!({ "enable_thinking": thinking });
+            }
 
             let mut http_req = self
                 .client
@@ -461,10 +470,52 @@ mod tests {
             .await
             .unwrap();
 
+        {
+            let logs = cap.0.lock().unwrap();
+            assert_eq!(logs.len(), 1);
+            assert_eq!(logs[0]["max_tokens"], 256);
+            assert_eq!(logs[0]["chat_template_kwargs"]["enable_thinking"], false);
+        }
+
+        // When send_chat_template_kwargs is false (strata/external), field is omitted.
+        let no_kwargs_client = HttpRoleClient::new(InferenceRolesConfig {
+            orchestrator: LoopRoleConfig {
+                base_url: format!("http://{addr}/v1"),
+                model: "strata-model".to_owned(),
+                thinking_enabled: true,
+                temperature: 0.2,
+                max_tokens: 256,
+                active_step_token_cap: 16_384,
+            },
+            worker: LoopRoleConfig {
+                base_url: format!("http://{addr}/v1"),
+                model: "strata-model".to_owned(),
+                thinking_enabled: false,
+                temperature: 0.0,
+                max_tokens: 128,
+                active_step_token_cap: 8_192,
+            },
+        })
+        .unwrap()
+        .with_send_chat_template_kwargs(false);
+        let _ = no_kwargs_client
+            .invoke(
+                LlmRole::Orchestrator,
+                &RoleRequest {
+                    system_prompt: "sys".to_owned(),
+                    user_prompt: "usr".to_owned(),
+                    max_tokens: 256,
+                    temperature: None,
+                    thinking_enabled: None,
+                    loop_run_id: "run-no-kwargs".to_owned(),
+                    step_index: 0,
+                },
+            )
+            .await
+            .unwrap();
         let logs = cap.0.lock().unwrap();
-        assert_eq!(logs.len(), 1);
-        assert_eq!(logs[0]["max_tokens"], 256);
-        assert_eq!(logs[0]["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(logs.len(), 2);
+        assert!(logs[1].get("chat_template_kwargs").is_none());
 
         srv.abort();
     }

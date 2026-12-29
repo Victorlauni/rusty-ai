@@ -429,6 +429,33 @@ pub fn extractive_compact(
     }
 }
 
+fn build_distill_request_body(
+    model_alias: &str,
+    transcript: &str,
+    send_chat_template_kwargs: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model_alias,
+        "messages": [
+            {
+                "role": "system",
+                "content": "Distill the conversation window into strict JSON ONLY: {\"summary\":\"<=300 chars\",\"facts\":[\"...\"],\"constraints\":[\"...\"]}. No markdown, no prose."
+            },
+            {
+                "role": "user",
+                "content": transcript
+            }
+        ],
+        "temperature": 0.0,
+        "max_tokens": CHAT_DISTILL_MAX_TOKENS,
+        "stream": false
+    });
+    if send_chat_template_kwargs {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+    }
+    body
+}
+
 async fn try_worker_distill(
     state: &WebState,
     loop_run_id: &str,
@@ -446,23 +473,11 @@ async fn try_worker_distill(
         transcript.push_str(&format!("[t{} {}] {clipped}\n", msg.turn_num, msg.role));
     }
 
-    let body = json!({
-        "model": state.config.model_alias,
-        "messages": [
-            {
-                "role": "system",
-                "content": "Distill the conversation window into strict JSON ONLY: {\"summary\":\"<=300 chars\",\"facts\":[\"...\"],\"constraints\":[\"...\"]}. No markdown, no prose."
-            },
-            {
-                "role": "user",
-                "content": transcript
-            }
-        ],
-        "temperature": 0.0,
-        "max_tokens": CHAT_DISTILL_MAX_TOKENS,
-        "stream": false,
-        "chat_template_kwargs": { "enable_thinking": false }
-    });
+    let body = build_distill_request_body(
+        &state.config.model_alias,
+        &transcript,
+        state.config.send_chat_template_kwargs,
+    );
 
     let url = state.proxy_chat_completions_url();
     let mut req = state
@@ -831,5 +846,18 @@ mod tests {
             final_wm.completed_digests[0].takeaway,
             "Compacted chat through turn 6"
         );
+    }
+
+    #[test]
+    fn distill_request_body_gates_chat_template_kwargs() {
+        let with_kwargs = build_distill_request_body("llama-m", "hi", true);
+        assert_eq!(
+            with_kwargs["chat_template_kwargs"]["enable_thinking"],
+            false
+        );
+
+        let without_kwargs = build_distill_request_body("strata-m", "hi", false);
+        assert!(without_kwargs.get("chat_template_kwargs").is_none());
+        assert_eq!(without_kwargs["model"], "strata-m");
     }
 }

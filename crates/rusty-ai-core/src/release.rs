@@ -18,6 +18,11 @@ pub const DEFAULT_ACTIVE_STEP_TOKEN_CAP: u32 = 16_384;
 pub const DEFAULT_SOFT_COMPACT_TOKENS: u32 = 8_192;
 pub const DEFAULT_HARD_RESET_TOKENS: u32 = 12_288;
 pub const DEFAULT_LOOPBACK_INFERENCE_BASE_URL: &str = "http://127.0.0.1:8081/v1";
+pub const DEFAULT_INFERENCE_RUNTIME: &str = "llama-server";
+pub const DEFAULT_INFERENCE_HEALTH_PATH: &str = "/health";
+pub const DEFAULT_LLAMA_STARTUP_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_STRATA_STARTUP_TIMEOUT_SECS: u64 = 240;
+pub const DEFAULT_EXTERNAL_STARTUP_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_ORCHESTRATOR_MODEL: &str = "Qwen3.5-9B-Q5_K_M";
 pub const DEFAULT_ORCHESTRATOR_TEMPERATURE: f32 = 0.2;
 pub const DEFAULT_ORCHESTRATOR_MAX_TOKENS: u32 = 2048;
@@ -51,6 +56,26 @@ fn default_ubatch_size() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_runtime() -> String {
+    DEFAULT_INFERENCE_RUNTIME.to_owned()
+}
+
+fn default_ctx_size() -> u32 {
+    DEFAULT_CTX_SIZE
+}
+
+fn default_cache_type() -> String {
+    "q8_0".to_owned()
+}
+
+fn default_flash_attn() -> String {
+    "on".to_owned()
+}
+
+fn default_n_gpu_layers() -> i32 {
+    999
 }
 
 fn default_active_step_token_cap() -> u32 {
@@ -168,6 +193,191 @@ pub enum VramTier {
     BelowMin,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InferenceBackend {
+    #[default]
+    #[serde(rename = "llama-server")]
+    LlamaServer,
+    #[serde(rename = "strata")]
+    Strata,
+    #[serde(rename = "external")]
+    External,
+}
+
+impl InferenceBackend {
+    pub fn parse(raw: &str) -> Result<Self, ReleaseError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "llama-server" | "llama_server" | "llama" => Ok(Self::LlamaServer),
+            "strata" => Ok(Self::Strata),
+            "external" => Ok(Self::External),
+            other => Err(ReleaseError::Validation(format!(
+                "unsupported inference.runtime '{other}' (expected 'llama-server', 'strata', or 'external')"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LlamaServer => "llama-server",
+            Self::Strata => "strata",
+            Self::External => "external",
+        }
+    }
+
+    pub fn default_startup_timeout_secs(self) -> u64 {
+        match self {
+            Self::LlamaServer => DEFAULT_LLAMA_STARTUP_TIMEOUT_SECS,
+            Self::Strata => DEFAULT_STRATA_STARTUP_TIMEOUT_SECS,
+            Self::External => DEFAULT_EXTERNAL_STARTUP_TIMEOUT_SECS,
+        }
+    }
+
+    pub fn default_send_chat_template_kwargs(self) -> bool {
+        matches!(self, Self::LlamaServer)
+    }
+}
+
+impl std::fmt::Display for InferenceBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrataConfig {
+    #[serde(default)]
+    pub preset: Option<String>,
+    #[serde(default)]
+    pub family: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub model_path: Option<String>,
+    #[serde(default)]
+    pub data_dir: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub vision: Option<String>,
+    #[serde(default)]
+    pub parallel: Option<u32>,
+    #[serde(default)]
+    pub extra_args: Vec<String>,
+    #[serde(default)]
+    pub no_api_key: bool,
+}
+
+fn has_whitespace_or_control(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace())
+}
+
+fn has_control(s: &str) -> bool {
+    s.chars().any(|c| c.is_ascii_control())
+}
+
+fn non_empty_trimmed(opt: &Option<String>) -> Option<&str> {
+    opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+impl StrataConfig {
+    pub fn validate(&self) -> Result<(), ReleaseError> {
+        let preset = non_empty_trimmed(&self.preset);
+        let family = non_empty_trimmed(&self.family);
+        let model = non_empty_trimmed(&self.model);
+        let model_path = non_empty_trimmed(&self.model_path);
+
+        let has_family_model = family.is_some() && model.is_some();
+        if family.is_some() != model.is_some() {
+            return Err(ReleaseError::Validation(
+                "inference.strata.family and inference.strata.model must both be set when using family/model selection".to_owned(),
+            ));
+        }
+        if preset.is_none() && !has_family_model && model_path.is_none() {
+            return Err(ReleaseError::Validation(
+                "inference.strata requires one of: preset, (family + model), or model_path"
+                    .to_owned(),
+            ));
+        }
+
+        for (label, val) in [
+            ("inference.strata.preset", preset),
+            ("inference.strata.family", family),
+            ("inference.strata.model", model),
+            ("inference.strata.context", non_empty_trimmed(&self.context)),
+            ("inference.strata.vision", non_empty_trimmed(&self.vision)),
+        ] {
+            if let Some(v) = val {
+                if has_whitespace_or_control(v) {
+                    return Err(ReleaseError::Validation(format!(
+                        "{label} must not contain whitespace or control characters"
+                    )));
+                }
+            }
+        }
+
+        for (label, val) in [
+            ("inference.strata.model_path", model_path),
+            (
+                "inference.strata.data_dir",
+                non_empty_trimmed(&self.data_dir),
+            ),
+        ] {
+            if let Some(v) = val {
+                if has_control(v) {
+                    return Err(ReleaseError::Validation(format!(
+                        "{label} must not contain control characters"
+                    )));
+                }
+            }
+        }
+
+        if let Some(p) = self.parallel {
+            if p == 0 {
+                return Err(ReleaseError::Validation(
+                    "inference.strata.parallel must be >= 1".to_owned(),
+                ));
+            }
+        }
+
+        for (idx, arg) in self.extra_args.iter().enumerate() {
+            if arg.is_empty() || has_whitespace_or_control(arg) {
+                return Err(ReleaseError::Validation(format!(
+                    "inference.strata.extra_args[{idx}] must be non-empty and contain no whitespace or control characters"
+                )));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn selection_fingerprint(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(p) = non_empty_trimmed(&self.preset) {
+            parts.push(format!("preset={p}"));
+        }
+        if let Some(f) = non_empty_trimmed(&self.family) {
+            parts.push(format!("family={f}"));
+        }
+        if let Some(m) = non_empty_trimmed(&self.model) {
+            parts.push(format!("model={m}"));
+        }
+        if let Some(mp) = non_empty_trimmed(&self.model_path) {
+            parts.push(format!("model_path={mp}"));
+        }
+        if let Some(c) = non_empty_trimmed(&self.context) {
+            parts.push(format!("context={c}"));
+        }
+        if let Some(v) = non_empty_trimmed(&self.vision) {
+            parts.push(format!("vision={v}"));
+        }
+        if let Some(p) = self.parallel {
+            parts.push(format!("parallel={p}"));
+        }
+        parts.join(";")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReleaseManifest {
     pub schema_version: u32,
@@ -270,18 +480,24 @@ impl InferenceRolesConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InferenceConfig {
+    #[serde(default = "default_runtime")]
     pub runtime: String,
     pub host: String,
     pub port: u16,
     pub model_alias: String,
+    #[serde(default)]
     pub base_model_repo: String,
+    #[serde(default)]
     pub base_model_path: String,
+    #[serde(default)]
     pub base_model_sha256: String,
+    #[serde(default)]
     pub vram_budget_mib: u64,
     #[serde(default = "default_warn_free_vram_mib")]
     pub warn_free_vram_mib: u64,
     #[serde(default = "default_min_free_vram_mib")]
     pub min_free_vram_mib: u64,
+    #[serde(default = "default_ctx_size")]
     pub ctx_size: u32,
     #[serde(default = "default_parallel_slots")]
     pub parallel: u32,
@@ -299,17 +515,114 @@ pub struct InferenceConfig {
     pub soft_compact_tokens: u32,
     #[serde(default = "default_hard_reset_tokens")]
     pub hard_reset_tokens: u32,
+    #[serde(default = "default_cache_type")]
     pub cache_type_k: String,
+    #[serde(default = "default_cache_type")]
     pub cache_type_v: String,
+    #[serde(default = "default_flash_attn")]
     pub flash_attn: String,
+    #[serde(default = "default_n_gpu_layers")]
     pub n_gpu_layers: i32,
     #[serde(default)]
     pub jinja: bool,
     #[serde(default)]
     pub no_mmap: bool,
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub health_path: Option<String>,
+    #[serde(default)]
+    pub upstream_url: Option<String>,
+    #[serde(default)]
+    pub send_chat_template_kwargs: Option<bool>,
+    #[serde(default)]
+    pub rewrite_model_alias: Option<String>,
+    #[serde(default)]
+    pub strata: Option<StrataConfig>,
 }
 
 impl InferenceConfig {
+    pub fn backend(&self) -> Result<InferenceBackend, ReleaseError> {
+        InferenceBackend::parse(&self.runtime)
+    }
+
+    pub fn effective_startup_timeout_secs(&self) -> u64 {
+        self.startup_timeout_secs
+            .unwrap_or_else(|| self.backend().unwrap_or_default().default_startup_timeout_secs())
+            .max(1)
+    }
+
+    pub fn effective_health_path(&self) -> &str {
+        self.health_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_INFERENCE_HEALTH_PATH)
+    }
+
+    pub fn effective_upstream_url(&self, port_override: Option<u16>) -> String {
+        if let Some(p) = port_override {
+            let host = if self.host.trim().is_empty() {
+                "127.0.0.1"
+            } else {
+                self.host.trim()
+            };
+            return format!("http://{host}:{p}");
+        }
+        if let Some(url) = non_empty_trimmed(&self.upstream_url) {
+            return url.trim_end_matches('/').to_owned();
+        }
+        let host = if self.host.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            self.host.trim()
+        };
+        format!("http://{host}:{}", self.port)
+    }
+
+    pub fn should_send_chat_template_kwargs(&self) -> bool {
+        self.send_chat_template_kwargs.unwrap_or_else(|| {
+            self.backend()
+                .unwrap_or_default()
+                .default_send_chat_template_kwargs()
+        })
+    }
+
+    pub fn effective_rewrite_model_alias(&self) -> Option<&str> {
+        non_empty_trimmed(&self.rewrite_model_alias)
+    }
+
+    pub fn validate_common_fields(&self) -> Result<(), ReleaseError> {
+        if let Some(timeout) = self.startup_timeout_secs {
+            if timeout == 0 {
+                return Err(ReleaseError::Validation(
+                    "inference.startup_timeout_secs must be >= 1".to_owned(),
+                ));
+            }
+        }
+        if let Some(path) = non_empty_trimmed(&self.health_path) {
+            if !path.starts_with('/') {
+                return Err(ReleaseError::Validation(format!(
+                    "inference.health_path must start with '/', got '{path}'"
+                )));
+            }
+            if has_whitespace_or_control(path) {
+                return Err(ReleaseError::Validation(
+                    "inference.health_path must not contain whitespace or control characters"
+                        .to_owned(),
+                ));
+            }
+        }
+        if let Some(alias) = non_empty_trimmed(&self.rewrite_model_alias) {
+            if has_control(alias) {
+                return Err(ReleaseError::Validation(
+                    "inference.rewrite_model_alias must not contain control characters".to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn effective_warn_vram_mib(&self) -> u64 {
         self.warn_free_vram_mib.max(self.min_free_vram_mib)
     }
@@ -468,17 +781,49 @@ impl ReleaseManifest {
                 "release_id must not be empty".to_owned(),
             ));
         }
-        if self.inference.base_model_path.trim().is_empty() {
-            return Err(ReleaseError::Validation(
-                "inference.base_model_path must not be empty".to_owned(),
-            ));
+        let backend = self.inference.backend()?;
+        self.inference.validate_common_fields()?;
+        match backend {
+            InferenceBackend::LlamaServer => {
+                if self.inference.base_model_path.trim().is_empty() {
+                    return Err(ReleaseError::Validation(
+                        "inference.base_model_path must not be empty".to_owned(),
+                    ));
+                }
+                if !is_valid_sha256_hex(&self.inference.base_model_sha256) {
+                    return Err(ReleaseError::Validation(
+                        "inference.base_model_sha256 must be a 64-character hex digest".to_owned(),
+                    ));
+                }
+                self.inference.validate_context_profile()?;
+            }
+            InferenceBackend::Strata => {
+                if self.inference.port == 0 {
+                    return Err(ReleaseError::Validation(
+                        "inference.port must be > 0 for strata backend".to_owned(),
+                    ));
+                }
+                let strata = self.inference.strata.as_ref().ok_or_else(|| {
+                    ReleaseError::Validation(
+                        "inference.strata configuration is required when inference.runtime is 'strata'".to_owned(),
+                    )
+                })?;
+                strata.validate()?;
+            }
+            InferenceBackend::External => {
+                if let Some(raw_url) = non_empty_trimmed(&self.inference.upstream_url) {
+                    if !is_valid_http_url(raw_url) {
+                        return Err(ReleaseError::Validation(format!(
+                            "inference.upstream_url must be a valid http(s) URL without whitespace, userinfo, or backslashes, got '{raw_url}'"
+                        )));
+                    }
+                } else if self.inference.host.trim().is_empty() || self.inference.port == 0 {
+                    return Err(ReleaseError::Validation(
+                        "external backend requires either inference.upstream_url or non-empty inference.host and port > 0".to_owned(),
+                    ));
+                }
+            }
         }
-        if !is_valid_sha256_hex(&self.inference.base_model_sha256) {
-            return Err(ReleaseError::Validation(
-                "inference.base_model_sha256 must be a 64-character hex digest".to_owned(),
-            ));
-        }
-        self.inference.validate_context_profile()?;
         self.roles.validate()?;
         if self.adapter.enabled {
             let path = self.adapter.path.as_deref().unwrap_or("").trim();
@@ -505,20 +850,30 @@ impl ReleaseManifest {
     }
 
     pub fn verify_artifacts(&self, agent_dir: &Path, skip_hash: bool) -> ArtifactVerificationReport {
+        let backend = self.inference.backend().unwrap_or_default();
+        if backend == InferenceBackend::External {
+            return ArtifactVerificationReport {
+                ok: true,
+                checks: Vec::new(),
+            };
+        }
+
         let mut checks = Vec::new();
         let mut all_ok = true;
 
-        let base_path = resolve_artifact_path(agent_dir, &self.inference.base_model_path);
-        let base_check = verify_single_artifact(
-            "base_model",
-            &base_path,
-            Some(&self.inference.base_model_sha256),
-            skip_hash,
-        );
-        if base_check.status == "fail" {
-            all_ok = false;
+        if backend == InferenceBackend::LlamaServer {
+            let base_path = resolve_artifact_path(agent_dir, &self.inference.base_model_path);
+            let base_check = verify_single_artifact(
+                "base_model",
+                &base_path,
+                Some(&self.inference.base_model_sha256),
+                skip_hash,
+            );
+            if base_check.status == "fail" {
+                all_ok = false;
+            }
+            checks.push(base_check);
         }
-        checks.push(base_check);
 
         if self.adapter.enabled || self.adapter.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
             let adapter_rel = self.adapter.path.as_deref().unwrap_or("");
@@ -536,6 +891,52 @@ impl ReleaseManifest {
         }
 
         ArtifactVerificationReport { ok: all_ok, checks }
+    }
+}
+
+fn is_valid_http_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|c| c.is_ascii_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        if !after_close.is_empty() {
+            let Some(port_str) = after_close.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        true
+    } else {
+        match authority.split_once(':') {
+            Some((host, port_str)) => {
+                !host.is_empty() && !port_str.is_empty() && port_str.parse::<u16>().is_ok()
+            }
+            None => true,
+        }
     }
 }
 
@@ -855,5 +1256,168 @@ memory:
             .unwrap()
             .matched);
         assert!(!verify_file_sha256(&file, &"f".repeat(64)).unwrap().matched);
+    }
+
+    #[test]
+    fn strata_manifest_validates_without_gguf_hash_and_skips_base_artifact_check() {
+        let yaml = r#"
+schema_version: 1
+release_id: "0.2.0-strata-test"
+status: "dev"
+inference:
+  runtime: "strata"
+  host: "127.0.0.1"
+  port: 8080
+  model_alias: "Qwen4-35B-A3B"
+  strata:
+    family: "qwen4"
+    model: "35b-a3b-compact"
+    context: "32k"
+    no_api_key: true
+adapter:
+  enabled: false
+  scale: 1.0
+prompts:
+  system_prompt_path: "prompts/partner-system.v1.md"
+  system_prompt_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  reflection_prompt_path: "prompts/proactive-reflection.v1.md"
+  reflection_prompt_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+memory:
+  repo_path: "../memory"
+  git_object_format: "sha256"
+  commit_sha: "0000000000000000000000000000000000000000000000000000000000000000"
+  embed_model: "nomic-ai/nomic-embed-text-v1.5"
+  embed_device: "cpu"
+"#;
+        let mut manifest = ReleaseManifest::from_yaml_str(yaml).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.inference.backend().unwrap(), InferenceBackend::Strata);
+        assert_eq!(manifest.inference.effective_startup_timeout_secs(), 240);
+        assert_eq!(manifest.inference.effective_health_path(), "/health");
+        assert!(!manifest.inference.should_send_chat_template_kwargs());
+
+        // Explicit override works.
+        manifest.inference.send_chat_template_kwargs = Some(true);
+        assert!(manifest.inference.should_send_chat_template_kwargs());
+
+        let temp = TempDir::new().unwrap();
+        let report = manifest.verify_artifacts(temp.path(), false);
+        assert!(report.ok);
+        assert!(report.checks.is_empty());
+
+        // Reject bad health_path.
+        manifest.inference.health_path = Some("health".to_owned());
+        assert!(manifest.validate().is_err());
+        manifest.inference.health_path = Some("/health check".to_owned());
+        assert!(manifest.validate().is_err());
+        manifest.inference.health_path = Some("/v1/health".to_owned());
+        assert!(manifest.validate().is_ok());
+
+        // Reject missing/partial strata selection and bad extra_args.
+        manifest.inference.strata = Some(StrataConfig {
+            family: Some("qwen4".to_owned()),
+            ..Default::default()
+        });
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.strata = Some(StrataConfig {
+            preset: Some("compact".to_owned()),
+            extra_args: vec!["--bad arg".to_owned()],
+            ..Default::default()
+        });
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.strata = Some(StrataConfig {
+            model_path: Some("C:\\Models\\Qwen4".to_owned()),
+            parallel: Some(0),
+            ..Default::default()
+        });
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.strata = Some(StrataConfig {
+            model_path: Some("C:\\Models\\Qwen4".to_owned()),
+            parallel: Some(2),
+            ..Default::default()
+        });
+        assert!(manifest.validate().is_ok());
+    }
+
+    #[test]
+    fn external_manifest_validates_and_skips_artifact_checks() {
+        let yaml = r#"
+schema_version: 1
+release_id: "0.2.0-external-test"
+status: "dev"
+inference:
+  runtime: "external"
+  host: "127.0.0.1"
+  port: 8080
+  upstream_url: "http://127.0.0.1:8080"
+  model_alias: "external-model"
+  rewrite_model_alias: "strata/qwen4-35b"
+adapter:
+  enabled: true
+  path: "models/missing.gguf"
+  sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  scale: 1.0
+prompts:
+  system_prompt_path: "a"
+  system_prompt_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  reflection_prompt_path: "b"
+  reflection_prompt_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+memory:
+  repo_path: "../memory"
+  git_object_format: "sha256"
+  commit_sha: "0000000000000000000000000000000000000000000000000000000000000000"
+  embed_model: "e"
+  embed_device: "cpu"
+"#;
+        let mut manifest = ReleaseManifest::from_yaml_str(yaml).unwrap();
+        manifest.validate().unwrap();
+        assert_eq!(manifest.inference.backend().unwrap(), InferenceBackend::External);
+        assert_eq!(manifest.inference.effective_startup_timeout_secs(), 15);
+        assert!(!manifest.inference.should_send_chat_template_kwargs());
+        assert_eq!(manifest.inference.effective_upstream_url(None), "http://127.0.0.1:8080");
+        assert_eq!(
+            manifest.inference.effective_rewrite_model_alias(),
+            Some("strata/qwen4-35b")
+        );
+
+        let temp = TempDir::new().unwrap();
+        let report = manifest.verify_artifacts(temp.path(), false);
+        assert!(report.ok);
+        assert!(report.checks.is_empty());
+
+        manifest.inference.upstream_url = Some("ftp://127.0.0.1:8080".to_owned());
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.upstream_url =
+            Some(["http://", "user", ":", "pass", "@127.0.0.1:8080"].concat());
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.upstream_url = None;
+        manifest.inference.port = 0;
+        assert!(manifest.validate().is_err());
+
+        manifest.inference.runtime = "unknown-backend".to_owned();
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn loads_and_validates_strata_example_manifest() {
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.strata.yaml");
+        let manifest =
+            ReleaseManifest::load(&manifest_path).expect("agent-release.strata.yaml must parse");
+        manifest
+            .validate()
+            .expect("agent-release.strata.yaml must validate");
+        assert_eq!(
+            manifest.inference.backend().unwrap(),
+            InferenceBackend::Strata
+        );
+        assert_eq!(manifest.inference.port, 8080);
+        assert_eq!(manifest.inference.effective_startup_timeout_secs(), 240);
+        assert!(!manifest.inference.should_send_chat_template_kwargs());
     }
 }

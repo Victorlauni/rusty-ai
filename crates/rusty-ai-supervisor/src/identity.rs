@@ -20,6 +20,10 @@ pub struct InferenceRuntimeInfo {
     pub host: String,
     #[serde(default)]
     pub model_alias: String,
+    #[serde(default)]
+    pub backend: String,
+    #[serde(default)]
+    pub health_path: String,
 }
 
 impl InferenceRuntimeInfo {
@@ -27,6 +31,26 @@ impl InferenceRuntimeInfo {
         ProcessIdentity {
             pid: self.pid,
             start_time_ticks: self.start_time_ticks,
+        }
+    }
+
+    pub fn is_managed_process(&self) -> bool {
+        self.pid > 0 && self.start_time_ticks > 0
+    }
+
+    pub fn effective_backend(&self) -> &str {
+        if self.backend.trim().is_empty() {
+            "llama-server"
+        } else {
+            self.backend.trim()
+        }
+    }
+
+    pub fn effective_health_path(&self) -> &str {
+        if self.health_path.trim().is_empty() {
+            "/health"
+        } else {
+            self.health_path.trim()
         }
     }
 }

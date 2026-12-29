@@ -1,4 +1,6 @@
-use rusty_ai_core::release::{InferenceConfig, VramTier, HIGH_CTX_QUANT_THRESHOLD};
+use rusty_ai_core::release::{
+    InferenceBackend, InferenceConfig, VramTier, HIGH_CTX_QUANT_THRESHOLD,
+};
 use serde::{Deserialize, Serialize};
 use std::process::Command;
 
@@ -89,6 +91,15 @@ pub fn evaluate_context_vram_guardrails_for_platform(
     free_vram_mib: Option<u64>,
     is_windows: bool,
 ) -> ContextGuardrailOutcome {
+    if inference.backend().unwrap_or_default() != InferenceBackend::LlamaServer {
+        return ContextGuardrailOutcome {
+            allowed: true,
+            estimated_total_mib: 0,
+            estimated_kv_mib: 0,
+            warnings: Vec::new(),
+            error: None,
+        };
+    }
     let (estimated_total_mib, estimated_kv_mib) = estimate_gpu_footprint_mib(inference);
     let mut warnings = Vec::new();
 
@@ -388,6 +399,12 @@ mod tests {
             n_gpu_layers: 999,
             jinja: true,
             no_mmap: true,
+            startup_timeout_secs: None,
+            health_path: None,
+            upstream_url: None,
+            send_chat_template_kwargs: None,
+            rewrite_model_alias: None,
+            strata: None,
         }
     }
 
@@ -576,5 +593,26 @@ mod tests {
         let bad_over_128k =
             evaluate_context_vram_guardrails_for_platform(&inf, Some(24_576), Some(22_000), false);
         assert!(!bad_over_128k.allowed);
+    }
+
+    #[test]
+    fn strata_and_external_skip_hardcoded_qwen35_vram_guardrails() {
+        let mut inf = test_inference(9000, 8200);
+        inf.runtime = "strata".to_owned();
+        inf.ctx_size = 131_072;
+        inf.cache_type_k = "f16".to_owned();
+        inf.cache_type_v = "f16".to_owned();
+        let strata_res =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(2_000), true);
+        assert!(strata_res.allowed);
+        assert_eq!(strata_res.estimated_total_mib, 0);
+        assert_eq!(strata_res.estimated_kv_mib, 0);
+        assert!(strata_res.error.is_none());
+
+        inf.runtime = "external".to_owned();
+        let ext_res =
+            evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(500), true);
+        assert!(ext_res.allowed);
+        assert_eq!(ext_res.estimated_total_mib, 0);
     }
 }
