@@ -1168,24 +1168,32 @@ mod tests {
         let manifest = ReleaseManifest::load(&manifest_path).expect("live manifest must parse");
         manifest.validate().expect("live manifest must validate");
         assert_eq!(manifest.schema_version, 1);
-        assert_eq!(manifest.inference.model_alias, "Qwen3.5-9B-Q5_K_M");
-        assert_eq!(manifest.inference.ctx_size, DEFAULT_CTX_SIZE);
-        assert_eq!(manifest.inference.parallel, 1);
-        assert_eq!(manifest.inference.cache_reuse, 256);
-        assert_eq!(manifest.inference.batch_size, 1024);
-        assert_eq!(manifest.inference.ubatch_size, 512);
-        assert!(manifest.inference.metrics);
-        assert_eq!(manifest.inference.active_step_token_cap, 16_384);
-        assert_eq!(manifest.inference.soft_compact_tokens, 8_192);
-        assert_eq!(manifest.inference.hard_reset_tokens, 12_288);
+        assert_eq!(
+            manifest.inference.backend().unwrap(),
+            InferenceBackend::Strata
+        );
+        assert_eq!(manifest.inference.model_alias, "Qwen4-35B-A3B");
+        assert_eq!(manifest.inference.port, 8080);
+        assert_eq!(manifest.inference.vram_budget_mib, 11_264);
+        assert_eq!(manifest.inference.effective_startup_timeout_secs(), 240);
+        assert!(!manifest.inference.should_send_chat_template_kwargs());
+        let strata = manifest
+            .inference
+            .strata
+            .as_ref()
+            .expect("strata config required");
+        assert_eq!(strata.family.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(strata.model.as_deref(), Some("Compact"));
+        assert_eq!(strata.data_dir.as_deref(), Some("D:\\Strata-data"));
+        assert_eq!(strata.context.as_deref(), Some("32k"));
+        assert_eq!(strata.vision.as_deref(), Some("off"));
+        assert_eq!(strata.vram_reserve_mib, Some(1280));
+        assert!(strata.no_api_key);
         assert!(manifest.roles.orchestrator.thinking_enabled);
         assert!(manifest.roles.orchestrator.is_loopback());
         assert!(!manifest.roles.worker.thinking_enabled);
         assert_eq!(manifest.roles.worker.temperature, 0.0);
         assert!(manifest.roles.worker.is_loopback());
-        assert_eq!(manifest.inference.warn_free_vram_mib, DEFAULT_WARN_FREE_VRAM_MIB);
-        // Live YAML currently sets min_free_vram_mib: 9000.
-        assert_eq!(manifest.inference.min_free_vram_mib, 9000);
         assert_eq!(manifest.skills.len(), 3);
     }
 
@@ -1244,7 +1252,8 @@ orchestrator:
 
     #[test]
     fn context_profile_rejects_oversized_ctx_and_bad_thresholds() {
-        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.yaml");
+        let manifest_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.llama.yaml");
         let mut manifest = ReleaseManifest::load(&manifest_path).unwrap();
 
         manifest.inference.ctx_size = MAX_CTX_SIZE + 1;
@@ -1603,29 +1612,35 @@ memory:
     }
 
     #[test]
-    fn loads_and_validates_strata_example_manifest() {
+    fn loads_and_validates_llama_fallback_manifest() {
         let manifest_path =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.strata.yaml");
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../agent-release.llama.yaml");
         let manifest =
-            ReleaseManifest::load(&manifest_path).expect("agent-release.strata.yaml must parse");
+            ReleaseManifest::load(&manifest_path).expect("agent-release.llama.yaml must parse");
         manifest
             .validate()
-            .expect("agent-release.strata.yaml must validate");
+            .expect("agent-release.llama.yaml must validate");
         assert_eq!(
             manifest.inference.backend().unwrap(),
-            InferenceBackend::Strata
+            InferenceBackend::LlamaServer
         );
-        assert_eq!(manifest.inference.port, 8080);
-        assert_eq!(manifest.inference.vram_budget_mib, 11_264);
-        assert_eq!(
-            manifest
-                .inference
-                .strata
-                .as_ref()
-                .and_then(|s| s.vram_reserve_mib),
-            Some(1280)
-        );
-        assert_eq!(manifest.inference.effective_startup_timeout_secs(), 240);
-        assert!(!manifest.inference.should_send_chat_template_kwargs());
+        assert_eq!(manifest.inference.model_alias, "Qwen3.5-9B-Q5_K_M");
+        assert_eq!(manifest.inference.ctx_size, DEFAULT_CTX_SIZE);
+        assert_eq!(manifest.inference.parallel, 1);
+        assert_eq!(manifest.inference.cache_reuse, 256);
+        assert_eq!(manifest.inference.batch_size, 1024);
+        assert_eq!(manifest.inference.ubatch_size, 512);
+        assert!(manifest.inference.metrics);
+        assert_eq!(manifest.inference.active_step_token_cap, 16_384);
+        assert_eq!(manifest.inference.soft_compact_tokens, 8_192);
+        assert_eq!(manifest.inference.hard_reset_tokens, 12_288);
+        assert_eq!(manifest.inference.warn_free_vram_mib, DEFAULT_WARN_FREE_VRAM_MIB);
+        assert_eq!(manifest.inference.min_free_vram_mib, 9000);
+        assert!(manifest.roles.orchestrator.thinking_enabled);
+        assert!(manifest.roles.orchestrator.is_loopback());
+        assert!(!manifest.roles.worker.thinking_enabled);
+        assert_eq!(manifest.roles.worker.temperature, 0.0);
+        assert!(manifest.roles.worker.is_loopback());
+        assert_eq!(manifest.skills.len(), 3);
     }
 }
