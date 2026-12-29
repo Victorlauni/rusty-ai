@@ -366,13 +366,22 @@ impl WorkspacePaths {
         env: &EnvStore,
         fallback_candidates: &[PathBuf],
     ) -> Option<PathBuf> {
+        self.find_strata_with_lookup(env, || which::which("strata").ok(), fallback_candidates)
+    }
+
+    fn find_strata_with_lookup(
+        &self,
+        env: &EnvStore,
+        lookup_on_path: impl FnOnce() -> Option<PathBuf>,
+        fallback_candidates: &[PathBuf],
+    ) -> Option<PathBuf> {
         if let Some(raw_bin) = env.get_prefixed("STRATA_BIN") {
             let path = resolve_relative(&raw_bin, &self.agent_dir);
             if path.is_file() {
                 return Some(path);
             }
         }
-        if let Ok(found) = which::which("strata") {
+        if let Some(found) = lookup_on_path() {
             return Some(found);
         }
         for candidate in fallback_candidates {
@@ -619,7 +628,7 @@ mod tests {
         fs::write(&fallback_bin, b"strata").unwrap();
         let empty_env = EnvStore::default();
         assert_eq!(
-            paths.find_strata_with_fallbacks(&empty_env, std::slice::from_ref(&fallback_bin)),
+            paths.find_strata_with_lookup(&empty_env, || None, std::slice::from_ref(&fallback_bin)),
             Some(fallback_bin.canonicalize().unwrap())
         );
 
@@ -633,7 +642,7 @@ mod tests {
         fs::create_dir_all(cmd_fallback.parent().unwrap()).unwrap();
         fs::write(&cmd_fallback, b"@echo off\n").unwrap();
         assert_eq!(
-            paths.find_strata_with_fallbacks(&empty_env, &[cmd_fallback.clone(), fallback_bin]),
+            paths.find_strata_with_lookup(&empty_env, || None, &[cmd_fallback.clone(), fallback_bin]),
             Some(cmd_fallback.canonicalize().unwrap())
         );
     }

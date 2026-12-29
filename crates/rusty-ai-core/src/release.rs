@@ -262,6 +262,8 @@ pub struct StrataConfig {
     #[serde(default)]
     pub parallel: Option<u32>,
     #[serde(default)]
+    pub vram_reserve_mib: Option<u32>,
+    #[serde(default)]
     pub extra_args: Vec<String>,
     #[serde(default)]
     pub no_api_key: bool,
@@ -292,6 +294,7 @@ const DISALLOWED_STRATA_EXTRA_FLAGS: &[&str] = &[
     "--yes",
     "--no-tui",
     "--restart",
+    "--vram-reserve-mib",
 ];
 
 fn is_disallowed_strata_extra_arg(arg: &str) -> bool {
@@ -409,6 +412,9 @@ impl StrataConfig {
         }
         if let Some(p) = self.parallel {
             parts.push(format!("parallel={p}"));
+        }
+        if let Some(reserve) = self.vram_reserve_mib {
+            parts.push(format!("vram_reserve_mib={reserve}"));
         }
         parts.join(";")
     }
@@ -1409,6 +1415,8 @@ memory:
             "--yes",
             "--no-tui",
             "--restart",
+            "--vram-reserve-mib",
+            "--VRAM-RESERVE-MIB=1024",
         ] {
             manifest.inference.strata = Some(StrataConfig {
                 preset: Some("compact".to_owned()),
@@ -1471,9 +1479,17 @@ memory:
         manifest.inference.strata = Some(StrataConfig {
             model_path: Some("C:\\Models\\Qwen4".to_owned()),
             parallel: Some(2),
+            vram_reserve_mib: Some(1280),
             ..Default::default()
         });
         assert!(manifest.validate().is_ok());
+        assert!(manifest
+            .inference
+            .strata
+            .as_ref()
+            .unwrap()
+            .selection_fingerprint()
+            .contains("vram_reserve_mib=1280"));
     }
 
     #[test]
@@ -1600,6 +1616,15 @@ memory:
             InferenceBackend::Strata
         );
         assert_eq!(manifest.inference.port, 8080);
+        assert_eq!(manifest.inference.vram_budget_mib, 11_264);
+        assert_eq!(
+            manifest
+                .inference
+                .strata
+                .as_ref()
+                .and_then(|s| s.vram_reserve_mib),
+            Some(1280)
+        );
         assert_eq!(manifest.inference.effective_startup_timeout_secs(), 240);
         assert!(!manifest.inference.should_send_chat_template_kwargs());
     }

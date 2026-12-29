@@ -9,6 +9,7 @@ inference:
   host: "127.0.0.1"
   port: 8080
   model_alias: "Qwen4-35B-A3B"
+  vram_budget_mib: 11264
   startup_timeout_secs: 240
   health_path: "/health"
   send_chat_template_kwargs: false
@@ -18,6 +19,7 @@ inference:
     data_dir: "D:\\Strata-data"
     context: "32k"
     vision: "off"
+    vram_reserve_mib: 1280
     extra_args:
       - "--mtp"
       - "off"

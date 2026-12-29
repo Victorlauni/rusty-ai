@@ -238,6 +238,10 @@ pub fn build_strata_launch_argv(
         argv.push("--parallel".to_owned());
         argv.push(parallel.to_string());
     }
+    if let Some(vram_reserve_mib) = strata.vram_reserve_mib {
+        argv.push("--vram-reserve-mib".to_owned());
+        argv.push(vram_reserve_mib.to_string());
+    }
 
     argv.push("--port".to_owned());
     argv.push(port.to_string());
@@ -764,6 +768,7 @@ mod tests {
             context: Some("32k".to_owned()),
             vision: Some("off".to_owned()),
             parallel: Some(1),
+            vram_reserve_mib: Some(1280),
             extra_args: vec!["--kv-quant".to_owned(), "q8_0".to_owned()],
             no_api_key: false,
             ..Default::default()
@@ -781,6 +786,7 @@ mod tests {
         assert!(argv.windows(2).any(|w| w == ["--context", "32k"]));
         assert!(argv.windows(2).any(|w| w == ["--vision", "off"]));
         assert!(argv.windows(2).any(|w| w == ["--parallel", "1"]));
+        assert!(argv.windows(2).any(|w| w == ["--vram-reserve-mib", "1280"]));
         assert!(argv.windows(2).any(|w| w == ["--port", "8080"]));
         assert!(argv.windows(2).any(|w| w == ["--access", "local"]));
         assert!(argv.windows(2).any(|w| w == ["--api-key-env", STRATA_API_KEY_ENV_VAR]));
@@ -800,6 +806,7 @@ mod tests {
         let preset_argv = build_strata_launch_argv(&manifest, None, Some(&strata_key)).unwrap();
         assert!(preset_argv.windows(2).any(|w| w == ["--preset", "qwen4-compact"]));
         assert!(!preset_argv.contains(&"--family".to_owned()));
+        assert!(!preset_argv.contains(&"--vram-reserve-mib".to_owned()));
         assert!(preset_argv.contains(&"--no-api-key".to_owned()));
 
         assert_eq!(build_strata_status_argv(), vec!["launch", "--status"]);
