@@ -39,6 +39,10 @@ pub enum SupervisorError {
     ChildExitedEarly { code: Option<i32> },
     #[error("timed out waiting for health endpoint {url} after {timeout_secs}s")]
     HealthTimeout { url: String, timeout_secs: u64 },
+    #[error("refusing to launch strata: health endpoint {url} is already serving 2xx (stop existing listener or choose another port)")]
+    PortAlreadyHealthy { url: String },
+    #[error("strata launch failed: {detail}")]
+    StrataLaunchFailed { detail: String },
     #[error("rusty-ai runtime is already running (supervisor PID {pid}, runtime_id {runtime_id})")]
     AlreadyRunning { pid: u32, runtime_id: String },
 }

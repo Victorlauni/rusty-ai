@@ -57,7 +57,16 @@ pub fn run(args: ProxyArgs) -> anyhow::Result<()> {
         .as_ref()
         .and_then(|m| m.inference.backend().ok())
         .unwrap_or(InferenceBackend::LlamaServer);
-    let upstream_key = effective_inference_api_key(backend, &env);
+    let strata_no_api_key = backend == InferenceBackend::Strata
+        && manifest
+            .as_ref()
+            .and_then(|m| m.inference.strata.as_ref())
+            .is_some_and(|s| s.no_api_key);
+    let upstream_key = if strata_no_api_key {
+        None
+    } else {
+        effective_inference_api_key(backend, &env)
+    };
     let upstream_health_path = manifest
         .as_ref()
         .map(|m| m.inference.effective_health_path().to_owned())

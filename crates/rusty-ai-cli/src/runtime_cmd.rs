@@ -10,8 +10,8 @@ use rusty_ai_supervisor::{
     clear_runtime_metadata_if_owned, compute_release_fingerprint, current_process_identity,
     effective_inference_api_key, effective_llama_api_key, evaluate_context_vram_guardrails,
     evaluate_vram_gate, is_identity_alive, probe_http_health, query_gpu_vram,
-    read_runtime_metadata, redact_argv_for_display, run_strata_launch_and_wait, run_strata_stop,
-    send_shutdown_request, spawn_detached_supervisor, spawn_managed_child,
+    read_runtime_metadata, redact_argv_for_display, run_strata_launch_and_wait, run_strata_status,
+    run_strata_stop, send_shutdown_request, spawn_detached_supervisor, spawn_managed_child,
     terminate_verified_process, wait_for_http_health, write_runtime_metadata, BrakeCheck,
     ControlRuntimeInfo, CrashBrakeState, HealthProbeResult, InferenceRuntimeInfo, ManagedChild,
     ProxyRuntimeInfo, RuntimeMetadata, SpawnConfig, VramStatus, DEFAULT_STRATA_STOP_TIMEOUT_SECS,
@@ -432,6 +432,38 @@ fn record_crash(paths: &WorkspacePaths, fingerprint: &str, err: String) -> (bool
     (outcome.tripped, outcome.backoff_ms, outcome.failures_in_window)
 }
 
+const STRATA_MAX_CONSECUTIVE_HEALTH_FAILURES: u32 = 3;
+
+fn format_host_for_url(host: &str) -> String {
+    let h = host.trim();
+    let h = if h.is_empty() { "127.0.0.1" } else { h };
+    if h.contains(':') && !h.starts_with('[') {
+        format!("[{h}]")
+    } else {
+        h.to_owned()
+    }
+}
+
+fn validate_inference_port_override(
+    manifest: &ReleaseManifest,
+    backend: InferenceBackend,
+    inference_port: Option<u16>,
+) -> anyhow::Result<()> {
+    if backend == InferenceBackend::External
+        && inference_port.is_some()
+        && manifest
+            .inference
+            .upstream_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty())
+    {
+        bail!(
+            "--inference-port cannot be combined with external backend when inference.upstream_url is explicitly configured in agent-release.yaml"
+        );
+    }
+    Ok(())
+}
+
 pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
     let base_paths = WorkspacePaths::resolve(args.root.as_deref())?;
     let env = EnvStore::load(&base_paths.env_file)?;
@@ -440,9 +472,9 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
     manifest.validate()?;
 
     let backend = manifest.inference.backend()?;
+    validate_inference_port_override(&manifest, backend, args.inference_port)?;
     let run_inference = !matches!(args.only, Some(OnlyComponent::Proxy));
     let run_proxy = !matches!(args.only, Some(OnlyComponent::Inference));
-    let inference_port = args.inference_port.unwrap_or(manifest.inference.port);
     let startup_timeout_secs = manifest.inference.effective_startup_timeout_secs();
     let health_path = manifest.inference.effective_health_path().to_owned();
 
@@ -492,7 +524,7 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
             skip_hash: args.skip_hash,
             force: args.force,
             proxy_port: args.proxy_port,
-            inference_port: Some(inference_port),
+            inference_port: args.inference_port,
             root: args.root,
             runtime_id: Some(runtime_id),
             preflight_verified: true,
@@ -508,10 +540,12 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
         runtime_id.clone(),
         "--proxy-port".to_owned(),
         args.proxy_port.to_string(),
-        "--inference-port".to_owned(),
-        inference_port.to_string(),
         "--preflight-verified".to_owned(),
     ];
+    if let Some(port) = args.inference_port {
+        cmd_args.push("--inference-port".to_owned());
+        cmd_args.push(port.to_string());
+    }
     if let Some(only) = args.only {
         cmd_args.push("--only".to_owned());
         cmd_args.push(only.as_str().to_owned());
@@ -547,13 +581,9 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
                 if meta.runtime_id == runtime_id {
                     let inf_ok = if run_inference && backend != InferenceBackend::External {
                         if let Some(inf) = &meta.inference {
-                            let host = if inf.host.trim().is_empty() {
-                                "127.0.0.1"
-                            } else {
-                                inf.host.trim()
-                            };
+                            let url_host = format_host_for_url(&inf.host);
                             let url = build_health_url(
-                                &format!("http://{host}:{}", inf.port),
+                                &format!("http://{url_host}:{}", inf.port),
                                 inf.effective_health_path(),
                             );
                             let p = probe_http_health(&url, Duration::from_secs(2)).await;
@@ -611,7 +641,7 @@ pub fn run_start(args: StartArgs) -> anyhow::Result<bool> {
         inference_url: ready_meta
             .inference
             .as_ref()
-            .map(|i| format!("http://127.0.0.1:{}/v1", i.port))
+            .map(|i| format!("http://{}:{}/v1", format_host_for_url(&i.host), i.port))
             .or_else(|| {
                 (backend == InferenceBackend::External).then(|| {
                     format!(
@@ -685,6 +715,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
     manifest.validate()?;
 
     let backend = manifest.inference.backend()?;
+    validate_inference_port_override(&manifest, backend, args.inference_port)?;
     let run_inference = !matches!(args.only, Some(OnlyComponent::Proxy));
     let run_proxy = !matches!(args.only, Some(OnlyComponent::Inference));
     let inference_port = args.inference_port.unwrap_or(manifest.inference.port);
@@ -693,7 +724,17 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
     let upstream_url = manifest
         .inference
         .effective_upstream_url(args.inference_port);
-    let upstream_key = effective_inference_api_key(backend, &env);
+    let strata_no_api_key = backend == InferenceBackend::Strata
+        && manifest
+            .inference
+            .strata
+            .as_ref()
+            .is_some_and(|s| s.no_api_key);
+    let upstream_key = if strata_no_api_key {
+        None
+    } else {
+        effective_inference_api_key(backend, &env)
+    };
     let runtime_id = args
         .runtime_id
         .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -752,7 +793,10 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
         let mut inference_child: Option<ManagedChild> = None;
         let mut strata_active_bin: Option<PathBuf> = None;
         let mut strata_last_healthy = true;
+        let mut strata_consecutive_failures: u32 = 0;
+        let mut strata_probe_in_flight = false;
         let mut last_strata_probe = Instant::now();
+        let (strata_probe_tx, mut strata_probe_rx) = mpsc::unbounded_channel::<HealthProbeResult>();
         let mut inference_info: Option<InferenceRuntimeInfo> = None;
         let log_dir = paths.agent_dir.join("logs");
 
@@ -800,18 +844,11 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                         redact_argv_for_display(&argv).join(" ")
                     );
                     let mut child_env = Vec::new();
-                    let no_key = manifest
-                        .inference
-                        .strata
-                        .as_ref()
-                        .is_some_and(|s| s.no_api_key);
-                    if !no_key {
-                        if let Some(ref key) = upstream_key {
-                            child_env.push((
-                                STRATA_API_KEY_ENV_VAR.to_owned(),
-                                key.expose().to_owned(),
-                            ));
-                        }
+                    if let Some(ref key) = upstream_key {
+                        child_env.push((
+                            STRATA_API_KEY_ENV_VAR.to_owned(),
+                            key.expose().to_owned(),
+                        ));
                     }
                     let health_url =
                         build_health_url(&format!("http://127.0.0.1:{inference_port}"), &health_path);
@@ -939,6 +976,7 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
         let mut restart_blocked = false;
         let mut pending_restart_at: Option<Instant> = None;
 
+        let mut shutdown_error: Option<anyhow::Error> = None;
         let signal_fut = wait_for_termination_signal();
         tokio::pin!(signal_fut);
 
@@ -947,6 +985,75 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                 _ = &mut signal_fut => {
                     eprintln!("[INFO] Supervisor received termination signal; shutting down.");
                     break;
+                }
+                Some(p) = strata_probe_rx.recv() => {
+                    strata_probe_in_flight = false;
+                    if strata_active_bin.is_some() {
+                        let url = build_health_url(
+                            &format!("http://127.0.0.1:{inference_port}"),
+                            &health_path,
+                        );
+                        let ok = p.status_code.is_some_and(|c| (200..300).contains(&c));
+                        if ok {
+                            if !strata_last_healthy {
+                                eprintln!("[INFO] Strata health recovered at {url}");
+                            }
+                            strata_last_healthy = true;
+                            strata_consecutive_failures = 0;
+                        } else {
+                            strata_consecutive_failures = strata_consecutive_failures.saturating_add(1);
+                            if strata_last_healthy {
+                                eprintln!(
+                                    "[WARN] Strata health check degraded at {url} (status={:?}, err={:?})",
+                                    p.status_code, p.error
+                                );
+                            }
+                            strata_last_healthy = false;
+                            if strata_consecutive_failures >= STRATA_MAX_CONSECUTIVE_HEALTH_FAILURES {
+                                let status_note = if let Some(ref sbin) = strata_active_bin {
+                                    let sbin_c = sbin.clone();
+                                    let cwd_c = paths.agent_dir.clone();
+                                    let logs_c = log_dir.clone();
+                                    let res = tokio::task::spawn_blocking(move || {
+                                        run_strata_status(
+                                            &sbin_c,
+                                            &cwd_c,
+                                            Duration::from_secs(5),
+                                            Some(&logs_c),
+                                        )
+                                    })
+                                    .await;
+                                    match res {
+                                        Ok(Ok(Some(true))) => "strata status=running".to_owned(),
+                                        Ok(Ok(Some(false))) => "strata status=stopped".to_owned(),
+                                        Ok(Ok(None)) => "strata status=timeout".to_owned(),
+                                        Ok(Err(e)) => format!("strata status error: {e}"),
+                                        Err(e) => format!("strata status join error: {e}"),
+                                    }
+                                } else {
+                                    "no active binary".to_owned()
+                                };
+                                eprintln!(
+                                    "[ERROR] Strata failed {strata_consecutive_failures} consecutive health checks at {url} ({status_note}); marking inference down."
+                                );
+                                if let Some((_, ref fp)) = backend_info {
+                                    record_crash(
+                                        &paths,
+                                        fp,
+                                        format!(
+                                            "Strata failed {strata_consecutive_failures} consecutive health checks at {url} ({status_note})"
+                                        ),
+                                    );
+                                }
+                                strata_active_bin = None;
+                                meta.inference = None;
+                                let _ = write_runtime_metadata(&paths.runtime_json, &meta);
+                                if proxy_task.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 maybe_cmd = cmd_rx.recv() => {
                     match maybe_cmd {
@@ -994,16 +1101,34 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                                 let _ = ch.stop(PROCESS_EXIT_GRACE_MS);
                             }
                             if let Some(sbin) = strata_active_bin.take() {
-                                let _ = run_strata_stop(
+                                match run_strata_stop(
                                     &sbin,
                                     &paths.agent_dir,
                                     Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
                                     Some(&log_dir),
-                                );
+                                ) {
+                                    Ok(true) => {
+                                        eprintln!("[INFO] Stopped Strata daemon cleanly.");
+                                        meta.inference = None;
+                                    }
+                                    Ok(false) => {
+                                        let msg = "strata launch --stop did not exit successfully"
+                                            .to_owned();
+                                        eprintln!("[ERROR] {msg}");
+                                        shutdown_error = Some(anyhow::anyhow!(msg));
+                                        strata_active_bin = Some(sbin);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("[ERROR] Failed running strata launch --stop: {err}");
+                                        shutdown_error = Some(err.into());
+                                        strata_active_bin = Some(sbin);
+                                    }
+                                }
+                            } else {
+                                meta.inference = None;
                             }
-                            meta.inference = None;
                             let _ = write_runtime_metadata(&paths.runtime_json, &meta);
-                            if proxy_task.is_none() {
+                            if proxy_task.is_none() || shutdown_error.is_some() {
                                 break;
                             }
                         }
@@ -1011,24 +1136,20 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                 }
                 _ = monitor_tick.tick() => {
                     if strata_active_bin.is_some()
+                        && !strata_probe_in_flight
                         && last_strata_probe.elapsed() >= Duration::from_secs(5)
                     {
                         last_strata_probe = Instant::now();
+                        strata_probe_in_flight = true;
                         let url = build_health_url(
                             &format!("http://127.0.0.1:{inference_port}"),
                             &health_path,
                         );
-                        let p = probe_http_health(&url, Duration::from_secs(2)).await;
-                        let ok = p.status_code.is_some_and(|c| (200..300).contains(&c));
-                        if ok && !strata_last_healthy {
-                            eprintln!("[INFO] Strata health recovered at {url}");
-                        } else if !ok && strata_last_healthy {
-                            eprintln!(
-                                "[WARN] Strata health check degraded at {url} (status={:?}, err={:?})",
-                                p.status_code, p.error
-                            );
-                        }
-                        strata_last_healthy = ok;
+                        let tx = strata_probe_tx.clone();
+                        tokio::spawn(async move {
+                            let p = probe_http_health(&url, Duration::from_secs(2)).await;
+                            let _ = tx.send(p);
+                        });
                     }
                     if let Some(ref mut ch) = inference_child {
                         if let Ok(Some(code)) = ch.try_wait() {
@@ -1195,11 +1316,25 @@ pub fn run_supervise(args: SuperviseArgs) -> anyhow::Result<bool> {
                 Some(&log_dir),
             ) {
                 Ok(true) => eprintln!("[INFO] Stopped Strata daemon cleanly."),
-                Ok(false) => eprintln!("[WARN] Strata stop command did not exit successfully."),
-                Err(err) => eprintln!("[WARN] Failed running strata launch --stop: {err}"),
+                Ok(false) => {
+                    let msg = "Strata stop command did not exit successfully".to_owned();
+                    eprintln!("[ERROR] {msg}");
+                    if shutdown_error.is_none() {
+                        shutdown_error = Some(anyhow::anyhow!(msg));
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[ERROR] Failed running strata launch --stop: {err}");
+                    if shutdown_error.is_none() {
+                        shutdown_error = Some(err.into());
+                    }
+                }
             }
         }
         let _ = clear_runtime_metadata_if_owned(&paths.runtime_json, self_id.pid, &runtime_id);
+        if let Some(err) = shutdown_error {
+            return Err(err);
+        }
         Ok::<(), anyhow::Error>(())
     });
 
@@ -1247,6 +1382,14 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
     } else {
         Duration::from_secs(5)
     };
+
+    let strata_health_url = meta.inference.as_ref().filter(|_| is_strata_inference).map(|inf| {
+        let url_host = format_host_for_url(&inf.host);
+        build_health_url(
+            &format!("http://{url_host}:{}", inf.port),
+            inf.effective_health_path(),
+        )
+    });
 
     if let Some((bind_addr, token)) = meta.control_endpoint() {
         let sent = rt
@@ -1297,7 +1440,15 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
                 }
             }
         }
-        if is_strata_inference && (!stopped || method != "control_http") {
+    }
+
+    let mut ok = true;
+    if let Some(ref health_url) = strata_health_url {
+        let still_healthy = rt
+            .block_on(probe_http_health(health_url, Duration::from_secs(2)))
+            .status_code
+            .is_some_and(|c| (200..300).contains(&c));
+        if still_healthy || !stopped {
             if let Some(strata_bin) = paths.find_strata(&env) {
                 let log_dir = paths.agent_dir.join("logs");
                 if run_strata_stop(
@@ -1311,24 +1462,25 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
                 }
             }
         }
+        let post_healthy = rt
+            .block_on(probe_http_health(health_url, Duration::from_secs(2)))
+            .status_code
+            .is_some_and(|c| (200..300).contains(&c));
+        if post_healthy {
+            eprintln!(
+                "[ERROR] Strata health endpoint {health_url} is still serving 2xx after stop attempt."
+            );
+            ok = false;
+            stopped = false;
+        }
+    }
+
+    if args.only.is_none() && ok {
         let _ = clear_runtime_metadata_if_owned(
             &paths.runtime_json,
             meta.supervisor.pid,
             &meta.runtime_id,
         );
-    } else if is_strata_inference && !stopped {
-        if let Some(strata_bin) = paths.find_strata(&env) {
-            let log_dir = paths.agent_dir.join("logs");
-            if run_strata_stop(
-                &strata_bin,
-                &paths.agent_dir,
-                Duration::from_secs(DEFAULT_STRATA_STOP_TIMEOUT_SECS),
-                Some(&log_dir),
-            )? {
-                method = "strata_launch_stop".to_owned();
-                stopped = true;
-            }
-        }
     }
 
     if stopped {
@@ -1342,7 +1494,7 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
     };
 
     let report = StopReport {
-        ok: true,
+        ok,
         stopped,
         component: component.to_owned(),
         method,
@@ -1362,11 +1514,13 @@ pub fn run_stop(args: StopArgs) -> anyhow::Result<bool> {
             _ => String::new(),
         };
         println!("Stopped ({component}) via {}{vram_msg}", report.method);
+    } else if !ok {
+        println!("Failed to confirm stop ({component}); Strata is still responding.");
     } else {
         println!("No live target process found ({component}); cleaned up stale metadata.");
     }
 
-    Ok(true)
+    Ok(ok)
 }
 
 pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
@@ -1406,17 +1560,14 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
             let sup_alive = is_identity_alive(&m.supervisor);
             let (inf_pid, inf_alive, inf_url, inf_health) = match &m.inference {
                 Some(inf) => {
-                    let host = if inf.host.is_empty() {
-                        "127.0.0.1"
-                    } else {
-                        inf.host.as_str()
-                    };
+                    let url_host = format_host_for_url(&inf.host);
                     let hp = if inf.health_path.trim().is_empty() {
                         default_health_path.as_str()
                     } else {
                         inf.health_path.trim()
                     };
-                    let health_url = build_health_url(&format!("http://{host}:{}", inf.port), hp);
+                    let health_url =
+                        build_health_url(&format!("http://{url_host}:{}", inf.port), hp);
                     let probe =
                         rt.block_on(probe_http_health(&health_url, Duration::from_secs(2)));
                     let alive = if inf.is_managed_process() {
@@ -1427,7 +1578,7 @@ pub fn run_status(args: StatusArgs) -> anyhow::Result<bool> {
                     (
                         inf.is_managed_process().then_some(inf.pid),
                         alive,
-                        Some(format!("http://{host}:{}/v1", inf.port)),
+                        Some(format!("http://{url_host}:{}/v1", inf.port)),
                         Some(probe),
                     )
                 }
@@ -1593,5 +1744,53 @@ mod tests {
         assert!(!is_inference_running_and_healthy(true, Some(&probe(None))));
         assert!(!is_inference_running_and_healthy(true, None));
         assert!(!is_inference_running_and_healthy(false, Some(&probe(Some(200)))));
+    }
+
+    #[test]
+    fn format_host_for_url_brackets_ipv6_and_defaults_empty() {
+        assert_eq!(format_host_for_url(""), "127.0.0.1");
+        assert_eq!(format_host_for_url("127.0.0.1"), "127.0.0.1");
+        assert_eq!(format_host_for_url("::1"), "[::1]");
+        assert_eq!(format_host_for_url("[::1]"), "[::1]");
+    }
+
+    #[test]
+    fn external_rejects_inference_port_when_upstream_url_is_explicit() {
+        let yaml = r#"
+schema_version: 1
+release_id: "ext-test"
+status: "dev"
+inference:
+  runtime: "external"
+  host: "127.0.0.1"
+  port: 8080
+  upstream_url: "http://127.0.0.1:9999"
+  model_alias: "m"
+adapter:
+  enabled: false
+  scale: 1.0
+prompts:
+  system_prompt_path: "a"
+  system_prompt_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+  reflection_prompt_path: "b"
+  reflection_prompt_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+memory:
+  repo_path: "../memory"
+  git_object_format: "sha256"
+  commit_sha: "0000000000000000000000000000000000000000000000000000000000000000"
+  embed_model: "e"
+  embed_device: "cpu"
+"#;
+        let manifest = ReleaseManifest::from_yaml_str(yaml).unwrap();
+        manifest.validate().unwrap();
+        assert!(validate_inference_port_override(&manifest, InferenceBackend::External, None).is_ok());
+        assert!(
+            validate_inference_port_override(&manifest, InferenceBackend::External, Some(8080))
+                .is_err()
+        );
+        assert!(
+            validate_inference_port_override(&manifest, InferenceBackend::Strata, Some(8080))
+                .is_ok()
+        );
     }
 }

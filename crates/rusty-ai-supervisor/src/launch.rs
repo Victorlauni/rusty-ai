@@ -270,10 +270,11 @@ pub fn build_strata_stop_argv() -> Vec<String> {
 }
 
 fn is_sensitive_flag(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--api-key" | "--token" | "--secret" | "--password" | "--authorization"
-    )
+    flag.eq_ignore_ascii_case("--api-key")
+        || flag.eq_ignore_ascii_case("--token")
+        || flag.eq_ignore_ascii_case("--secret")
+        || flag.eq_ignore_ascii_case("--password")
+        || flag.eq_ignore_ascii_case("--authorization")
 }
 
 pub fn redact_argv_for_display(argv: &[String]) -> Vec<String> {
@@ -351,9 +352,9 @@ fn configure_background_command(
 
 /// Launch Strata via `strata launch ...` and poll `health_url` up to `timeout`.
 ///
-/// Fails fast if the launcher exits with a non-zero exit code before health is ready.
-/// If the launcher exits with code 0 (either after startup or while finishing background
-/// initialization), continues polling `health_url` until healthy or `timeout` elapses.
+/// Fails fast if `health_url` is already serving HTTP 2xx before spawning so an unrelated
+/// listener is never silently adopted. Also fails fast if the launcher exits with a
+/// non-zero exit code before health is ready, and includes the stderr log path on errors.
 pub async fn run_strata_launch_and_wait(
     strata_bin: &Path,
     argv: &[String],
@@ -363,8 +364,19 @@ pub async fn run_strata_launch_and_wait(
     health_url: &str,
     timeout: Duration,
 ) -> Result<(), SupervisorError> {
+    let pre = probe_http_health(health_url, Duration::from_millis(750)).await;
+    if pre.status_code.is_some_and(|c| (200..300).contains(&c)) {
+        return Err(SupervisorError::PortAlreadyHealthy {
+            url: health_url.to_owned(),
+        });
+    }
+
     let stdout_log = log_dir.map(|d| d.join("strata-launch.out.log"));
     let stderr_log = log_dir.map(|d| d.join("strata-launch.err.log"));
+    let stderr_hint = stderr_log
+        .as_ref()
+        .map(|p| format!(" (inspect {})", display_path(p)))
+        .unwrap_or_default();
     let mut cmd = configure_background_command(
         strata_bin,
         argv,
@@ -373,9 +385,9 @@ pub async fn run_strata_launch_and_wait(
         stdout_log.as_deref(),
         stderr_log.as_deref(),
     )?;
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| SupervisorError::ProcessSpawn(format!("failed to spawn strata: {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        SupervisorError::ProcessSpawn(format!("failed to spawn strata: {e}{stderr_hint}"))
+    })?;
     let mut launcher_done = false;
 
     let res = wait_for_http_health(health_url, timeout, || {
@@ -396,13 +408,73 @@ pub async fn run_strata_launch_and_wait(
     })
     .await;
 
-    if res.is_err() && !launcher_done {
-        if let Ok(None) = child.try_wait() {
-            let _ = child.kill();
+    if let Err(err) = res {
+        if !launcher_done {
+            if let Ok(None) = child.try_wait() {
+                let _ = child.kill();
+            }
             let _ = child.wait();
         }
+        return Err(SupervisorError::StrataLaunchFailed {
+            detail: format!("{err}{stderr_hint}"),
+        });
     }
-    res
+
+    if !launcher_done {
+        let reap_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < reap_deadline {
+            if child.try_wait()?.is_some() {
+                launcher_done = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !launcher_done {
+            // Reap the launcher process on a background thread once it exits.
+            let _ = std::thread::Builder::new()
+                .name("strata-launcher-reaper".to_owned())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+    }
+    Ok(())
+}
+
+/// Query Strata daemon status via `strata launch --status`, bounded by `timeout`.
+/// Returns `Ok(Some(exit_success))` when command finished, or `Ok(None)` on timeout.
+pub fn run_strata_status(
+    strata_bin: &Path,
+    cwd: &Path,
+    timeout: Duration,
+    log_dir: Option<&Path>,
+) -> Result<Option<bool>, SupervisorError> {
+    let argv = build_strata_status_argv();
+    let stdout_log = log_dir.map(|d| d.join("strata-status.out.log"));
+    let stderr_log = log_dir.map(|d| d.join("strata-status.err.log"));
+    let mut cmd = configure_background_command(
+        strata_bin,
+        &argv,
+        cwd,
+        &[],
+        stdout_log.as_deref(),
+        stderr_log.as_deref(),
+    )?;
+    let mut child = cmd.spawn().map_err(|e| {
+        SupervisorError::ProcessControl(format!("failed to spawn strata launch --status: {e}"))
+    })?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status.success()));
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// Stop a running Strata daemon via `strata launch --stop`, bounded by `timeout`.
@@ -577,6 +649,7 @@ mod tests {
                 startup_timeout_secs: None,
                 health_path: None,
                 upstream_url: None,
+                allow_remote_upstream: false,
                 send_chat_template_kwargs: None,
                 rewrite_model_alias: None,
                 strata: None,
@@ -719,15 +792,15 @@ mod tests {
         assert_eq!(build_strata_stop_argv(), vec!["launch", "--stop"]);
 
         let redacted = redact_argv_for_display(&[
-            "--api-key".to_owned(),
+            "--API-KEY".to_owned(),
             "abc".to_owned(),
-            "--token=xyz".to_owned(),
+            "--Token=xyz".to_owned(),
             "--port".to_owned(),
             "8080".to_owned(),
         ]);
         assert_eq!(
             redacted,
-            vec!["--api-key", "<redacted>", "--token=<redacted>", "--port", "8080"]
+            vec!["--API-KEY", "<redacted>", "--Token=<redacted>", "--port", "8080"]
         );
 
         assert_eq!(
@@ -780,6 +853,44 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, SupervisorError::HealthTimeout { .. }));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_strata_launch_and_wait_rejects_preexisting_healthy_port() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/health");
+        let err = run_strata_launch_and_wait(
+            Path::new("nonexistent-strata-binary"),
+            &["launch".to_owned()],
+            Path::new("."),
+            &[],
+            None,
+            &url,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, SupervisorError::PortAlreadyHealthy { .. }));
 
         server.abort();
     }

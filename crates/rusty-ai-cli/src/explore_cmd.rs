@@ -8,7 +8,7 @@ use rusty_ai_proactive::{
     run_explore, ExploreOptions, DEFAULT_EXPLORE_ENDPOINT, DEFAULT_FETCH_TIMEOUT,
     DEFAULT_MAX_SOURCES, DEFAULT_MODEL_ALIAS, HARD_CAP_MAX_SOURCES,
 };
-use rusty_ai_supervisor::effective_llama_api_key;
+use rusty_ai_supervisor::effective_inference_api_key;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -187,7 +187,11 @@ pub fn run(args: ExploreArgs) -> anyhow::Result<()> {
         None => None,
     };
     let embedder = resolve_embedder_selection(cli_emb, args.offline, None, None, &env)?;
-    let api_key = effective_llama_api_key(&env).map(|s| s.expose().to_owned());
+    let backend = manifest
+        .as_ref()
+        .and_then(|m| m.inference.backend().ok())
+        .unwrap_or_default();
+    let auth_key = effective_inference_api_key(backend, &env).map(|s| s.expose().to_owned());
     let ws_root = ws.as_ref().map(|p| p.workspace_root.clone());
     let feed_urls = parse_feed_urls(&env);
     let read_roots = parse_read_roots(&env, ws_root.as_deref());
@@ -200,7 +204,7 @@ pub fn run(args: ExploreArgs) -> anyhow::Result<()> {
         memory_index_db,
         endpoint: args.endpoint,
         model,
-        api_key,
+        api_key: auth_key,
         send_chat_template_kwargs,
         curiosity_id: args.curiosity_id,
         topic: args.topic,

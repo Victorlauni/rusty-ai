@@ -20,7 +20,8 @@ pub use launch::{
     build_health_url, build_llama_server_argv, build_strata_launch_argv,
     build_strata_status_argv, build_strata_stop_argv, effective_inference_api_key,
     effective_llama_api_key, effective_strata_api_key, probe_http_health, redact_argv_for_display,
-    resolve_model_path, run_strata_launch_and_wait, run_strata_stop, send_shutdown_request,
+    resolve_model_path, run_strata_launch_and_wait, run_strata_status, run_strata_stop,
+    send_shutdown_request,
     wait_for_detached_http_health, wait_for_http_health, HealthProbeResult,
     DEFAULT_HEALTH_TIMEOUT_SECS, DEFAULT_STRATA_STOP_TIMEOUT_SECS, STRATA_API_KEY_ENV_VAR,
 };

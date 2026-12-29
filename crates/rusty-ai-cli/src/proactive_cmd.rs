@@ -8,7 +8,7 @@ use rusty_ai_proactive::{
     BriefConfig, ReflectConfig, ScheduleOs, DEFAULT_MAX_TRACES, DEFAULT_MODEL_ALIAS,
     DEFAULT_PRECHECK_TIMEOUT, DEFAULT_PROXY_CHAT_URL,
 };
-use rusty_ai_supervisor::effective_llama_api_key;
+use rusty_ai_supervisor::effective_inference_api_key;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -145,7 +145,12 @@ pub fn run_reflect_cmd(args: ReflectArgs) -> anyhow::Result<()> {
         Some(raw) => parse_utc_date(raw)?,
         None => today_utc_date(),
     };
-    let api_key = effective_llama_api_key(&env).map(|s| s.expose().to_owned());
+    let inf_backend = ws
+        .as_ref()
+        .and_then(|p| ReleaseManifest::load(&p.release_manifest).ok())
+        .and_then(|m| m.inference.backend().ok())
+        .unwrap_or_default();
+    let auth_key = effective_inference_api_key(inf_backend, &env).map(|s| s.expose().to_owned());
 
     let rt = tokio::runtime::Runtime::new()?;
     let report = rt.block_on(run_reflect(ReflectConfig {
@@ -154,7 +159,7 @@ pub fn run_reflect_cmd(args: ReflectArgs) -> anyhow::Result<()> {
         date,
         proxy_url: args.proxy_url,
         model,
-        api_key,
+        api_key: auth_key,
         dry_run: args.dry_run,
         max_traces: args.max_traces,
         http_timeout: Duration::from_secs(120),
@@ -232,7 +237,12 @@ pub fn run_brief_cmd(args: BriefArgs) -> anyhow::Result<()> {
             .map(|m| m.inference.model_alias)
             .unwrap_or_else(|| DEFAULT_MODEL_ALIAS.to_owned())
     });
-    let api_key = effective_llama_api_key(&env).map(|s| s.expose().to_owned());
+    let inf_backend = ws
+        .as_ref()
+        .and_then(|p| ReleaseManifest::load(&p.release_manifest).ok())
+        .and_then(|m| m.inference.backend().ok())
+        .unwrap_or_default();
+    let auth_key = effective_inference_api_key(inf_backend, &env).map(|s| s.expose().to_owned());
 
     let rt = tokio::runtime::Runtime::new()?;
     let report = rt.block_on(run_brief(BriefConfig {
@@ -246,7 +256,7 @@ pub fn run_brief_cmd(args: BriefArgs) -> anyhow::Result<()> {
         backend,
         proxy_url: args.proxy_url,
         model,
-        api_key,
+        api_key: auth_key,
         llm_timeout: Duration::from_secs(120),
     }))?;
 

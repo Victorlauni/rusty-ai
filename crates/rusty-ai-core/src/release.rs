@@ -280,6 +280,27 @@ fn non_empty_trimmed(opt: &Option<String>) -> Option<&str> {
     opt.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+const DISALLOWED_STRATA_EXTRA_FLAGS: &[&str] = &[
+    "--access",
+    "--host",
+    "--port",
+    "--api-key",
+    "--api-key-env",
+    "--no-api-key",
+    "--stop",
+    "--status",
+    "--yes",
+    "--no-tui",
+    "--restart",
+];
+
+fn is_disallowed_strata_extra_arg(arg: &str) -> bool {
+    let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+    DISALLOWED_STRATA_EXTRA_FLAGS
+        .iter()
+        .any(|disallowed| flag.eq_ignore_ascii_case(disallowed))
+}
+
 impl StrataConfig {
     pub fn validate(&self) -> Result<(), ReleaseError> {
         let preset = non_empty_trimmed(&self.preset);
@@ -313,6 +334,11 @@ impl StrataConfig {
                         "{label} must not contain whitespace or control characters"
                     )));
                 }
+                if v.starts_with('-') {
+                    return Err(ReleaseError::Validation(format!(
+                        "{label} must not start with '-'"
+                    )));
+                }
             }
         }
 
@@ -327,6 +353,11 @@ impl StrataConfig {
                 if has_control(v) {
                     return Err(ReleaseError::Validation(format!(
                         "{label} must not contain control characters"
+                    )));
+                }
+                if v.starts_with('-') {
+                    return Err(ReleaseError::Validation(format!(
+                        "{label} must not start with '-'"
                     )));
                 }
             }
@@ -344,6 +375,11 @@ impl StrataConfig {
             if arg.is_empty() || has_whitespace_or_control(arg) {
                 return Err(ReleaseError::Validation(format!(
                     "inference.strata.extra_args[{idx}] must be non-empty and contain no whitespace or control characters"
+                )));
+            }
+            if is_disallowed_strata_extra_arg(arg) {
+                return Err(ReleaseError::Validation(format!(
+                    "inference.strata.extra_args[{idx}] cannot override managed/sensitive flag '{arg}'"
                 )));
             }
         }
@@ -534,6 +570,8 @@ pub struct InferenceConfig {
     #[serde(default)]
     pub upstream_url: Option<String>,
     #[serde(default)]
+    pub allow_remote_upstream: bool,
+    #[serde(default)]
     pub send_chat_template_kwargs: Option<bool>,
     #[serde(default)]
     pub rewrite_model_alias: Option<String>,
@@ -561,23 +599,23 @@ impl InferenceConfig {
     }
 
     pub fn effective_upstream_url(&self, port_override: Option<u16>) -> String {
-        if let Some(p) = port_override {
-            let host = if self.host.trim().is_empty() {
-                "127.0.0.1"
-            } else {
-                self.host.trim()
-            };
-            return format!("http://{host}:{p}");
-        }
-        if let Some(url) = non_empty_trimmed(&self.upstream_url) {
-            return url.trim_end_matches('/').to_owned();
-        }
         let host = if self.host.trim().is_empty() {
             "127.0.0.1"
         } else {
             self.host.trim()
         };
-        format!("http://{host}:{}", self.port)
+        let url_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        if let Some(p) = port_override {
+            return format!("http://{url_host}:{p}");
+        }
+        if let Some(url) = non_empty_trimmed(&self.upstream_url) {
+            return url.trim_end_matches('/').to_owned();
+        }
+        format!("http://{url_host}:{}", self.port)
     }
 
     pub fn should_send_chat_template_kwargs(&self) -> bool {
@@ -814,13 +852,27 @@ impl ReleaseManifest {
                 if let Some(raw_url) = non_empty_trimmed(&self.inference.upstream_url) {
                     if !is_valid_http_url(raw_url) {
                         return Err(ReleaseError::Validation(format!(
-                            "inference.upstream_url must be a valid http(s) URL without whitespace, userinfo, or backslashes, got '{raw_url}'"
+                            "inference.upstream_url must be a valid http(s) origin URL without whitespace, userinfo, backslashes, query, fragment, or trailing /v1, got '{raw_url}'"
                         )));
                     }
-                } else if self.inference.host.trim().is_empty() || self.inference.port == 0 {
-                    return Err(ReleaseError::Validation(
-                        "external backend requires either inference.upstream_url or non-empty inference.host and port > 0".to_owned(),
-                    ));
+                    if !self.inference.allow_remote_upstream && !is_loopback_http_url(raw_url) {
+                        return Err(ReleaseError::Validation(format!(
+                            "inference.upstream_url must target loopback unless inference.allow_remote_upstream is true, got '{raw_url}'"
+                        )));
+                    }
+                } else {
+                    if self.inference.host.trim().is_empty() || self.inference.port == 0 {
+                        return Err(ReleaseError::Validation(
+                            "external backend requires either inference.upstream_url or non-empty inference.host and port > 0".to_owned(),
+                        ));
+                    }
+                    let derived = self.inference.effective_upstream_url(None);
+                    if !self.inference.allow_remote_upstream && !is_loopback_http_url(&derived) {
+                        return Err(ReleaseError::Validation(format!(
+                            "external backend host '{}' must be loopback unless inference.allow_remote_upstream is true",
+                            self.inference.host.trim()
+                        )));
+                    }
                 }
             }
         }
@@ -896,7 +948,7 @@ impl ReleaseManifest {
 
 fn is_valid_http_url(raw_url: &str) -> bool {
     let trimmed = raw_url.trim();
-    if trimmed.contains('\\')
+    if trimmed.contains(['\\', '?', '#'])
         || trimmed
             .chars()
             .any(|c| c.is_ascii_control() || c.is_whitespace())
@@ -910,8 +962,17 @@ fn is_valid_http_url(raw_url: &str) -> bool {
     } else {
         return false;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
     if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let norm_path = path.trim_end_matches('/');
+    if norm_path.eq_ignore_ascii_case("/v1")
+        || norm_path.to_ascii_lowercase().ends_with("/v1")
+    {
         return false;
     }
     if let Some(after_open) = authority.strip_prefix('[') {
@@ -925,7 +986,10 @@ fn is_valid_http_url(raw_url: &str) -> bool {
             let Some(port_str) = after_close.strip_prefix(':') else {
                 return false;
             };
-            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().is_err()
+            {
                 return false;
             }
         }
@@ -933,7 +997,10 @@ fn is_valid_http_url(raw_url: &str) -> bool {
     } else {
         match authority.split_once(':') {
             Some((host, port_str)) => {
-                !host.is_empty() && !port_str.is_empty() && port_str.parse::<u16>().is_ok()
+                !host.is_empty()
+                    && !port_str.is_empty()
+                    && port_str.bytes().all(|b| b.is_ascii_digit())
+                    && port_str.parse::<u16>().is_ok()
             }
             None => true,
         }
@@ -1327,6 +1394,73 @@ memory:
         });
         assert!(manifest.validate().is_err());
 
+        // Reject managed/sensitive flags in extra_args (case-insensitive, with or without =).
+        for bad_flag in [
+            "--port",
+            "--PORT=9999",
+            "--access",
+            "--access=public",
+            "--host=0.0.0.0",
+            "--api-key",
+            "--api-key-env",
+            "--no-api-key",
+            "--stop",
+            "--status",
+            "--yes",
+            "--no-tui",
+            "--restart",
+        ] {
+            manifest.inference.strata = Some(StrataConfig {
+                preset: Some("compact".to_owned()),
+                extra_args: vec![bad_flag.to_owned()],
+                ..Default::default()
+            });
+            assert!(
+                manifest.validate().is_err(),
+                "expected extra_args flag {bad_flag} to be rejected"
+            );
+        }
+
+        // Reject leading '-' in non-flag StrataConfig fields.
+        for bad_cfg in [
+            StrataConfig {
+                preset: Some("-evil".to_owned()),
+                ..Default::default()
+            },
+            StrataConfig {
+                family: Some("--host".to_owned()),
+                model: Some("35b".to_owned()),
+                ..Default::default()
+            },
+            StrataConfig {
+                family: Some("qwen4".to_owned()),
+                model: Some("-bad".to_owned()),
+                ..Default::default()
+            },
+            StrataConfig {
+                preset: Some("compact".to_owned()),
+                context: Some("-32k".to_owned()),
+                ..Default::default()
+            },
+            StrataConfig {
+                preset: Some("compact".to_owned()),
+                vision: Some("-off".to_owned()),
+                ..Default::default()
+            },
+            StrataConfig {
+                model_path: Some("-/path".to_owned()),
+                ..Default::default()
+            },
+            StrataConfig {
+                preset: Some("compact".to_owned()),
+                data_dir: Some("-/data".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            manifest.inference.strata = Some(bad_cfg);
+            assert!(manifest.validate().is_err());
+        }
+
         manifest.inference.strata = Some(StrataConfig {
             model_path: Some("C:\\Models\\Qwen4".to_owned()),
             parallel: Some(0),
@@ -1395,6 +1529,55 @@ memory:
             Some(["http://", "user", ":", "pass", "@127.0.0.1:8080"].concat());
         assert!(manifest.validate().is_err());
 
+        // Reject query, fragment, trailing /v1, and non-digit port prefix like +80.
+        for bad_url in [
+            "http://127.0.0.1:8080?foo=bar",
+            "http://127.0.0.1:8080#frag",
+            "http://127.0.0.1:8080/v1",
+            "http://127.0.0.1:8080/v1/",
+            "http://127.0.0.1:+80",
+            "http://[::1]:+8080",
+        ] {
+            manifest.inference.upstream_url = Some(bad_url.to_owned());
+            assert!(
+                manifest.validate().is_err(),
+                "expected bad upstream_url {bad_url} to be rejected"
+            );
+        }
+
+        // Non-loopback rejected by default; allowed only with allow_remote_upstream = true.
+        manifest.inference.upstream_url = Some("https://llm.internal.example:8443".to_owned());
+        assert!(manifest.validate().is_err());
+        manifest.inference.allow_remote_upstream = true;
+        assert!(manifest.validate().is_ok());
+        assert_eq!(
+            manifest.inference.effective_upstream_url(None),
+            "https://llm.internal.example:8443"
+        );
+        manifest.inference.allow_remote_upstream = false;
+
+        // Bare IPv6 host is bracketed in effective_upstream_url.
+        manifest.inference.upstream_url = None;
+        manifest.inference.host = "::1".to_owned();
+        manifest.inference.port = 8089;
+        assert!(manifest.validate().is_ok());
+        assert_eq!(
+            manifest.inference.effective_upstream_url(None),
+            "http://[::1]:8089"
+        );
+        assert_eq!(
+            manifest.inference.effective_upstream_url(Some(9090)),
+            "http://[::1]:9090"
+        );
+
+        // Non-loopback host without allow_remote_upstream is rejected.
+        manifest.inference.host = "192.168.1.50".to_owned();
+        assert!(manifest.validate().is_err());
+        manifest.inference.allow_remote_upstream = true;
+        assert!(manifest.validate().is_ok());
+        manifest.inference.allow_remote_upstream = false;
+
+        manifest.inference.host = "127.0.0.1".to_owned();
         manifest.inference.upstream_url = None;
         manifest.inference.port = 0;
         assert!(manifest.validate().is_err());

@@ -911,5 +911,16 @@ mod tests {
         assert_eq!(eff.as_deref(), Some("strata/qwen4-35b-a3b"));
         let rewritten_val: Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(rewritten_val["model"], "strata/qwen4-35b-a3b");
+
+        // Non-JSON and JSON array payloads pass through unchanged.
+        let non_json = Bytes::from_static(b"not valid json");
+        let (out_raw, out_model) = rewrite_request_model(non_json.clone(), Some("override-m"));
+        assert_eq!(out_raw, non_json);
+        assert_eq!(out_model, None);
+
+        let arr_json = Bytes::from_static(b"[1,2,3]");
+        let (out_arr, out_arr_model) = rewrite_request_model(arr_json.clone(), Some("override-m"));
+        assert_eq!(out_arr, arr_json);
+        assert_eq!(out_arr_model, None);
     }
 }

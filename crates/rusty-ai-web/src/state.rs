@@ -3,7 +3,7 @@ use rusty_ai_core::config::{resolve_relative, EnvStore, WorkspacePaths};
 use rusty_ai_core::release::ReleaseManifest;
 use rusty_ai_memory::{resolve_embedder_selection, EmbedderSelection};
 use rusty_ai_proactive::DEFAULT_MODEL_ALIAS;
-use rusty_ai_supervisor::effective_llama_api_key;
+use rusty_ai_supervisor::effective_inference_api_key;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -155,7 +155,11 @@ impl WebConfig {
             .unwrap_or(true);
         let embedder_selection =
             resolve_embedder_selection(None, false, None, None, env).unwrap_or_default();
-        let api_key = effective_llama_api_key(env).map(|s| s.expose().to_owned());
+        let backend = manifest
+            .as_ref()
+            .and_then(|m| m.inference.backend().ok())
+            .unwrap_or_default();
+        let auth_key = effective_inference_api_key(backend, env).map(|s| s.expose().to_owned());
         let feed_urls = env
             .get_prefixed("EXPLORE_FEEDS")
             .map(|raw| {
@@ -192,7 +196,7 @@ impl WebConfig {
             memory_index_db: paths.memory_index_db.clone(),
             model_alias,
             send_chat_template_kwargs,
-            api_key,
+            api_key: auth_key,
             embedder_selection,
             feed_urls,
             read_roots,

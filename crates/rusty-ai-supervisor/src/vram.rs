@@ -294,6 +294,13 @@ pub fn classify_vram_status(
             cold_start_tier: None,
         };
     }
+    if inference.backend().unwrap_or_default() != InferenceBackend::LlamaServer {
+        return VramStatusSummary {
+            status: VramStatus::Ok,
+            label: "unmanaged (backend manages tiering)".to_owned(),
+            cold_start_tier: None,
+        };
+    }
     let tier = inference.evaluate_vram(gpu.free_mib);
     let (status, label) = match tier {
         VramTier::Ok => (VramStatus::Ok, "ok (cold-start ready)"),
@@ -402,6 +409,7 @@ mod tests {
             startup_timeout_secs: None,
             health_path: None,
             upstream_url: None,
+            allow_remote_upstream: false,
             send_chat_template_kwargs: None,
             rewrite_model_alias: None,
             strata: None,
@@ -614,5 +622,16 @@ mod tests {
             evaluate_context_vram_guardrails_for_platform(&inf, Some(12_282), Some(500), true);
         assert!(ext_res.allowed);
         assert_eq!(ext_res.estimated_total_mib, 0);
+
+        let low_gpu = GpuVramInfo {
+            name: "RTX 4070 Ti".to_owned(),
+            total_mib: 12_282,
+            used_mib: 11_782,
+            free_mib: 500,
+            driver_version: "621.47".to_owned(),
+        };
+        let ext_status = classify_vram_status(&low_gpu, &inf, false);
+        assert_eq!(ext_status.status, VramStatus::Ok);
+        assert_eq!(ext_status.cold_start_tier, None);
     }
 }

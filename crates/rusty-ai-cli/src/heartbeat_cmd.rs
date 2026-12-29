@@ -8,7 +8,7 @@ use rusty_ai_proactive::{
     DEFAULT_EXPLORE_ENDPOINT, DEFAULT_FETCH_TIMEOUT, DEFAULT_MAX_SOURCES, DEFAULT_MODEL_ALIAS,
     DEFAULT_PRECHECK_TIMEOUT, HARD_CAP_MAX_SOURCES,
 };
-use rusty_ai_supervisor::effective_llama_api_key;
+use rusty_ai_supervisor::effective_inference_api_key;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -150,7 +150,11 @@ pub fn run(args: HeartbeatArgs) -> anyhow::Result<()> {
     };
     let embedder = resolve_embedder_selection(cli_emb, args.offline, None, None, &env)?;
     let overrides = InitiativeOverrides::from_env(&env)?;
-    let api_key = effective_llama_api_key(&env).map(|s| s.expose().to_owned());
+    let backend = manifest
+        .as_ref()
+        .and_then(|m| m.inference.backend().ok())
+        .unwrap_or_default();
+    let auth_key = effective_inference_api_key(backend, &env).map(|s| s.expose().to_owned());
     let feed_urls = parse_feed_urls(&env);
     let read_roots = parse_read_roots(&env, Some(&workspace_root));
 
@@ -174,7 +178,7 @@ pub fn run(args: HeartbeatArgs) -> anyhow::Result<()> {
         no_mind_write: args.no_mind_write,
         endpoint: args.endpoint,
         model,
-        api_key,
+        api_key: auth_key,
         send_chat_template_kwargs,
         overrides,
         http_timeout: Duration::from_secs(120),
